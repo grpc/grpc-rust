@@ -58,6 +58,8 @@ use crate::client::SendOptions;
 use crate::client::SendStream as _;
 use crate::client::Trailers;
 use crate::client::boxed::BoxInvoker;
+use crate::client::boxed::BoxRecvStream;
+use crate::client::boxed::BoxSendStream;
 use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport as _;
@@ -1397,4 +1399,247 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
         matches!(end, RequestStreamEnd::Reset(Some(Reason::CANCEL))),
         "expected the request stream to be cancelled, got {end:?}"
     );
+}
+
+struct FailingEncodeRequest;
+
+impl SendMessage for FailingEncodeRequest {
+    fn encode(&self) -> Result<Box<dyn Buf + Send + Sync>, String> {
+        Err("intentional encode failure".to_string())
+    }
+}
+
+// Starts a raw h2 server that accepts one stream, never responds, and asserts
+// the client resets it with CANCEL.
+async fn spawn_cancel_expecting_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("localhost:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (request, _respond) = connection.accept().await.unwrap().unwrap();
+
+        // Drive the connection so the RST_STREAM frame is processed.
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
+
+        let end = read_request_stream_end(request.into_body()).await;
+        assert!(
+            matches!(end, RequestStreamEnd::Reset(Some(Reason::CANCEL))),
+            "expected the request stream to be cancelled, got {end:?}"
+        );
+    });
+    (addr, handle)
+}
+
+// Starts a raw h2 server that accepts one stream, optionally responds with
+// headers, and then holds the stream open without sending a status.
+async fn spawn_stream_holding_server(send_headers: bool) -> SocketAddr {
+    let listener = TcpListener::bind("localhost:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+        let _response_stream = send_headers.then(|| {
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            respond.send_response(response, false).unwrap()
+        });
+        while connection.accept().await.is_some() {}
+    });
+    addr
+}
+
+fn assert_encode_error_trailers(item: ResponseStreamItem) {
+    let ResponseStreamItem::Trailers(trailers) = item else {
+        panic!("Expected Trailers after encode failure, got {item:?}");
+    };
+    let status_err = trailers.status().as_ref().unwrap_err();
+    assert_eq!(status_err.code(), StatusCodeError::Internal);
+    assert!(
+        status_err.message().contains("intentional encode failure"),
+        "unexpected status message: {}",
+        status_err.message()
+    );
+}
+
+async fn start_call(conn: &BoxInvoker) -> (BoxSendStream, BoxRecvStream) {
+    conn.invoke(
+        RequestHeaders::new()
+            .with_method_name("/grpc.examples.echo.Echo/BidirectionalStreamingEcho"),
+        CallOptions::default(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn tonic_transport_send_encode_error_cancels_stream() {
+    super::reg();
+    let (addr, server_handle) = spawn_cancel_expecting_server().await;
+    let (conn, _disconnection_listener) = connect_transport(addr).await;
+    let (mut tx, mut rx) = start_call(&conn).await;
+
+    assert!(
+        tx.send(&FailingEncodeRequest, SendOptions::default())
+            .await
+            .is_err()
+    );
+
+    // The send stream has ended.
+    let req = WrappedEchoRequest(EchoRequest::default());
+    assert!(tx.send(&req, SendOptions::default()).await.is_err());
+
+    // The stream is cancelled without the application reading the status.
+    test_runtime()
+        .timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("Test timed out waiting for server to observe RST_STREAM")
+        .unwrap();
+
+    let mut resp = WrappedEchoResponse(EchoResponse::default());
+    let item = test_runtime()
+        .timeout(Duration::from_secs(5), rx.recv(&mut resp))
+        .await
+        .expect("Test timed out waiting for trailers after encode failure");
+    assert_encode_error_trailers(item);
+    assert!(matches!(
+        rx.recv(&mut resp).await,
+        ResponseStreamItem::StreamClosed
+    ));
+}
+
+#[tokio::test]
+async fn tonic_transport_send_encode_error_fails_recv_awaiting_headers() {
+    super::reg();
+    let addr = spawn_stream_holding_server(false).await;
+    let (conn, _disconnection_listener) = connect_transport(addr).await;
+    let (mut tx, mut rx) = start_call(&conn).await;
+
+    // join! polls recv first, so it is already waiting when send fails.
+    let mut resp = WrappedEchoResponse(EchoResponse::default());
+    let runtime = test_runtime();
+    let (item, send_result) = tokio::join!(
+        runtime.timeout(Duration::from_secs(5), rx.recv(&mut resp)),
+        tx.send(&FailingEncodeRequest, SendOptions::default()),
+    );
+    assert!(send_result.is_err());
+    assert_encode_error_trailers(
+        item.expect("Test timed out waiting for trailers after encode failure"),
+    );
+}
+
+#[tokio::test]
+async fn tonic_transport_send_encode_error_fails_recv_awaiting_message() {
+    super::reg();
+    let addr = spawn_stream_holding_server(true).await;
+    let (conn, _disconnection_listener) = connect_transport(addr).await;
+    let (mut tx, mut rx) = start_call(&conn).await;
+
+    let mut resp = WrappedEchoResponse(EchoResponse::default());
+    let runtime = test_runtime();
+    let item = runtime
+        .timeout(Duration::from_secs(5), rx.recv(&mut resp))
+        .await
+        .expect("Test timed out waiting for response headers");
+    assert!(matches!(item, ResponseStreamItem::Headers(_)));
+
+    // join! polls recv first, so it is already waiting when send fails.
+    let (item, send_result) = tokio::join!(
+        runtime.timeout(Duration::from_secs(5), rx.recv(&mut resp)),
+        tx.send(&FailingEncodeRequest, SendOptions::default()),
+    );
+    assert!(send_result.is_err());
+    assert_encode_error_trailers(
+        item.expect("Test timed out waiting for trailers after encode failure"),
+    );
+}
+
+// Tonic misses the cancellation while the stream cannot be opened (#2983).
+#[tokio::test]
+async fn tonic_transport_send_encode_error_fails_recv_while_waiting_for_stream_slot() {
+    super::reg();
+    let listener = TcpListener::bind("localhost:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(socket)
+            .await
+            .unwrap();
+        // Hold every stream open; the headers show the first one is open.
+        let mut streams = Vec::new();
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let response_stream = respond.send_response(response, false).unwrap();
+            streams.push((request, response_stream));
+        }
+    });
+    let (conn, _disconnection_listener) = connect_transport(addr).await;
+    let runtime = test_runtime();
+    let mut resp = WrappedEchoResponse(EchoResponse::default());
+
+    // The first call occupies the server's only stream slot.
+    let (_tx1, mut rx1) = start_call(&conn).await;
+    let item = runtime
+        .timeout(Duration::from_secs(5), rx1.recv(&mut resp))
+        .await
+        .expect("Test timed out waiting for response headers");
+    assert!(matches!(item, ResponseStreamItem::Headers(_)));
+
+    // The second call's stream cannot be opened until the first one ends.
+    let (mut tx2, mut rx2) = start_call(&conn).await;
+    // join! polls recv first, so it is already waiting when send fails.
+    let (item, send_result) = tokio::join!(
+        runtime.timeout(Duration::from_secs(5), rx2.recv(&mut resp)),
+        tx2.send(&FailingEncodeRequest, SendOptions::default()),
+    );
+    assert!(send_result.is_err());
+    assert_encode_error_trailers(
+        item.expect("Test timed out waiting for trailers after encode failure"),
+    );
+}
+
+// Builds a recv stream whose call already finished with `result` and then
+// failed to send.  This ordering cannot be arranged over a real connection.
+fn recv_stream_after_send_failure(
+    result: Result<tonic::Response<tonic::Streaming<Bytes>>, TonicStatus>,
+) -> super::TonicRecvStream {
+    let (resp_tx, resp_rx) = oneshot::channel();
+    resp_tx.send(result).unwrap();
+    let call = Arc::new(super::CallState {
+        cancel_tx: tonic::Request::new(()).cancellation_handle(),
+        send_failure: Default::default(),
+    });
+    call.fail_send(StatusError::new(
+        StatusCodeError::Internal,
+        "error encoding request: intentional encode failure",
+    ));
+    super::TonicRecvStream {
+        state: super::StreamState::AwaitingHeaders(resp_rx),
+        call: Some(call),
+        connection_info: Some(crate::core::test_connection_info()),
+    }
+}
+
+// A status already received from the server is not replaced.
+#[tokio::test]
+async fn tonic_recv_stream_reports_received_status_after_send_failure() {
+    for code in [tonic::Code::NotFound, tonic::Code::Cancelled] {
+        let mut rx = recv_stream_after_send_failure(Err(TonicStatus::new(code, "server status")));
+        let mut resp = WrappedEchoResponse(EchoResponse::default());
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut resp).await else {
+            panic!("Expected Trailers");
+        };
+        let status_err = trailers.status().as_ref().unwrap_err();
+        assert_eq!(status_err.code(), StatusCodeError::from(code as i32));
+        assert_eq!(status_err.message(), "server status");
+    }
 }

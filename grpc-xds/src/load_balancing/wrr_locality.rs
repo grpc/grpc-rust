@@ -69,10 +69,18 @@ static CHILD_POLICY_NAME: &str = "weighted_target_experimental";
 struct LocalityWeight(u32);
 
 /// Sets the xDS locality load-balancing weight on `endpoint`.
-#[allow(dead_code, reason = "no caller until there is an xDS resolver.")]
 pub(crate) fn set_locality_weight(mut endpoint: Endpoint, weight: u32) -> Endpoint {
     endpoint.attributes = endpoint.attributes.add(LocalityWeight(weight));
     endpoint
+}
+
+/// Returns the xDS locality load-balancing weight set on `endpoint`, if any.
+#[cfg(test)]
+pub(crate) fn locality_weight(endpoint: &Endpoint) -> Option<u32> {
+    endpoint
+        .attributes
+        .get::<LocalityWeight>()
+        .map(|&LocalityWeight(weight)| weight)
 }
 
 #[derive(Debug, Deserialize)]

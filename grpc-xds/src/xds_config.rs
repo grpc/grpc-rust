@@ -32,6 +32,7 @@
 // TODO: remove once the xDS dependency manager is implemented.
 #![allow(dead_code)]
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -189,6 +190,31 @@ pub(crate) enum LeafEndpointSource {
     /// Resolved via DNS resolution of a LogicalDNS cluster's target.
     LogicalDns(Arc<[EndpointAddress]>),
 }
+
+/// A held subscription to a dynamic cluster (gRFC A74). The cluster stays
+/// subscribed until every handle for it has been dropped.
+pub(crate) type ClusterSubscription = Box<dyn Any + Send + Sync>;
+
+/// Lets an LB policy subscribe to a cluster that is not referenced by the
+/// RouteConfiguration, such as one chosen by a `ClusterSpecifierPlugin`
+/// (gRFC A74). Implemented by the xDS dependency manager.
+pub(crate) trait ClusterSubscriber: Send + Sync + fmt::Debug {
+    /// Subscribes to `cluster_name`, which will be included in subsequent
+    /// [`XdsConfig`] snapshots while the returned handle is held.
+    fn subscribe(&self, cluster_name: &str) -> ClusterSubscription;
+}
+
+/// Resolver attribute carrying the channel's [`ClusterSubscriber`].
+#[derive(Debug, Clone)]
+pub(crate) struct ClusterSubscriberAttr(pub(crate) Arc<dyn ClusterSubscriber>);
+
+impl PartialEq for ClusterSubscriberAttr {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ClusterSubscriberAttr {}
 
 #[cfg(test)]
 mod tests {

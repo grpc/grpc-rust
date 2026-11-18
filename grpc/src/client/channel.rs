@@ -28,11 +28,10 @@ use core::panic;
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use arc_swap::ArcSwapOption;
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::SetOnce;
 use tokio::sync::mpsc;
@@ -53,6 +52,8 @@ use crate::client::boxed::BoxSendStream;
 use crate::client::deadline::DeadlineInvoker;
 use crate::client::deadline::DeadlineRecvStream;
 use crate::client::deadline::DeadlineSendStream;
+use crate::client::idle::IdleManager;
+use crate::client::idle::IdleTrackingRecvStream;
 use crate::client::interceptor::Intercept as _;
 use crate::client::load_balancing::LbPolicy as _;
 use crate::client::load_balancing::LbState;
@@ -105,7 +106,9 @@ use crate::rt::default_runtime;
 /// A virtual, persistent connection to a gRPC service.
 ///
 /// A `Channel` begins in an "idle" state and connects when the first RPC is
-/// made or its [`get_state`](Channel::get_state) method is called.
+/// made or its [`get_state`](Channel::get_state) method is called.  It returns
+/// to the idle state, closing its connections, after it has had no active RPCs
+/// for the [idle timeout](ChannelBuilder::idle_timeout).
 ///
 /// To perform RPCs, use the [`Invoke`] trait implemented by `Channel`.
 #[derive(Clone)]
@@ -113,7 +116,8 @@ pub struct Channel {
     /// The layers that RPCs pass through, outermost first:
     ///
     /// 1. [`DeadlineInvoker`]: enforces the call's deadline.
-    /// 2. [`PersistentChannel`]: starts RPCs on the current [`ActiveChannel`].
+    /// 2. [`PersistentChannel`]: starts RPCs on the current [`ActiveChannel`]
+    ///    and tracks them for idleness using [`IdleManager`].
     /// 3. [`ActiveChannel`]: applies the config chosen by its config selector.
     /// 4. [`LbInvoker`]: picks a subchannel using the LB policy's picker.
     inner: Arc<DeadlineInvoker<PersistentChannel>>,
@@ -175,6 +179,7 @@ impl Channel {
             credentials,
             authority: None,
             runtime,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
 
@@ -230,7 +235,7 @@ impl SendStream for ChannelSendStream {
 }
 
 /// The [`RecvStream`] of an RPC started on a [`Channel`].
-pub struct ChannelRecvStream(DeadlineRecvStream<BoxSendStream, BoxRecvStream>);
+pub struct ChannelRecvStream(DeadlineRecvStream<BoxSendStream, PersistentRecvStream>);
 
 impl RecvStream for ChannelRecvStream {
     async fn recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem {
@@ -246,7 +251,11 @@ pub struct ChannelBuilder {
 
     // Optional values.
     authority: Option<String>,
+    idle_timeout: Duration,
 }
+
+/// The default [idle timeout](ChannelBuilder::idle_timeout).
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 impl ChannelBuilder {
     /// Builds the channel with the provided configuration.
@@ -284,8 +293,7 @@ impl ChannelBuilder {
             handshake_info: ClientHandshakeInfo::default(),
         };
         let persistent = PersistentChannel {
-            active_channel: ArcSwapOption::empty(),
-            active_channel_init: Mutex::new(()),
+            idle: IdleManager::new(self.runtime.clone(), self.idle_timeout),
             target,
             security_opts,
             runtime: self.runtime.clone(),
@@ -304,15 +312,25 @@ impl ChannelBuilder {
         self.authority = Some(authority.into());
         self
     }
+
+    /// Sets how long the channel must have no active RPCs before it enters the
+    /// idle state, closing its connections and stopping name resolution.  The
+    /// next RPC (or [`get_state`](Channel::get_state) with `connect` set) exits
+    /// the idle state.  An RPC is active from when it is started until its
+    /// trailers are received or its [`RecvStream`] is dropped.
+    ///
+    /// Defaults to 30 minutes.  A value of zero disables idleness.
+    pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
 }
 
 struct PersistentChannel {
-    /// The current active channel, or `None` if the channel is idle. Reads are
-    /// lock-free. Writers must hold `active_channel_init`.
-    active_channel: ArcSwapOption<ActiveChannel>,
-    /// Serializes creation (and, in the future, idle teardown) of the active
-    /// channel so that at most one `ActiveChannel` is built at a time.
-    active_channel_init: Mutex<()>,
+    /// Owns the current active channel (`None` if the channel is idle),
+    /// creating it on demand and dropping it after the idle timeout.  Reads are
+    /// lock-free, and at most one `ActiveChannel` is built at a time.
+    idle: Arc<IdleManager<ActiveChannel>>,
 
     // Configuration
     target: Target,
@@ -331,9 +349,8 @@ impl PersistentChannel {
         if connect {
             return self.get_active_channel().connectivity_state();
         }
-        self.active_channel
+        self.idle
             .load()
-            .as_ref()
             .map_or(ConnectivityState::Idle, |ac| ac.connectivity_state())
     }
 
@@ -341,32 +358,30 @@ impl PersistentChannel {
     /// it will create one. This cannot fail and will always return a valid
     /// active channel.
     fn get_active_channel(&self) -> Arc<ActiveChannel> {
-        // Fast path: lock-free.
-        if let Some(ac) = self.active_channel.load_full() {
-            return ac;
-        }
-        // Slow path: serialize creation so only one ActiveChannel is built.
-        let _init = self.active_channel_init.lock();
-        if let Some(ac) = self.active_channel.load_full() {
-            return ac; // Another caller created it while we waited.
-        }
-        let ac = ActiveChannel::new_arc_for(self);
-        self.active_channel.store(Some(ac.clone()));
-        ac
+        self.idle.get_or_create(|| ActiveChannel::new_arc_for(self))
     }
 }
+
+/// The [`RecvStream`] of an RPC started on a [`PersistentChannel`], which
+/// keeps the channel from entering idle until the RPC completes.
+type PersistentRecvStream = IdleTrackingRecvStream<BoxRecvStream, ActiveChannel>;
 
 /// Starts RPCs on the current [`ActiveChannel`], creating it if necessary.
 impl Invoke for PersistentChannel {
     type SendStream = BoxSendStream;
-    type RecvStream = BoxRecvStream;
+    type RecvStream = PersistentRecvStream;
 
     async fn invoke(
         &self,
         headers: RequestHeaders,
         options: CallOptions,
     ) -> (Self::SendStream, Self::RecvStream) {
-        self.get_active_channel().invoke(headers, options).await
+        // The guard keeps the channel out of idle while the RPC is started
+        // (including while it waits for a config or pick) and, once moved into
+        // the RecvStream, until the RPC completes.
+        let (ac, guard) = self.idle.start_call(|| ActiveChannel::new_arc_for(self));
+        let (tx, rx) = ac.invoke(headers, options).await;
+        (tx, IdleTrackingRecvStream::new(rx, guard))
     }
 }
 
@@ -893,7 +908,7 @@ mod tests {
     async fn get_state_without_connect_stays_idle() {
         let mut channel = new_channel();
         assert_eq!(channel.get_state(false), ConnectivityState::Idle);
-        assert!(channel.persistent().active_channel.load().is_none());
+        assert!(channel.persistent().idle.load().is_none());
     }
 
     #[tokio::test]
@@ -923,12 +938,34 @@ mod tests {
         }
         assert!(Arc::ptr_eq(
             first,
-            &channel.persistent().active_channel.load_full().unwrap()
+            &channel.persistent().idle.load().unwrap()
         ));
         assert_ne!(
             channel.persistent().get_state(false),
             ConnectivityState::Idle
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_enters_idle_after_idle_timeout() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        let mut channel = Channel::builder(
+            "dns:///localhost:1234",
+            Arc::new(LocalChannelCredentials::new()),
+        )
+        .idle_timeout(TIMEOUT)
+        .build();
+        assert_ne!(channel.get_state(true), ConnectivityState::Idle);
+
+        tokio::time::advance(TIMEOUT).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(channel.get_state(false), ConnectivityState::Idle);
+        assert!(channel.persistent().idle.load().is_none());
+
+        // Connecting again exits idle.
+        assert_ne!(channel.get_state(true), ConnectivityState::Idle);
     }
 
     // Fails the test instead of hanging if next() never resolves.

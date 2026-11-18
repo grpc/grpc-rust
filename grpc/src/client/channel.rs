@@ -648,10 +648,27 @@ impl ResolverChannelController {
 
 impl name_resolution::ChannelController for ResolverChannelController {
     fn update(&mut self, mut update: ResolverUpdate) -> Result<(), String> {
+        // TODO: implement proper service config error handling.
         let (builder, config) = match update.service_config.as_ref() {
             Ok(Some(sc)) => sc.lb_config(),
             _ => ServiceConfig::default_lb_policy(),
         };
+
+        // Update the health service name before the LB policy, so subchannels
+        // created during the LB policy update will start with the new name.
+        //
+        // TODO: disable health checking via a channel option.
+        let health_service_name = match update.service_config.as_ref() {
+            Ok(Some(sc)) => sc.health_check_service_name(),
+            _ => None,
+        };
+        self.health_service_name_tx.send_if_modified(|name| {
+            if *name == health_service_name {
+                return false;
+            }
+            *name = health_service_name;
+            true
+        });
 
         let cfg_selector = update.take_config_selector();
 

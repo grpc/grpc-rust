@@ -108,7 +108,7 @@ enum InMemoryResponseStreamItem {
     Message(Box<dyn Buf + Send + Sync>),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct InMemoryAddress {
+pub struct InMemoryAddress {
     id: String,
 }
 

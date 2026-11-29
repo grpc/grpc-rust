@@ -1047,6 +1047,13 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
 async fn connect_transport(
     addr: SocketAddr,
 ) -> (BoxInvoker, oneshot::Receiver<Result<(), String>>) {
+    connect_transport_with_opts(addr, &TransportOptions::default()).await
+}
+
+async fn connect_transport_with_opts(
+    addr: SocketAddr,
+    opts: &TransportOptions,
+) -> (BoxInvoker, oneshot::Receiver<Result<(), String>>) {
     let builder = GLOBAL_TRANSPORT_REGISTRY
         .get_transport(TCP_IP_NETWORK_TYPE)
         .unwrap();
@@ -1065,7 +1072,7 @@ async fn connect_transport(
             &address,
             GrpcRuntime::new(TokioRuntime::default(), UnstableToken),
             &security_opts,
-            &TransportOptions::default(),
+            opts,
         )
         .await
         .unwrap();
@@ -1397,4 +1404,220 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
         matches!(end, RequestStreamEnd::Reset(Some(Reason::CANCEL))),
         "expected the request stream to be cancelled, got {end:?}"
     );
+}
+
+#[tokio::test]
+async fn zero_initial_max_send_streams_holds_request_frames_until_server_settings() {
+    const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const FRAME_DATA: u8 = 0x00;
+    const FRAME_HEADERS: u8 = 0x01;
+    const FRAME_SETTINGS: u8 = 0x04;
+    const FLAG_ACK: u8 = 0x01;
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn read_exact(stream: &tokio::net::TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            stream.readable().await?;
+            match stream.try_read(&mut buf[offset..]) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_all(stream: &tokio::net::TcpStream, mut buf: &[u8]) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            stream.writable().await?;
+            match stream.try_write(buf) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_frame(stream: &tokio::net::TcpStream) -> (u8, u8, u32, Vec<u8>) {
+        let rt = test_runtime();
+        let mut hdr = [0u8; 9];
+        rt.timeout(IO_TIMEOUT, read_exact(stream, &mut hdr))
+            .await
+            .expect("timed out reading frame header")
+            .expect("failed reading frame header");
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let stream_id = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            rt.timeout(IO_TIMEOUT, read_exact(stream, &mut payload))
+                .await
+                .expect("timed out reading frame payload")
+                .expect("failed reading frame payload");
+        }
+        (hdr[3], hdr[4], stream_id, payload)
+    }
+
+    super::reg();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let rt = test_runtime();
+        let (stream, _) = rt
+            .timeout(IO_TIMEOUT, listener.accept())
+            .await
+            .expect("timed out waiting for client")
+            .expect("accept failed");
+
+        let mut preface = [0u8; H2_PREFACE.len()];
+        rt.timeout(IO_TIMEOUT, read_exact(&stream, &mut preface))
+            .await
+            .expect("timed out reading preface")
+            .expect("failed reading preface");
+        assert_eq!(&preface, H2_PREFACE);
+
+        // Wait for client's initial SETTINGS; no HEADERS/DATA may precede it.
+        loop {
+            let (frame_type, flags, _, _) = read_frame(&stream).await;
+            assert_ne!(
+                frame_type, FRAME_HEADERS,
+                "pipelined HEADERS before SETTINGS"
+            );
+            assert_ne!(frame_type, FRAME_DATA, "pipelined DATA before SETTINGS");
+            if frame_type == FRAME_SETTINGS && (flags & FLAG_ACK) == 0 {
+                break;
+            }
+        }
+
+        // Observe briefly to confirm request frames stay held before server SETTINGS.
+        let deadline = now() + Duration::from_millis(100);
+        let mut one = [0u8; 1];
+        while let Some(remaining) = deadline.checked_duration_since(now()) {
+            let Ok(res) = rt.timeout(remaining, stream.peek(&mut one)).await else {
+                break;
+            };
+            assert_ne!(res.expect("peek failed"), 0, "unexpected EOF");
+            let (frame_type, _, _, _) = read_frame(&stream).await;
+            assert_ne!(
+                frame_type, FRAME_HEADERS,
+                "pipelined HEADERS before SETTINGS"
+            );
+            assert_ne!(frame_type, FRAME_DATA, "pipelined DATA before SETTINGS");
+        }
+
+        // Send empty server SETTINGS + SETTINGS ACK; client should now emit HEADERS.
+        write_all(&stream, &[0, 0, 0, FRAME_SETTINGS, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        write_all(&stream, &[0, 0, 0, FRAME_SETTINGS, FLAG_ACK, 0, 0, 0, 0])
+            .await
+            .unwrap();
+
+        loop {
+            let (frame_type, _, stream_id, _) = read_frame(&stream).await;
+            if frame_type == FRAME_HEADERS {
+                assert_eq!(stream_id, 1);
+                break;
+            }
+        }
+    });
+
+    let opts = TransportOptions {
+        http2_initial_max_send_streams: Some(0),
+        ..TransportOptions::default()
+    };
+    let (conn, _disc) = connect_transport_with_opts(addr, &opts).await;
+    let (mut tx, _rx) = conn
+        .invoke(
+            RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),
+            CallOptions::default(),
+        )
+        .await;
+    let req = WrappedEchoRequest(EchoRequest {
+        message: "a".repeat(16 * 1024),
+    });
+    let _ = tx.send(&req, SendOptions::new().with_final_msg(true)).await;
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn default_pipelines_request_frames_before_server_settings() {
+    const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const FRAME_HEADERS: u8 = 0x01;
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn read_exact(stream: &tokio::net::TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            stream.readable().await?;
+            match stream.try_read(&mut buf[offset..]) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    super::reg();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let rt = test_runtime();
+        let (stream, _) = rt
+            .timeout(IO_TIMEOUT, listener.accept())
+            .await
+            .expect("timed out waiting for client")
+            .expect("accept failed");
+
+        let mut preface = [0u8; H2_PREFACE.len()];
+        rt.timeout(IO_TIMEOUT, read_exact(&stream, &mut preface))
+            .await
+            .expect("timed out reading preface")
+            .expect("failed reading preface");
+        assert_eq!(&preface, H2_PREFACE);
+
+        // Without sending server SETTINGS, the default transport pipelines HEADERS.
+        loop {
+            let mut hdr = [0u8; 9];
+            rt.timeout(IO_TIMEOUT, read_exact(&stream, &mut hdr))
+                .await
+                .expect("timed out waiting for pipelined HEADERS")
+                .expect("failed reading frame header");
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let stream_id = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
+            if len > 0 {
+                let mut payload = vec![0u8; len];
+                rt.timeout(IO_TIMEOUT, read_exact(&stream, &mut payload))
+                    .await
+                    .expect("timed out reading frame payload")
+                    .expect("failed reading frame payload");
+            }
+            if hdr[3] == FRAME_HEADERS {
+                assert_eq!(stream_id, 1);
+                break;
+            }
+        }
+    });
+
+    let (conn, _disc) = connect_transport(addr).await;
+    let (mut tx, _rx) = conn
+        .invoke(
+            RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),
+            CallOptions::default(),
+        )
+        .await;
+    let req = WrappedEchoRequest(EchoRequest {
+        message: "hello".to_string(),
+    });
+    let _ = tx.send(&req, SendOptions::new().with_final_msg(true)).await;
+
+    server.await.unwrap();
 }

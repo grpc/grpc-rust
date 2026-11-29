@@ -76,6 +76,7 @@ pub struct Endpoint {
     pub(crate) http2_keep_alive_while_idle: Option<bool>,
     pub(crate) http2_header_table_size: Option<u32>,
     pub(crate) http2_max_header_list_size: Option<u32>,
+    pub(crate) http2_initial_max_send_streams: Option<usize>,
     pub(crate) http2_max_concurrent_reset_streams: Option<usize>,
     pub(crate) http2_reset_stream_duration: Option<Duration>,
     pub(crate) http2_max_local_error_reset_streams: Option<Option<usize>>,
@@ -129,6 +130,7 @@ impl Endpoint {
             http2_keep_alive_while_idle: None,
             http2_header_table_size: None,
             http2_max_header_list_size: None,
+            http2_initial_max_send_streams: None,
             http2_max_concurrent_reset_streams: None,
             http2_reset_stream_duration: None,
             http2_max_local_error_reset_streams: None,
@@ -163,6 +165,7 @@ impl Endpoint {
             http2_keep_alive_while_idle: None,
             http2_header_table_size: None,
             http2_max_header_list_size: None,
+            http2_initial_max_send_streams: None,
             http2_max_concurrent_reset_streams: None,
             http2_reset_stream_duration: None,
             http2_max_local_error_reset_streams: None,
@@ -517,6 +520,27 @@ impl Endpoint {
     pub fn http2_max_header_list_size(self, size: u32) -> Self {
         Endpoint {
             http2_max_header_list_size: Some(size),
+            ..self
+        }
+    }
+
+    /// Sets the initial maximum number of locally initiated (send) streams
+    /// allowed before receiving the server's initial HTTP/2 `SETTINGS` frame.
+    ///
+    /// Once the server's initial `SETTINGS` frame arrives, this limit is
+    /// replaced by the server's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`
+    /// (or unbounded if omitted).
+    ///
+    /// Set this to `0` to wait for the server's initial `SETTINGS` frame
+    /// before sending request `HEADERS` and `DATA` frames (avoiding
+    /// pre-`SETTINGS` pipelining at the cost of one RTT on connection setup).
+    ///
+    /// Passing `None` leaves the transport default unchanged. Uses `hyper`'s
+    /// default otherwise.
+    #[must_use]
+    pub fn http2_initial_max_send_streams(self, initial: impl Into<Option<usize>>) -> Self {
+        Endpoint {
+            http2_initial_max_send_streams: initial.into(),
             ..self
         }
     }

@@ -438,6 +438,10 @@ impl Transport for TransportBuilder {
             settings.max_header_list_size(val);
         }
 
+        if let Some(val) = opts.http2_initial_max_send_streams {
+            settings.initial_max_send_streams(val);
+        }
+
         let transport_fut = match self.network_type {
             NetworkType::Tcp => {
                 let addr: SocketAddr =

@@ -181,8 +181,7 @@ impl PickFirstPolicy {
                 // work method via our work scheduler.
                 channel_controller.new_subchannel(&addr, self.work_scheduler.clone())
             };
-            // A shared subchannel may already be failing. Reused subchannels'
-            // errors were recorded when they arrived. This may result in an
+            // A shared subchannel may already be failing. This may result in an
             // error that is not the latest if multiple subchannels are failing,
             // but any of these errors are valid.
             if state.connectivity_state == ConnectivityState::TransientFailure

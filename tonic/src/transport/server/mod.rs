@@ -237,7 +237,7 @@ impl<L> Server<L> {
     ///
     /// If [`timeout`] is not called, the server does not impose a per-request deadline.
     /// Clients may still send a [`grpc-timeout`][spec] metadata header (for example via
-    /// [`Endpoint::timeout`]), which is enforced even when no server timeout is configured.
+    /// [`Request::set_timeout`]), which is enforced even when no server timeout is configured.
     ///
     /// # Precedence
     ///
@@ -281,7 +281,7 @@ impl<L> Server<L> {
     /// ```
     ///
     /// [`timeout`]: Server::timeout
-    /// [`Endpoint::timeout`]: crate::transport::channel::Endpoint::timeout
+    /// [`Request::set_timeout`]: crate::Request::set_timeout
     /// [`TimeoutExpired`]: crate::TimeoutExpired
     /// [`Status`]: crate::Status
     /// [`Code::Cancelled`]: crate::Code::Cancelled

@@ -364,7 +364,7 @@ impl PickFirstPolicy {
     fn subchannel_is_selected(&self, subchannel: &Arc<dyn Subchannel>) -> bool {
         self.selected
             .as_ref()
-            .is_some_and(|sel| sel.address() == subchannel.address())
+            .is_some_and(|sel| Arc::ptr_eq(sel, subchannel))
     }
 
     /// Returns true if the subchannel is in the current subchannel list. A

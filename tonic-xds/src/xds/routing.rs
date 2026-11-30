@@ -46,7 +46,9 @@ use tokio::sync::watch;
 
 use crate::client::cluster::ClusterRef;
 use crate::client::retry::RetryClassifierFactory;
-use crate::client::route::{AcquiredConfig, RouteDecision, RouteInput, Router, RoutingSnapshot};
+use crate::client::route::{
+    AcquiredConfig, ClusterEntry, RouteDecision, RouteInput, Router, RoutingSnapshot,
+};
 use crate::common::async_util::AbortOnDrop;
 use crate::xds::cache::{
     CacheSender, CacheWatch, ClusterError, ClusterSnapshot, ClusterWatches, XdsCache,
@@ -79,9 +81,10 @@ enum RouterState {
 ///
 /// The watch task also owns a client and CDS/EDS watch senders for each healthy
 /// cluster the route config references (see [`ClusterSet`]). Each
-/// [`RouteDecision`] carries its cluster's client, or the [`ClusterError`] for
-/// the LB stage to fail the attempt with. Requests arriving while top-level
-/// LDS/RDS has failed fail immediately with `UNAVAILABLE`.
+/// [`RouteDecision`] carries its cluster's client (or [`ClusterError`] for the
+/// LB stage to fail the attempt with) and its resolved CDS resource. Requests
+/// arriving while top-level LDS/RDS has failed fail immediately with
+/// `UNAVAILABLE`.
 ///
 /// The first RPC blocks (up to `ready_timeout`, defaulting to
 /// [`DEFAULT_READY_TIMEOUT`], or without an internal timeout when `None`) until
@@ -103,8 +106,9 @@ impl XdsRouter {
     /// letting a non-gRPC transport interpret `retry_on` for that transport.
     ///
     /// Spawns a background task that reconciles cluster feeds on every snapshot
-    /// and rebuilds the local [`RoutingSnapshot`] whenever the route config or
-    /// cluster outcomes change. The task is aborted when this router is dropped.
+    /// and rebuilds the local [`RoutingSnapshot`] whenever the route config,
+    /// cluster outcomes, or cluster CDS resources change. The task is aborted
+    /// when this router is dropped.
     pub(crate) fn new<F>(
         cache: &XdsCache,
         retry_factory: Arc<dyn RetryClassifierFactory>,
@@ -135,7 +139,7 @@ impl XdsRouter {
                                 Arc::clone(&config.route_config),
                                 config.virtual_host_index,
                                 retry_factory.as_ref(),
-                                clusters.outcomes(&config.clusters),
+                                clusters.entries(&config.clusters),
                             ));
                             state_slot
                                 .store(Some(Arc::new(RouterState::Ready(Arc::clone(&snapshot)))));
@@ -269,10 +273,12 @@ where
         changed
     }
 
-    fn outcomes(
+    /// The [`ClusterEntry`] of each cluster in `clusters`, which the set was
+    /// last reconciled against.
+    fn entries(
         &self,
         clusters: &HashMap<String, Result<ClusterSnapshot, ClusterError>>,
-    ) -> HashMap<String, Result<ClusterRef, ClusterError>> {
+    ) -> HashMap<String, ClusterEntry> {
         clusters
             .iter()
             .map(|(name, res)| {
@@ -283,7 +289,8 @@ where
                     },
                     Err(err) => Err(err.clone()),
                 };
-                (name.clone(), outcome)
+                let cds = res.as_ref().ok().map(|snap| Arc::clone(&snap.cluster));
+                (name.clone(), ClusterEntry { outcome, cds })
             })
             .collect()
     }
@@ -363,9 +370,10 @@ fn resolve_route(
     };
 
     // A failed cluster still routes; the LB stage fails the attempt (gRFC A74).
-    let cluster_ref = rc
-        .cluster_outcome(&cluster)
-        .map(|outcome| outcome.cloned().map_err(Clone::clone));
+    let (cluster_ref, cluster_cds) = match rc.cluster_entry(&cluster) {
+        Some(entry) => (Some(entry.outcome.clone()), entry.cds.clone()),
+        None => (None, None),
+    };
 
     // Retry config for the matched route, pre-compiled at `route_idx` in the
     // same snapshot we routed on so retry and routing act on one RDS version.
@@ -385,6 +393,7 @@ fn resolve_route(
 
     Ok(RouteDecision {
         cluster_ref,
+        cluster_cds,
         cluster,
         request_hash,
         retry_config,
@@ -1484,6 +1493,20 @@ mod tests {
         client
     }
 
+    /// Routes a request and returns the CDS resource its decision carries, by
+    /// pointer.
+    fn routed_cds(router: &XdsRouter) -> Option<*const ClusterResource> {
+        let headers = http::HeaderMap::new();
+        let input = RouteInput {
+            authority: "svc",
+            path: "/",
+            headers: &headers,
+        };
+        let config = router.snapshot().expect("config");
+        let decision = router.route(&input, &config).unwrap();
+        decision.cluster_cds.as_ref().map(Arc::as_ptr)
+    }
+
     #[tokio::test]
     async fn xds_router_owns_clients_of_referenced_clusters() {
         let cache = Arc::new(XdsCache::new());
@@ -1598,7 +1621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xds_router_forwards_cds_and_eds_without_rebuilding_routing_snapshot() {
+    async fn xds_router_forwards_cds_and_eds_rebuilding_snapshot_only_for_cds() {
         use crate::xds::resource::circuit_breaking::CircuitBreakingConfig;
         use crate::xds::resource::cluster::LbPolicy;
 
@@ -1659,19 +1682,24 @@ mod tests {
         assert_eq!(name, "cluster-a");
         assert!(Arc::ptr_eq(&watches.cluster.next().await.unwrap(), &c0));
         assert!(Arc::ptr_eq(&watches.endpoints.next().await.unwrap(), &ep0));
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&c0)));
 
-        // Pure CDS and EDS updates forward to ClusterWatches without rebuilding RoutingSnapshot.
+        // A CDS update forwards to ClusterWatches and rebuilds RoutingSnapshot
+        // so routes carry the updated resource.
         let c1 = make_cluster();
         publish(&cache, &c1, &ep0, None);
         tokio::task::yield_now().await;
         assert!(Arc::ptr_eq(&watches.cluster.next().await.unwrap(), &c1));
-        assert!(Arc::ptr_eq(&router.snapshot().unwrap(), &initial_snapshot));
+        let snapshot = router.snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&snapshot, &initial_snapshot));
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&c1)));
 
+        // An EDS update forwards to ClusterWatches without rebuilding it.
         let ep1 = make_endpoints();
         publish(&cache, &c1, &ep1, None);
         tokio::task::yield_now().await;
         assert!(Arc::ptr_eq(&watches.endpoints.next().await.unwrap(), &ep1));
-        assert!(Arc::ptr_eq(&router.snapshot().unwrap(), &initial_snapshot));
+        assert!(Arc::ptr_eq(&router.snapshot().unwrap(), &snapshot));
 
         // A new note alone, e.g. from an ambient error, leaves the cluster as is.
         publish(&cache, &c1, &ep1, Some("LDS resource 'listener': NACKed"));
@@ -1684,7 +1712,7 @@ mod tests {
         })
         .await;
         assert!(update.is_err(), "unchanged resources must not be forwarded");
-        assert!(Arc::ptr_eq(&router.snapshot().unwrap(), &initial_snapshot));
+        assert!(Arc::ptr_eq(&router.snapshot().unwrap(), &snapshot));
         assert!(
             watches_rx.try_recv().is_err(),
             "cluster must not be rebuilt"
@@ -1755,15 +1783,16 @@ mod tests {
                 simple_route("/bad", "broken"),
             ],
         }]));
+        let healthy = Arc::new(ClusterResource {
+            name: "healthy".into(),
+            eds_service_name: None,
+            lb_policy: LbPolicy::RoundRobin,
+            security: None,
+            circuit_breaking: CircuitBreakingConfig::default(),
+            outlier_detection: Default::default(),
+        });
         let healthy_snap = || ClusterSnapshot {
-            cluster: Arc::new(ClusterResource {
-                name: "healthy".into(),
-                eds_service_name: None,
-                lb_policy: LbPolicy::RoundRobin,
-                security: None,
-                circuit_breaking: CircuitBreakingConfig::default(),
-                outlier_detection: Default::default(),
-            }),
+            cluster: Arc::clone(&healthy),
             endpoints: Some(Arc::new(EndpointsResource {
                 cluster_name: "healthy".into(),
                 localities: vec![],
@@ -1817,6 +1846,8 @@ mod tests {
             .expect("healthy route succeeds");
         assert_eq!(ok_decision.cluster, "healthy");
         assert!(matches!(ok_decision.cluster_ref, Some(Ok(_))));
+        let cds = ok_decision.cluster_cds.expect("decision carries CDS");
+        assert!(Arc::ptr_eq(&cds, &healthy));
 
         // A failed cluster still routes; the decision carries its error for the
         // LB stage to fail the attempt with.
@@ -1834,6 +1865,7 @@ mod tests {
             panic!("decision carries the cluster error");
         };
         assert_eq!(err.to_string(), "CDS resource 'broken': does not exist");
+        assert!(bad_decision.cluster_cds.is_none());
 
         // If the healthy cluster later fails, its watches close cleanly.
         cache.publish(Arc::new(XdsConfig {
@@ -1863,22 +1895,26 @@ mod tests {
         use crate::xds::resource::cluster::LbPolicy;
 
         let rc = make_route_config("cluster-a");
-        let cluster = Arc::new(ClusterResource {
-            name: "cluster-a".into(),
-            eds_service_name: None,
-            lb_policy: LbPolicy::RoundRobin,
-            security: None,
-            circuit_breaking: CircuitBreakingConfig::default(),
-            outlier_detection: Default::default(),
-        });
-        let publish = |cache: &XdsCache, endpoints: Option<Arc<EndpointsResource>>| {
+        let make_cluster = || {
+            Arc::new(ClusterResource {
+                name: "cluster-a".into(),
+                eds_service_name: None,
+                lb_policy: LbPolicy::RoundRobin,
+                security: None,
+                circuit_breaking: CircuitBreakingConfig::default(),
+                outlier_detection: Default::default(),
+            })
+        };
+        let publish = |cache: &XdsCache,
+                       cluster: &Arc<ClusterResource>,
+                       endpoints: Option<Arc<EndpointsResource>>| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
                     "cluster-a".to_string(),
                     Ok(ClusterSnapshot {
-                        cluster: Arc::clone(&cluster),
+                        cluster: Arc::clone(cluster),
                         resolution_note: endpoints
                             .is_none()
                             .then(|| "EDS resource 'cluster-a': does not exist".into()),
@@ -1889,7 +1925,8 @@ mod tests {
         };
 
         let cache = Arc::new(XdsCache::new());
-        publish(&cache, None);
+        let cluster = make_cluster();
+        publish(&cache, &cluster, None);
         let (watches_tx, mut watches_rx) = tokio::sync::mpsc::unbounded_channel();
         let router = XdsRouter::new(
             &cache,
@@ -1918,16 +1955,18 @@ mod tests {
         };
 
         // Without endpoints the cluster is not provisioned, but still routes,
-        // carrying the note for the LB stage to fail the attempt with.
+        // carrying the note for the LB stage to fail the attempt with, and its
+        // CDS resource.
         assert!(watches_rx.try_recv().is_err());
         assert_carries_note();
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&cluster)));
 
         // Once EDS resolves, the cluster is provisioned with those endpoints.
         let endpoints = Arc::new(EndpointsResource {
             cluster_name: "cluster-a".into(),
             localities: vec![],
         });
-        publish(&cache, Some(Arc::clone(&endpoints)));
+        publish(&cache, &cluster, Some(Arc::clone(&endpoints)));
         tokio::task::yield_now().await;
         let mut watches = watches_rx.recv().await.expect("cluster provisioned");
         assert!(Arc::ptr_eq(
@@ -1935,18 +1974,28 @@ mod tests {
             &endpoints
         ));
         routed_client(&router);
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&cluster)));
 
         // A later EDS failure drops the provisioned cluster, closing its
         // watches, and routes carry the note until EDS recovers.
-        publish(&cache, None);
+        publish(&cache, &cluster, None);
         tokio::task::yield_now().await;
         assert!(watches.endpoints.next().await.is_none());
         assert_carries_note();
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&cluster)));
 
-        publish(&cache, Some(Arc::clone(&endpoints)));
+        // A CDS update meanwhile leaves the note, but routes carry the update.
+        let updated = make_cluster();
+        publish(&cache, &updated, None);
+        tokio::task::yield_now().await;
+        assert_carries_note();
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&updated)));
+
+        publish(&cache, &updated, Some(Arc::clone(&endpoints)));
         tokio::task::yield_now().await;
         watches_rx.recv().await.expect("cluster provisioned again");
         routed_client(&router);
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&updated)));
     }
 
     #[tokio::test]
@@ -2022,7 +2071,7 @@ mod tests {
         tokio::task::yield_now().await;
         let snapshot = router.snapshot().unwrap();
         assert!(!Arc::ptr_eq(&snapshot, &initial));
-        let Some(Err(err)) = snapshot.cluster_outcome("failed") else {
+        let Some(Err(err)) = snapshot.cluster_entry("failed").map(|entry| &entry.outcome) else {
             panic!("failed cluster carries its error");
         };
         assert_eq!(err.to_string(), note);

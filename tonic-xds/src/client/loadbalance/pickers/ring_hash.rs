@@ -226,6 +226,7 @@ mod tests {
             retry_config: None,
             max_stream_duration: None,
             cluster_ref: None,
+            cluster_cds: None,
         });
         r
     }

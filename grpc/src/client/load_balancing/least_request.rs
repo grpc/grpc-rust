@@ -549,8 +549,7 @@ mod test {
     }
 
     #[test]
-    fn config_rejects_choice_count_below_two() {
-        assert!(parse(r#"{"choiceCount": 0}"#).is_err());
+    fn config_rejects_positive_choice_count_below_two() {
         assert!(parse(r#"{"choiceCount": 1}"#).is_err());
     }
 

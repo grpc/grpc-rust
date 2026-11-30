@@ -29,10 +29,10 @@ use std::sync::Arc;
 
 use crate::StatusCodeError;
 use crate::StatusError;
-use crate::client::RequestHeaders;
 use crate::client::load_balancing::ChannelController;
 use crate::client::load_balancing::LbPolicy;
 use crate::client::load_balancing::LbState;
+use crate::client::load_balancing::PickOptions;
 use crate::client::load_balancing::PickResult;
 use crate::client::load_balancing::Picker;
 use crate::client::load_balancing::WorkData;
@@ -89,7 +89,7 @@ impl<T> SubchannelSharing<T> {
             let Some(ext_subchannel) = weak.upgrade() else {
                 continue;
             };
-            work_scheduler.schedule_work(Some(Box::new(SubchannelUpdate::new(
+            work_scheduler.schedule_work(Some(WorkData::new(SubchannelUpdate::new(
                 ext_subchannel,
                 update.state.clone(),
             ))));
@@ -172,7 +172,7 @@ impl<T: LbPolicy> LbPolicy for SubchannelSharing<T> {
         // is only ever touched from the channel's work loop.
         let data = match data.map(|d| d.downcast::<SharingWork>()) {
             Some(Ok(work)) => {
-                return match *work {
+                return match work {
                     SharingWork::InternalUpdate(u) => self.deliver_subchannel_update(u),
                     SharingWork::Released(sc) => self.release_subchannel(&sc),
                 };
@@ -235,7 +235,9 @@ impl Drop for SharedSubchannel {
         // instead.  The cloned delegate identifies the entry to clean up, and
         // keeps the internal subchannel alive until that happens.
         self.work_scheduler
-            .schedule_work(Some(Box::new(SharingWork::Released(self.delegate.clone()))));
+            .schedule_work(Some(WorkData::new(SharingWork::Released(
+                self.delegate.clone(),
+            ))));
     }
 }
 
@@ -264,7 +266,7 @@ impl WorkScheduler for SubchannelUpdateForwarder {
             }
         };
         self.work_scheduler
-            .schedule_work(Some(Box::new(SharingWork::InternalUpdate(*update))));
+            .schedule_work(Some(WorkData::new(SharingWork::InternalUpdate(update))));
     }
 }
 
@@ -353,8 +355,8 @@ impl UnwrapPicker {
 }
 
 impl Picker for UnwrapPicker {
-    fn pick(&self, request: &RequestHeaders) -> PickResult {
-        let result = self.delegate.pick(request);
+    fn pick(&self, options: PickOptions<'_>) -> PickResult {
+        let result = self.delegate.pick(options);
         match result {
             PickResult::Pick(mut pick) => {
                 let Some(subchannel) = pick.subchannel.downcast_ref::<SharedSubchannel>() else {
@@ -382,6 +384,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::client::CallOptions;
     use crate::client::ConnectivityState;
     use crate::client::load_balancing::DynLbConfig;
     use crate::client::load_balancing::LbPolicy;
@@ -401,7 +404,7 @@ mod tests {
     use crate::client::name_resolution::ResolverUpdate;
     use crate::core::Address;
     use crate::metadata::MetadataMap;
-    use crate::rt::default_runtime;
+    use crate::rt::test_runtime;
 
     // Constructs the test environment for SubchannelSharing tests, wrapping a
     // StubPolicy with the given funcs.
@@ -413,7 +416,7 @@ mod tests {
         TestEnv::new(|work_scheduler| {
             let options = LbPolicyOptions {
                 work_scheduler: work_scheduler.clone(),
-                runtime: default_runtime(),
+                runtime: test_runtime(),
             };
             SubchannelSharing::new(StubPolicy::new(funcs, options), work_scheduler)
         })
@@ -739,7 +742,7 @@ mod tests {
                     sc: Arc<dyn Subchannel>,
                 }
                 impl Picker for MockPicker {
-                    fn pick(&self, _req: &RequestHeaders) -> PickResult {
+                    fn pick(&self, _options: PickOptions<'_>) -> PickResult {
                         PickResult::Pick(Pick {
                             subchannel: self.sc.clone(),
                             metadata: MetadataMap::new(),
@@ -761,7 +764,9 @@ mod tests {
         let state = env.expect_picker_update();
 
         let req = new_request_headers();
-        let result = state.picker.pick(&req);
+        let result = state
+            .picker
+            .pick(PickOptions::new(&req, &CallOptions::new()));
         let PickResult::Pick(pick) = result else {
             panic!("expected Pick")
         };
@@ -918,7 +923,7 @@ mod tests {
                 .send(TestEvent::NewSubchannel(subchannel.clone()))
                 .unwrap();
             // Report the initial state before returning.
-            work_scheduler.schedule_work(Some(Box::new(SubchannelUpdate::new(
+            work_scheduler.schedule_work(Some(WorkData::new(SubchannelUpdate::new(
                 subchannel.clone(),
                 SubchannelState::idle(),
             ))));
@@ -976,7 +981,7 @@ mod tests {
             },
             LbPolicyOptions {
                 work_scheduler: work_scheduler.clone(),
-                runtime: default_runtime(),
+                runtime: test_runtime(),
             },
         );
 

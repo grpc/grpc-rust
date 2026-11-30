@@ -28,6 +28,7 @@
 //! - ADS stream management (connection, reconnection, etc.)
 //! - Resource subscription and watching
 //! - Version/nonce tracking and ACK/NACK
+//! - Snapshots of the resource cache for config dumps such as CSDS (gRFC A40)
 //!
 //! It does NOT contain gRPC-specific logic such as:
 //! - LDS -> RDS -> CDS -> EDS cascading
@@ -49,17 +50,19 @@
 //! let client = XdsClient::builder(config, transport, codec, runtime).build();
 //!
 //! // Watch for Listener resources
-//! let mut watcher = client.watch::<Listener>("my-listener").await;
+//! let mut watcher = client.watch::<Listener>("my-listener");
+//! // Keep the cascading watcher alive across listener updates.
+//! let mut route_watcher = None;
 //! while let Some(event) = watcher.next().await {
 //!     match event {
 //!         ResourceEvent::ResourceChanged { result: Ok(resource), done } => {
 //!             // Process the resource, possibly add cascading watches.
-//!             client.watch::<RouteConfiguration>(&resource.route_name()).await;
+//!             route_watcher = Some(client.watch::<RouteConfiguration>(&resource.route_name()));
 //!             // Signal is sent automatically when done is dropped
 //!         }
 //!         ResourceEvent::ResourceChanged { result: Err(error), .. } => {
-//!             // Resource was invalidated (validation error or deleted)
-//!             eprintln!("Resource invalidated: {}", error);
+//!             // No usable resource (invalid or does not exist)
+//!             eprintln!("Resource unavailable: {}", error);
 //!         }
 //!         ResourceEvent::AmbientError { error, .. } => {
 //!             // Non-fatal error, continue using cached resource
@@ -78,6 +81,7 @@
 pub mod client;
 pub mod codec;
 pub mod error;
+pub mod lrs;
 pub mod message;
 pub mod metrics;
 pub mod resource;
@@ -86,6 +90,7 @@ pub mod transport;
 
 pub use client::config::{ClientConfig, ServerConfig};
 pub use client::retry::{Backoff, RetryPolicy};
+pub use client::snapshot::{AcceptedResource, RejectedUpdate, ResourceSnapshot, ResourceStatus};
 pub use client::watch::{ProcessingDone, ResourceEvent, ResourceWatcher};
 pub use client::{XdsClient, XdsClientBuilder};
 pub use codec::XdsCodec;
@@ -95,7 +100,7 @@ pub use metrics::{Instrument, InstrumentKind, KeyValue, MetricsRecorder, StringV
 
 pub use resource::{DecodeResult, DecodedResource, Resource};
 pub use runtime::Runtime;
-pub use transport::{Transport, TransportBuilder, TransportStream};
+pub use transport::{Transport, TransportBuilder, TransportReceiver, TransportSender};
 
 // Tokio runtime
 #[cfg(feature = "rt-tokio")]

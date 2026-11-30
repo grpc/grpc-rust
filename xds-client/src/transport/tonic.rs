@@ -30,19 +30,20 @@
 
 use crate::client::config::ServerConfig;
 use crate::error::{Error, Result};
-use crate::transport::{Transport, TransportBuilder, TransportStream};
+use crate::transport::{Transport, TransportBuilder, TransportReceiver, TransportSender};
 use bytes::{Buf, BufMut, Bytes};
 use http::uri::PathAndQuery;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_stream::StreamExt as _;
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Status, Streaming};
 
-/// Per-stream call credentials for the ADS stream (e.g. a bearer token).
+/// Per-stream call credentials for xDS streams (e.g. a bearer token).
 ///
 /// Attached on each (re)connect, only when the channel is secure.
 #[tonic::async_trait]
@@ -61,28 +62,30 @@ pub trait TonicCallCredentials: Send + Sync + std::fmt::Debug + 'static {
     }
 }
 
-/// The gRPC path for the ADS StreamAggregatedResources RPC.
-const ADS_PATH: &str =
-    "/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources";
-
-const ADS_CHANNEL_BUFFER_SIZE: usize = 16;
+const SEND_CHANNEL_BUFFER_SIZE: usize = 16;
 
 /// Default timeout for establishing the TCP/TLS connection to the xDS server.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default HTTP/2 keepalive PING interval on the ADS channel.
+/// Default HTTP/2 keepalive PING interval on the channel.
 ///
-/// The ADS stream is mostly idle from the client's perspective (the server
-/// only pushes on resource changes), so without keepalives a half-open
+/// xDS streams are mostly idle from the client's perspective (e.g. an ADS
+/// server only pushes on resource changes), so without keepalives a half-open
 /// connection — e.g. after an xDS server restart where the RST/GOAWAY was
 /// lost, or a dropped conntrack/NAT entry — is undetectable: `recv()` on the
-/// stream pends forever and the client keeps serving its last known
-/// resources. Keepalives surface such connections as transport errors, which
-/// triggers the worker's reconnect + re-subscribe path.
-const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// stream pends forever, and the client keeps serving its last known
+/// resources, or reporting load to nowhere. Keepalives surface such
+/// connections as transport errors, which triggers the workers' reconnect
+/// path.
+///
+/// Five minutes matches other gRPC clients' default keepalive.
+/// Also matches the A8 server side `PERMIT_KEEPALIVE_TIME` default.
+const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Default time to wait for a keepalive PING ack before closing the connection.
-const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// Matches other gRPC clients' default keepalive timeout.
+const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A codec that passes bytes through without serialization.
 ///
@@ -138,7 +141,7 @@ impl Decoder for BytesDecoder {
     }
 }
 
-/// Factory for creating ADS streams using tonic.
+/// Factory for creating xDS streams using tonic.
 #[derive(Clone, Debug)]
 pub struct TonicTransport {
     channel: Channel,
@@ -224,7 +227,7 @@ pub struct TonicTransportBuilder {
     #[cfg(feature = "_tonic-tls-any")]
     tls_config_factory: Option<TlsConfigFactory>,
 
-    /// Per-stream call credentials for the ADS stream.
+    /// Per-stream call credentials for xDS streams.
     call_creds: Option<Arc<dyn TonicCallCredentials>>,
 
     /// Timeout for establishing the connection to the xDS server.
@@ -236,10 +239,10 @@ pub struct TonicTransportBuilder {
     /// Time to wait for a keepalive PING ack before closing the connection.
     keep_alive_timeout: Duration,
 
-    /// Maximum size of a decoded ADS response; `None` leaves tonic's default.
+    /// Maximum size of a decoded response; `None` leaves tonic's default.
     max_decoding_message_size: Option<usize>,
 
-    /// Maximum size of an encoded ADS request; `None` leaves tonic's default.
+    /// Maximum size of an encoded request; `None` leaves tonic's default.
     max_encoding_message_size: Option<usize>,
 }
 
@@ -288,12 +291,12 @@ impl TonicTransportBuilder {
         self
     }
 
-    /// Configure HTTP/2 keepalives on the ADS channel.
+    /// Configure HTTP/2 keepalives on the channel.
     ///
-    /// A PING is sent every `interval` (even while the stream is idle); if no
+    /// A PING is sent every `interval` (even while streams are idle); if no
     /// ack arrives within `timeout` the connection is closed, surfacing a
-    /// transport error that triggers reconnect + re-subscription. Pass
-    /// `interval = None` to disable keepalives.
+    /// transport error that triggers a reconnect. Pass `interval = None` to
+    /// disable keepalives.
     pub fn with_keep_alive(mut self, interval: Option<Duration>, timeout: Duration) -> Self {
         self.keep_alive_interval = interval;
         self.keep_alive_timeout = timeout;
@@ -310,10 +313,12 @@ impl TonicTransportBuilder {
         self
     }
 
-    /// Construct the TLS configuration each time a connection is created.
+    /// Construct the TLS configuration when preparing a new channel.
     ///
-    /// The factory is called from [`build`](TransportBuilder::build), including
-    /// every reconnect, so callers can supply refreshed certificate material.
+    /// The factory is evaluated by [`connect_channel`](Self::connect_channel),
+    /// including calls from [`build`](TransportBuilder::build), after URI/security
+    /// validation. It is not re-evaluated for tonic's internal reconnects on an
+    /// existing channel.
     #[cfg(feature = "_tonic-tls-any")]
     pub fn with_tls_config_factory<F>(mut self, factory: F) -> Self
     where
@@ -323,7 +328,7 @@ impl TonicTransportBuilder {
         self
     }
 
-    /// Set per-stream call credentials for the ADS stream (e.g. `google_default`).
+    /// Set per-stream call credentials for xDS streams (e.g. `google_default`).
     ///
     /// Attached on each (re)connect, only over a secure channel; over an insecure
     /// channel, [`build`](TransportBuilder::build) fails. Not refreshed mid-stream.
@@ -332,7 +337,7 @@ impl TonicTransportBuilder {
         self
     }
 
-    /// Limit the size of a decoded ADS response, in bytes.
+    /// Limit the size of a decoded response, in bytes.
     ///
     /// Defaults to tonic's 4 MiB. A control plane whose response exceeds the
     /// limit breaks the stream, so raise it to match the largest resource set
@@ -342,12 +347,50 @@ impl TonicTransportBuilder {
         self
     }
 
-    /// Limit the size of an encoded ADS request, in bytes.
+    /// Limit the size of an encoded request, in bytes.
     ///
     /// Defaults to tonic's `usize::MAX`.
     pub fn with_max_encoding_message_size(mut self, limit: usize) -> Self {
         self.max_encoding_message_size = Some(limit);
         self
+    }
+
+    /// Create a transport from a custom channel connection future.
+    ///
+    /// `secure = true` declares that the channel guarantees server authentication,
+    /// confidentiality, and integrity. The declaration is trusted, not verified.
+    /// Call-credential requirements are checked against this declaration before
+    /// the connection future is polled.
+    ///
+    /// The connection future owns URI handling, TLS, timeouts, and keepalives.
+    /// This builder applies call credentials and message-size limits.
+    pub async fn build_with_channel<F>(&self, connect: F, secure: bool) -> Result<TonicTransport>
+    where
+        F: Future<Output = Result<Channel>> + Send,
+    {
+        self.validate_call_credentials_security(secure)?;
+        Ok(self.transport_from_channel(connect.await?))
+    }
+
+    fn validate_call_credentials_security(&self, secure: bool) -> Result<()> {
+        if let Some(creds) = &self.call_creds
+            && creds.requires_secure_transport()
+            && !secure
+        {
+            return Err(Error::CallCredentials(
+                "call credentials require a secure transport".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn transport_from_channel(&self, channel: Channel) -> TonicTransport {
+        TonicTransport {
+            channel,
+            call_creds: self.call_creds.clone(),
+            max_decoding_message_size: self.max_decoding_message_size,
+            max_encoding_message_size: self.max_encoding_message_size,
+        }
     }
 
     /// Prepend `https://` to a scheme-less `server_uri` on the secure path.
@@ -364,12 +407,14 @@ impl TonicTransportBuilder {
         }
         raw.to_string()
     }
-}
 
-impl TransportBuilder for TonicTransportBuilder {
-    type Transport = TonicTransport;
-
-    async fn build(&self, server: &ServerConfig) -> Result<Self::Transport> {
+    /// Establish a channel to an xDS management server.
+    ///
+    /// Applies this builder's URI/TLS validation, connection timeout, and
+    /// HTTP/2 keepalive settings. A configured TLS factory is evaluated while
+    /// preparing the channel. Call-credential security requirements are checked,
+    /// but no stream is created and no call credentials are sent.
+    pub async fn connect_channel(&self, server: &ServerConfig) -> Result<Channel> {
         // With no TLS backend compiled in, `tls_configured` stays false.
         #[cfg(feature = "_tonic-tls-any")]
         let tls_configured = self.tls_config_factory.is_some();
@@ -400,14 +445,7 @@ impl TransportBuilder for TonicTransportBuilder {
         }
 
         // Fail before connecting, so credentials stay off an insecure channel.
-        if let Some(creds) = &self.call_creds
-            && creds.requires_secure_transport()
-            && !secure
-        {
-            return Err(Error::CallCredentials(
-                "call credentials require a secure transport".into(),
-            ));
-        }
+        self.validate_call_credentials_security(secure)?;
 
         // `Endpoint::from_shared` routes `unix://` URIs to tonic's UDS connector.
         // Required for control planes like Istio's grpc-agent that ship `unix:///etc/istio/proxy/XDS`.
@@ -429,24 +467,36 @@ impl TransportBuilder for TonicTransportBuilder {
             None => endpoint,
         };
 
-        let channel = endpoint
+        endpoint
             .connect()
             .await
-            .map_err(|e| Error::Connection(e.to_string()))?;
-
-        Ok(TonicTransport {
-            channel,
-            call_creds: self.call_creds.clone(),
-            max_decoding_message_size: self.max_decoding_message_size,
-            max_encoding_message_size: self.max_encoding_message_size,
-        })
+            .map_err(|e| Error::Connection(e.to_string()))
     }
 }
 
-impl Transport for TonicTransport {
-    type Stream = TonicAdsStream;
+impl TransportBuilder for TonicTransportBuilder {
+    type Transport = TonicTransport;
 
-    async fn new_stream(&self, initial_requests: Vec<Bytes>) -> Result<Self::Stream> {
+    async fn build(&self, server: &ServerConfig) -> Result<Self::Transport> {
+        let channel = self.connect_channel(server).await?;
+
+        Ok(self.transport_from_channel(channel))
+    }
+}
+
+type StreamingFuture =
+    Box<dyn Future<Output = std::result::Result<Streaming<Bytes>, Status>> + Send>;
+
+impl Transport for TonicTransport {
+    type Sender = TonicSender;
+    type Receiver = TonicReceiver;
+
+    async fn new_stream(&self, method: &'static str) -> Result<(Self::Sender, Self::Receiver)> {
+        // Validate the method path up front rather than panicking in
+        // `PathAndQuery::from_static`.
+        let path =
+            PathAndQuery::try_from(method).map_err(|error| Error::Transport(Box::new(error)))?;
+
         let mut grpc = Grpc::new(self.channel.clone());
 
         if let Some(limit) = self.max_decoding_message_size {
@@ -456,22 +506,17 @@ impl Transport for TonicTransport {
             grpc = grpc.max_encoding_message_size(limit);
         }
 
+        // Callers may use new_stream() completion as a readiness signal (the
+        // ADS worker uses it as its resource-timer readiness fallback). This
+        // checks service capacity, not channel connectivity or stream dispatch;
+        // the streaming RPC is started when the receiver is polled.
         grpc.ready()
             .await
-            .map_err(|e| Error::Connection(e.to_string()))?;
+            .map_err(|error| Error::Connection(error.to_string()))?;
 
-        let (tx, rx) = mpsc::channel::<Bytes>(ADS_CHANNEL_BUFFER_SIZE);
-
-        // Create a stream that first yields initial requests, then reads from the channel.
-        // This ensures data is available immediately when the stream is polled,
-        // preventing deadlock with servers that don't send response headers
-        // until they receive the first request message.
-        let initial_stream = tokio_stream::iter(initial_requests);
+        let (tx, rx) = mpsc::channel::<Bytes>(SEND_CHANNEL_BUFFER_SIZE);
         let channel_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-        let request_stream = initial_stream.chain(channel_stream);
-
-        let path = PathAndQuery::from_static(ADS_PATH);
-        let mut request = tonic::Request::new(request_stream);
+        let mut request = tonic::Request::new(channel_stream);
 
         // Inject the configured call credentials.
         if let Some(creds) = &self.call_creds {
@@ -481,26 +526,26 @@ impl Transport for TonicTransport {
                 .map_err(|e| Error::CallCredentials(e.to_string()))?;
         }
 
-        let response = grpc
-            .streaming(request, path, BytesCodec)
-            .await
-            .map_err(Error::Stream)?;
+        let connect_fut: StreamingFuture = Box::new(async move {
+            let response = grpc.streaming(request, path, BytesCodec).await?;
+            Ok(response.into_inner())
+        });
 
-        Ok(TonicAdsStream {
-            sender: tx,
-            receiver: response.into_inner(),
-        })
+        let receiver = TonicReceiver {
+            state: TonicReceiverState::Connecting(Some(connect_fut)),
+        };
+
+        Ok((TonicSender { sender: tx }, receiver))
     }
 }
 
-/// A bidirectional ADS stream backed by tonic.
+/// Sending half of a `TonicTransport` stream.
 #[derive(Debug)]
-pub struct TonicAdsStream {
+pub struct TonicSender {
     sender: mpsc::Sender<Bytes>,
-    receiver: Streaming<Bytes>,
 }
 
-impl TransportStream for TonicAdsStream {
+impl TransportSender for TonicSender {
     async fn send(&mut self, request: Bytes) -> Result<()> {
         self.sender
             .send(request)
@@ -508,11 +553,47 @@ impl TransportStream for TonicAdsStream {
             .map_err(|_| Error::StreamClosed)?;
         Ok(())
     }
+}
 
+enum TonicReceiverState {
+    Connecting(Option<StreamingFuture>),
+    Connected(Streaming<Bytes>),
+}
+
+impl std::fmt::Debug for TonicReceiverState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connecting(_) => f.write_str("Connecting(...)"),
+            Self::Connected(s) => f.debug_tuple("Connected").field(s).finish(),
+        }
+    }
+}
+
+/// Receiving half of a `TonicTransport` stream.
+#[derive(Debug)]
+pub struct TonicReceiver {
+    state: TonicReceiverState,
+}
+
+impl TransportReceiver for TonicReceiver {
     async fn recv(&mut self) -> Result<Option<Bytes>> {
-        match self.receiver.message().await {
-            Ok(msg) => Ok(msg),
-            Err(status) => Err(Error::Stream(status)),
+        loop {
+            match &mut self.state {
+                TonicReceiverState::Connecting(opt) => {
+                    let fut = opt.take().ok_or(Error::StreamClosed)?;
+                    match Pin::from(fut).await {
+                        Ok(streaming) => {
+                            self.state = TonicReceiverState::Connected(streaming);
+                        }
+                        Err(status) => {
+                            return Err(Error::Stream(status));
+                        }
+                    }
+                }
+                TonicReceiverState::Connected(streaming) => {
+                    return streaming.message().await.map_err(Error::Stream);
+                }
+            }
         }
     }
 }
@@ -520,6 +601,7 @@ impl TransportStream for TonicAdsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::ADS_METHOD;
     use envoy_types::pb::envoy::service::discovery::v3::{
         DeltaDiscoveryRequest, DeltaDiscoveryResponse, DiscoveryRequest, DiscoveryResponse,
         aggregated_discovery_service_server::{
@@ -534,6 +616,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio_stream::Stream;
+    use tokio_stream::StreamExt as _;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Request, Response, Status};
 
@@ -686,8 +769,9 @@ mod tests {
             ..Default::default()
         };
         let request_bytes: Bytes = request.encode_to_vec().into();
-        let mut stream = transport.new_stream(vec![request_bytes]).await.unwrap();
-        let response = stream.recv().await.unwrap().unwrap();
+        let (mut tx, mut rx) = transport.new_stream(ADS_METHOD).await.unwrap();
+        tx.send(request_bytes).await.unwrap();
+        let response = rx.recv().await.unwrap().unwrap();
         let response = DiscoveryResponse::decode(response).unwrap();
         assert_eq!(response.version_info, "1");
     }
@@ -704,10 +788,23 @@ mod tests {
             ..Default::default()
         };
         let request_bytes: Bytes = request.encode_to_vec().into();
-        let mut stream = transport.new_stream(vec![request_bytes]).await.unwrap();
-        let response = stream.recv().await.unwrap().unwrap();
+        let (mut tx, mut rx) = transport.new_stream(ADS_METHOD).await.unwrap();
+        tx.send(request_bytes).await.unwrap();
+        let response = rx.recv().await.unwrap().unwrap();
         let response = DiscoveryResponse::decode(response).unwrap();
         assert_eq!(response.version_info, "1");
+    }
+
+    #[tokio::test]
+    async fn invalid_method_returns_error() {
+        // No server needed: the path is validated before the channel is used.
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let transport = TonicTransport::from_channel(channel);
+        let result = transport.new_stream("not a valid path").await;
+        assert!(
+            matches!(result, Err(Error::Transport(_))),
+            "expected Error::Transport, got {result:?}"
+        );
     }
 
     /// Larger than tonic's 4 MiB default decoding limit.
@@ -720,11 +817,9 @@ mod tests {
             .build(&ServerConfig::new(format!("http://{addr}")))
             .await
             .unwrap();
-        let mut stream = transport
-            .new_stream(vec![discovery_request()])
-            .await
-            .unwrap();
-        let err = stream.recv().await.unwrap_err();
+        let (mut tx, mut rx) = transport.new_stream(ADS_METHOD).await.unwrap();
+        tx.send(discovery_request()).await.unwrap();
+        let err = rx.recv().await.unwrap_err();
         let Error::Stream(status) = err else {
             panic!("expected a stream error, got {err:?}");
         };
@@ -739,11 +834,9 @@ mod tests {
             .build(&ServerConfig::new(format!("http://{addr}")))
             .await
             .unwrap();
-        let mut stream = transport
-            .new_stream(vec![discovery_request()])
-            .await
-            .unwrap();
-        let response = stream.recv().await.unwrap().unwrap();
+        let (mut tx, mut rx) = transport.new_stream(ADS_METHOD).await.unwrap();
+        tx.send(discovery_request()).await.unwrap();
+        let response = rx.recv().await.unwrap().unwrap();
         let response = DiscoveryResponse::decode(response).unwrap();
         assert_eq!(response.resources[0].value.len(), OVERSIZED_RESPONSE);
     }
@@ -838,6 +931,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn custom_channel_carries_stream_with_call_credentials() {
+        let addr = start_mock_server(Some("******")).await;
+
+        let builder = TonicTransportBuilder::new().with_call_credentials(Arc::new(MockCreds {
+            pairs: vec![("authorization".into(), "******".into())],
+            requires_secure: false,
+        }));
+        let server = ServerConfig::new(format!("http://{addr}"));
+        let connection_builder = TonicTransportBuilder::new();
+
+        for attempt in 0..2 {
+            let transport = builder
+                .build_with_channel(connection_builder.connect_channel(&server), false)
+                .await
+                .unwrap_or_else(|e| panic!("build {attempt} failed: {e:?}"));
+
+            let (mut tx, mut rx) = transport.new_stream(ADS_METHOD).await.unwrap();
+            tx.send(discovery_request()).await.unwrap();
+            let response = rx.recv().await.unwrap().unwrap();
+            let response = DiscoveryResponse::decode(response).unwrap();
+            assert_eq!(response.version_info, "1");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_channel_checks_security_before_connecting() {
+        let strict = Arc::new(MockCreds {
+            pairs: vec![],
+            requires_secure: true,
+        });
+
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = TonicTransportBuilder::new()
+            .with_call_credentials(strict)
+            .build_with_channel(
+                async {
+                    polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Channel::from_static("http://127.0.0.1:1").connect_lazy())
+                },
+                false,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::CallCredentials(_))));
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[test]
     fn ensure_secure_server_uri_adds_scheme_only_when_needed() {
         assert_eq!(
@@ -875,9 +1015,10 @@ mod tests {
         };
         let request_bytes: Bytes = request.encode_to_vec().into();
 
-        let mut stream = transport.new_stream(vec![request_bytes]).await.unwrap();
+        let (mut tx, mut rx) = transport.new_stream(ADS_METHOD).await.unwrap();
+        tx.send(request_bytes).await.unwrap();
 
-        let response_bytes = stream.recv().await.unwrap().unwrap();
+        let response_bytes = rx.recv().await.unwrap().unwrap();
         let response = DiscoveryResponse::decode(response_bytes).unwrap();
 
         assert_eq!(response.version_info, "1");

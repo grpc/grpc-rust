@@ -33,7 +33,6 @@ use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::async_trait;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 
@@ -41,30 +40,33 @@ use crate::StatusCodeError;
 use crate::StatusError;
 use crate::client::CallOptions;
 use crate::client::ConnectivityState;
-use crate::client::DynInvoke;
-use crate::client::DynRecvStream;
-use crate::client::DynSendStream;
+use crate::client::Invoke;
+use crate::client::InvokeOnce;
 use crate::client::RequestHeaders;
+use crate::client::boxed::BoxInvoker;
+use crate::client::boxed::BoxRecvStream;
+use crate::client::boxed::BoxSendStream;
+use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::WorkScheduler;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::load_balancing::subchannel::private::Sealed;
 use crate::client::stream_util::FailingRecvStream;
-use crate::client::transport::DynTransport;
+use crate::client::transport::ArcTransport;
 use crate::client::transport::ProxyOptions;
 use crate::client::transport::SecurityOpts;
+use crate::client::transport::Transport as _;
 use crate::client::transport::TransportOptions;
 use crate::client::transport::http_connect::HttpConnectHandshaker;
 use crate::core::Address;
 use crate::core::ConnectionInfo;
+use crate::credentials::call::CallCredentials;
 use crate::credentials::call::CallDetails;
 use crate::credentials::call::ClientConnectionSecurityInfo as CallClientConnectionSecurityInfo;
 use crate::credentials::common::Authority;
 use crate::private;
 use crate::rt::GrpcRuntime;
-
-type SharedInvoke = Arc<dyn DynInvoke>;
 
 pub trait Backoff: Send + Sync {
     fn backoff_until(&self) -> Instant;
@@ -73,10 +75,12 @@ pub trait Backoff: Send + Sync {
 }
 
 // TODO(easwars): Move this somewhere else, where appropriate.
-pub(crate) struct NopBackoff {}
+pub(crate) struct NopBackoff {
+    pub(crate) runtime: GrpcRuntime,
+}
 impl Backoff for NopBackoff {
     fn backoff_until(&self) -> Instant {
-        Instant::now()
+        self.runtime.now()
     }
     fn reset(&self) {}
     fn min_connect_timeout(&self) -> Duration {
@@ -85,7 +89,7 @@ impl Backoff for NopBackoff {
 }
 
 struct ReadyState {
-    service: Box<dyn DynInvoke>,
+    service: BoxInvoker,
     connection_info: ConnectionInfo,
     authority: Authority,
 }
@@ -170,35 +174,36 @@ impl PartialEq for InternalSubchannelState {
     }
 }
 
-#[async_trait]
-impl DynInvoke for InternalSubchannel {
-    async fn dyn_invoke(
-        &self,
+/// Starts one RPC on the connection a subchannel had when
+/// [`InternalSubchannel::ready_invoker`] was called.
+///
+/// Holding this keeps that connection's service alive, so it must be used
+/// immediately.  It is only [`InvokeOnce`], so it can't be reused.
+pub(crate) struct ReadyInvoker {
+    state: Arc<ReadyState>,
+    call_creds: Option<Arc<dyn CallCredentials>>,
+}
+
+/// An error returned by [`InternalSubchannel::ready_invoker`] when the
+/// subchannel is not READY.
+#[derive(Debug)]
+pub(crate) struct SubchannelNotReady;
+
+impl InvokeOnce for ReadyInvoker {
+    type SendStream = BoxSendStream;
+    type RecvStream = BoxRecvStream;
+
+    async fn invoke_once(
+        self,
         mut headers: RequestHeaders,
         options: CallOptions,
-    ) -> (Box<dyn DynSendStream>, Box<dyn DynRecvStream>) {
-        let (state, call_creds) = {
-            let data = self.data.lock().unwrap();
-
-            let state = match &data.state {
-                InternalSubchannelState::Ready(state) => state.clone(),
-                _ => todo!("handle non-READY subchannel"),
-            };
-
-            let creds = data
-                .security_opts
-                .credentials
-                .get_call_credentials(private::Internal)
-                .cloned();
-
-            (state, creds)
-        };
-
-        let fail_with = |status| -> (Box<dyn DynSendStream>, Box<dyn DynRecvStream>) {
+    ) -> (Self::SendStream, Self::RecvStream) {
+        let state = self.state;
+        let fail_with = |status| -> (BoxSendStream, BoxRecvStream) {
             FailingRecvStream::new_stream_pair(status, Some(state.connection_info.clone()))
         };
 
-        if let Some(call_creds) = call_creds {
+        if let Some(call_creds) = self.call_creds {
             if call_creds.minimum_channel_security_level()
                 > state.connection_info.security_info().security_level()
             {
@@ -220,23 +225,35 @@ impl DynInvoke for InternalSubchannel {
                 .get_metadata(&call_details, &channel_sec_info, headers.metadata_mut())
                 .await
             {
-                let status = if s.is_restricted_control_plane_code() {
-                    StatusError::new(
-                        StatusCodeError::Internal,
-                        format!(
-                            "transport: received call credentials error with illegal status: {}",
-                            s.message()
-                        ),
-                    )
-                } else {
-                    s
-                };
-
-                return fail_with(status);
+                return fail_with(s.sanitize_control_plane_status(
+                    "transport: received call credentials error with illegal status",
+                ));
             }
         }
 
-        state.service.dyn_invoke(headers, options).await
+        state.service.invoke(headers, options).await
+    }
+}
+
+impl Invoke for InternalSubchannel {
+    type SendStream = BoxSendStream;
+    type RecvStream = BoxRecvStream;
+
+    async fn invoke(
+        &self,
+        headers: RequestHeaders,
+        options: CallOptions,
+    ) -> (Self::SendStream, Self::RecvStream) {
+        match self.ready_invoker() {
+            Ok(invoker) => invoker.invoke_once(headers, options).await,
+            Err(SubchannelNotReady) => FailingRecvStream::new_stream_pair(
+                StatusError::new(
+                    StatusCodeError::Unavailable,
+                    format!("subchannel for {} is not READY", self.address),
+                ),
+                None,
+            ),
+        }
     }
 }
 
@@ -251,7 +268,7 @@ struct InternalSubchannelData {
     state: InternalSubchannelState,
     work_scheduler: Arc<dyn WorkScheduler>,
     on_drop: Arc<Notify>,
-    transport_builder: Arc<dyn DynTransport>,
+    transport_builder: ArcTransport,
     backoff: Arc<dyn Backoff>,
     runtime: GrpcRuntime,
     transport_options: TransportOptions,
@@ -270,7 +287,9 @@ impl InternalSubchannelData {
 
         // Send the update directly to the subchannel's work scheduler.
         self.work_scheduler
-            .schedule_work(Some(Box::new(SubchannelUpdate::new(subchannel, state))));
+            .schedule_work(Some(WorkData::new(SubchannelUpdate::new(
+                subchannel, state,
+            ))));
     }
 }
 
@@ -305,9 +324,26 @@ impl PartialEq for InternalSubchannel {
 }
 
 impl InternalSubchannel {
+    /// Returns an invoker for the subchannel's current connection, or an error
+    /// if the subchannel is not READY.
+    pub(crate) fn ready_invoker(&self) -> Result<ReadyInvoker, SubchannelNotReady> {
+        let data = self.data.lock().unwrap();
+        let InternalSubchannelState::Ready(state) = &data.state else {
+            return Err(SubchannelNotReady);
+        };
+        Ok(ReadyInvoker {
+            state: state.clone(),
+            call_creds: data
+                .security_opts
+                .credentials
+                .get_call_credentials(private::UnstableToken)
+                .cloned(),
+        })
+    }
+
     pub(super) fn new_arc(
         address: Address,
-        transport: Arc<dyn DynTransport>,
+        transport: ArcTransport,
         backoff: Arc<dyn Backoff>,
         runtime: GrpcRuntime,
         mut security_opts: SecurityOpts,
@@ -377,7 +413,7 @@ fn begin_connecting_if_idle(data: Arc<Mutex<InternalSubchannelData>>) {
             }
             _ = on_drop.notified() => {
             }
-            result = transport_builder.dyn_connect(&address, runtime, &security_opts, &transport_opts) => {
+            result = transport_builder.connect(&address, runtime, &security_opts, &transport_opts) => {
                     match result {
                         Ok((service, connection_info, disconnection_listener)) => {
                             move_to_ready(data, Arc::new(ReadyState{
@@ -431,9 +467,10 @@ async fn move_to_transient_failure(data: Arc<Mutex<InternalSubchannelData>>, err
         let mut data = data.lock().unwrap();
         on_drop = data.on_drop.clone();
         let backoff_interval = data.backoff.backoff_until();
+        let now = data.runtime.now();
         backoff_fut = data
             .runtime
-            .sleep(backoff_interval.saturating_duration_since(Instant::now()));
+            .sleep(backoff_interval.saturating_duration_since(now));
         data.update_state(InternalSubchannelState::TransientFailure(err.clone()));
     }
     tokio::select! {

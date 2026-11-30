@@ -35,14 +35,25 @@ use crate::client::load_balancing::LbState;
 use crate::client::load_balancing::QueuingPicker;
 use crate::client::load_balancing::SubchannelState;
 use crate::client::load_balancing::endpoint_filtering;
+use crate::client::load_balancing::pick_first::PickFirstConfig;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::load_balancing::test_utils;
 use crate::client::load_balancing::test_utils::StubPolicyFuncs;
 use crate::client::load_balancing::test_utils::TestEnv;
 use crate::client::name_resolution::Endpoint;
-use crate::client::name_resolution::ResolverUpdate;
+use crate::client::name_resolution::ResolverUpdateAttributes;
 use crate::core::Address;
-use crate::rt::default_runtime;
+use crate::rt::test_runtime;
+
+impl ChildData {
+    /// Returns whether the child has been created and is currently
+    /// deactivated.
+    fn is_deactivated(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|child| child.deactivation_timer.is_some())
+    }
+}
 
 /// Verifies that configuration parsing rejects configs where a priority
 /// name in `priorities` has no corresponding entry in `children`.
@@ -100,21 +111,62 @@ fn parse_config_success() {
     assert_eq!(child_names, vec!["child-1", "child-2", "child-3"]);
 }
 
+#[test]
+fn parse_child_config_empty_policy_fails() {
+    let json = r#"{
+        "config": [],
+        "ignoreReresolutionRequests": false
+    }"#;
+    let res: Result<PriorityChildConfig, _> = serde_json::from_str(json);
+    assert!(res.is_err());
+}
+
+/// Verifies that a child config without `ignoreReresolutionRequests`
+/// defaults the flag to `false`, and that a child policy without its own
+/// configuration parses into a builder with no config.
+#[test]
+fn parse_child_config_defaults() {
+    let json = r#"{"config": [{"round_robin": {}}]}"#;
+    let cfg: PriorityChildConfig = serde_json::from_str(json).unwrap();
+
+    assert!(!cfg.ignore_reresolution_requests);
+    assert_eq!(cfg.config.builder.name(), "round_robin");
+}
+
+/// Verifies that `ignoreReresolutionRequests` and the policy-specific
+/// configuration of the child policy are parsed.
+#[test]
+fn parse_child_config_with_policy_config() {
+    let json = r#"{
+        "config": [{"pick_first": {"shuffleAddressList": true}}],
+        "ignoreReresolutionRequests": true
+    }"#;
+    let cfg: PriorityChildConfig = serde_json::from_str(json).unwrap();
+
+    assert!(cfg.ignore_reresolution_requests);
+    assert_eq!(cfg.config.builder.name(), "pick_first");
+    assert!(cfg.config.config.as_ref().is::<PickFirstConfig>());
+}
+
+/// Verifies that the first supported policy in the list is selected, as
+/// specified in gRFC A24 (Section Service Config Changes).
+#[test]
+fn parse_child_config_picks_first_supported_policy() {
+    let json = r#"{
+        "config": [{"unsupported_policy": {}}, {"round_robin": {}}]
+    }"#;
+    let cfg: PriorityChildConfig = serde_json::from_str(json).unwrap();
+
+    assert_eq!(cfg.config.builder.name(), "round_robin");
+}
+
 fn setup_test_env() -> TestEnv<PriorityPolicy> {
     TestEnv::new(|work_scheduler| {
         Builder {}.build(LbPolicyOptions {
-            runtime: default_runtime(),
+            runtime: test_runtime(),
             work_scheduler,
         })
     })
-}
-
-/// Verifies that the policy produced a new picker with connectivity state
-/// `want`, and returns the state containing it.
-fn expect_picker_state(env: &mut TestEnv<PriorityPolicy>, want: ConnectivityState) -> LbState {
-    let state = env.expect_picker_update();
-    assert_eq!(state.connectivity_state, want);
-    state
 }
 
 /// Advances virtual time by `duration` on the paused Tokio runtime.
@@ -195,18 +247,62 @@ async fn empty_priorities_reports_transient_failure() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+    env.send_resolver_update_with_config(vec![], &cfg).unwrap();
 
-    expect_picker_state(&mut env, ConnectivityState::TransientFailure);
+    env.expect_failing_picker("priority policy has empty priority list");
     env.expect_no_events();
+}
+
+/// Verifies that every field of the resolver update is passed to the child
+/// policy.
+#[tokio::test]
+async fn child_receives_all_resolver_update_fields() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Marker(u32);
+
+    let received: Arc<Mutex<Option<ResolverUpdate>>> = Arc::default();
+    let received_clone = received.clone();
+    test_utils::reg_stub_policy(
+        "stub_propagate_fields",
+        StubPolicyFuncs {
+            resolver_update: Some(Arc::new(move |_data, update, _cfg, _controller| {
+                *received_clone.lock().unwrap() = Some(update);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    );
+
+    let mut env = setup_test_env();
+    let js = r#"{
+  "priorities": ["child-0"],
+  "children": {
+    "child-0": {"config": [{"stub_propagate_fields": {}}]}
+  }
+}"#;
+    let cfg = Builder {}
+        .parse_config(&LbConfigJson::new(js).unwrap())
+        .unwrap();
+    let endpoint = new_test_endpoint("child-0", "127.0.0.1:8000");
+    let update = ResolverUpdate {
+        attributes: ResolverUpdateAttributes::new().add(Marker(7)),
+        endpoints: Ok(vec![endpoint.clone()]),
+        service_config: Err("service config error".to_string()),
+        resolution_note: Some("note".to_string()),
+    };
+    let _ = env.policy.resolver_update(update, &cfg, &mut env.tcc);
+
+    let got = received
+        .lock()
+        .unwrap()
+        .take()
+        .expect("child received no resolver update");
+    assert_eq!(got.attributes.get::<Marker>(), Some(&Marker(7)));
+    assert_eq!(got.service_config.unwrap_err(), "service config error");
+    assert_eq!(got.resolution_note.as_deref(), Some("note"));
+    // The child's name is removed from the front of the endpoint's path.
+    let want_endpoint = endpoint_filtering::set_path_in_endpoint(endpoint, vec![]);
+    assert_eq!(got.endpoints, Ok(vec![want_endpoint]));
 }
 
 /// Verifies that when a high-priority child is READY, traffic routes to it
@@ -230,28 +326,24 @@ async fn high_priority_ready_and_add_remove_lower() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
     // child-0 should be lazily instantiated and connecting. child-1 should NOT
     // be created while child-0 is connecting.
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // Make child-0 Ready.
     env.send_subchannel_update(&sc0, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // Add child-2 to priorities.
@@ -266,24 +358,20 @@ async fn high_priority_ready_and_add_remove_lower() {
     let cfg2 = Builder {}
         .parse_config(&LbConfigJson::new(js2).unwrap())
         .unwrap();
-    let update2 = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
             new_test_endpoint("child-2", "127.0.0.1:8002"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update2, &cfg2, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg2,
+    )
+    .unwrap();
 
     // The update is forwarded to child-0, whose stub creates a subchannel for
     // every resolver update.  child-0 is still Ready, so the picker is
     // unchanged. child-1 and child-2 should still not be created.
-    env.expect_new_subchannel();
+    env.expect_new_subchannel_for("127.0.0.1:8000");
     env.expect_no_events();
 }
 
@@ -306,24 +394,20 @@ async fn switch_priority_failover_and_failback() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
     env.send_subchannel_update(&sc0, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // Turn down child-0 with TransientFailure.
@@ -335,25 +419,22 @@ async fn switch_priority_failover_and_failback() {
     // child-0 requests re-resolution. Failover: child-1 is lazily created and
     // starts connecting.
     env.expect_request_resolution();
-    let sc1 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // Make child-1 Ready.
     env.send_subchannel_update(&sc1, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // Failback: child-0 recovers to Ready and is selected again.
     env.send_subchannel_update(&sc0, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // child-1 is deactivated with a 15-minute timer.
-    assert!(matches!(
-        env.policy.child("child-1").unwrap().state,
-        ChildState::Deactivated(_, _)
-    ));
+    assert!(env.policy.child("child-1").unwrap().is_deactivated());
 }
 
 /// Verifies that when a primary child remains in CONNECTING, the 10-second
@@ -375,22 +456,18 @@ async fn init_timeout_failover() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
     // child-0 is connecting; child-1 is not initialized before the timeout.
-    env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // Advance time by 5 seconds (less than 10s timeout).
@@ -399,8 +476,8 @@ async fn init_timeout_failover() {
 
     assert!(
         matches!(
-            env.policy.child("child-0").unwrap().state,
-            ChildState::Connecting(_, _)
+            env.policy.child("child-0").unwrap().state(),
+            Some(ChildState::Connecting(_))
         ),
         "child-0 should still be in Connecting state after 5 seconds"
     );
@@ -413,13 +490,13 @@ async fn init_timeout_failover() {
 
     // child-0 should now be ConnectingExpired.
     assert!(matches!(
-        env.policy.child("child-0").unwrap().state,
-        ChildState::ConnectingExpired(_)
+        env.policy.child("child-0").unwrap().state(),
+        Some(ChildState::ConnectingExpired)
     ));
 
     // child-1 should have been lazily initialized and selected.
-    env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 }
 
@@ -442,20 +519,16 @@ async fn connecting_to_connecting_does_not_restart_timer() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+        ],
+        &cfg,
+    )
+    .unwrap();
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // Advance time by 5 seconds.
@@ -464,7 +537,7 @@ async fn connecting_to_connecting_does_not_restart_timer() {
 
     // Send another Connecting update for child-0. Its new picker is published.
     env.send_subchannel_update(&sc0, &SubchannelState::connecting());
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // Advance time by 6 seconds (total 11s from start, but only 6s from
@@ -477,13 +550,13 @@ async fn connecting_to_connecting_does_not_restart_timer() {
     // The timer should have expired based on original start time
     // (11s > 10s).
     assert!(matches!(
-        env.policy.child("child-0").unwrap().state,
-        ChildState::ConnectingExpired(_)
+        env.policy.child("child-0").unwrap().state(),
+        Some(ChildState::ConnectingExpired)
     ));
 
     // Failover: child-1 is lazily created and selected.
-    env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 }
 
@@ -507,34 +580,30 @@ async fn transient_failure_to_connecting_enters_connecting_expired() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // child-0 goes to TransientFailure and requests re-resolution; child-1 is
     // initialized.
     env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("fail"));
     env.expect_request_resolution();
-    let sc1 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // child-1 goes Ready and is chosen as the active child.
     env.send_subchannel_update(&sc1, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // Now child-0 attempts to connect again (TransientFailure -> Connecting).
@@ -542,8 +611,8 @@ async fn transient_failure_to_connecting_enters_connecting_expired() {
 
     // Per gRFC A56, child-0 enters ConnectingExpired (no new 10s timer).
     assert!(matches!(
-        env.policy.child("child-0").unwrap().state,
-        ChildState::ConnectingExpired(_)
+        env.policy.child("child-0").unwrap().state(),
+        Some(ChildState::ConnectingExpired)
     ));
 
     // And child-1 (which is Ready) remains the chosen active child, so no new
@@ -552,8 +621,9 @@ async fn transient_failure_to_connecting_enters_connecting_expired() {
 }
 
 /// Verifies the 15-minute deactivation retention timer, background update
-/// retention, child pruning upon timer expiration, and subsequent clean
-/// reactivation without panic.
+/// retention (including running the failover timer of a deactivated child),
+/// child pruning upon timer expiration, and subsequent clean reactivation
+/// without panic.
 #[tokio::test(start_paused = true)]
 async fn deactivation_and_reactivation() {
     reg_stub("stub_dr_0");
@@ -571,51 +641,53 @@ async fn deactivation_and_reactivation() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // child-0 fails -> failover to child-1.
     env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("fail"));
     env.expect_request_resolution();
-    let sc1 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
     env.send_subchannel_update(&sc1, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // child-0 recovers -> failback to child-0.
     env.send_subchannel_update(&sc0, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // child-1 is deactivated with a 15-minute timer.
-    assert!(matches!(
-        env.policy.child("child-1").unwrap().state,
-        ChildState::Deactivated(_, _)
-    ));
+    assert!(env.policy.child("child-1").unwrap().is_deactivated());
 
     // While deactivated, background updates to child-1 do NOT cancel
     // deactivation, and do not affect the picker.
     env.send_subchannel_update(&sc1, &SubchannelState::connecting());
     env.expect_no_events();
+    assert!(env.policy.child("child-1").unwrap().is_deactivated());
+    // A deactivated child still tracks its 10-second failover timer; the timer
+    // expiring must not cancel deactivation or change the picker.
+    advance_time(Duration::from_secs(10)).await;
+    let data = env.expect_schedule_work();
+    env.policy.work(data, &mut env.tcc);
+    env.expect_no_events();
+    let child_1 = env.policy.child("child-1").unwrap();
+    assert!(child_1.is_deactivated());
     assert!(matches!(
-        env.policy.child("child-1").unwrap().state,
-        ChildState::Deactivated(_, _)
+        child_1.state(),
+        Some(ChildState::ConnectingExpired)
     ));
     // Advance time past 15 minutes (901 seconds).
     advance_time(Duration::from_secs(15 * 60 + 1)).await;
@@ -624,19 +696,15 @@ async fn deactivation_and_reactivation() {
     env.policy.work(data, &mut env.tcc);
     env.expect_no_events();
 
-    // child-1 should now be Uninitialized in the child list, and pruned from
-    // child_mgr.
-    assert!(matches!(
-        env.policy.child("child-1").unwrap().state,
-        ChildState::Uninitialized
-    ));
+    // child-1 should now have had its child policy deleted, but remain in the
+    // child list.
+    assert!(env.policy.child("child-1").unwrap().state().is_none());
 
-    // Now child-0 fails again. child-1 should be re-created from
-    // Uninitialized.
+    // Now child-0 fails again. child-1 should be re-created.
     env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("fail again"));
     env.expect_request_resolution();
-    env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 }
 
@@ -661,29 +729,25 @@ async fn ignore_reresolution_requests_configuration() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // child-0 enters TransientFailure (our stub calls request_resolution()).
     env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("fail"));
     // Since child-0 has ignoreReresolutionRequests = true, tcc does NOT
     // receive RequestResolution. Failover occurs to child-1.
-    let sc1 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // child-1 enters TransientFailure (our stub calls request_resolution()).
@@ -692,12 +756,12 @@ async fn ignore_reresolution_requests_configuration() {
     // receive RequestResolution. All children have failed, so the last
     // child's TransientFailure picker is published.
     env.expect_request_resolution();
-    expect_picker_state(&mut env, ConnectivityState::TransientFailure);
+    env.expect_picker_state(ConnectivityState::TransientFailure);
     env.expect_no_events();
 }
 
 /// Verifies that removing a child from the configuration immediately deletes
-/// it from the child list and child_mgr.
+/// it from the child list, deleting its child policy.
 #[tokio::test]
 async fn remove_child_from_config_deletes_immediately() {
     reg_stub("stub_rc_0");
@@ -715,21 +779,17 @@ async fn remove_child_from_config_deletes_immediately() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
-    env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
     assert!(env.policy.child("child-0").is_some());
     assert!(env.policy.child("child-1").is_some());
@@ -744,19 +804,15 @@ async fn remove_child_from_config_deletes_immediately() {
     let cfg2 = Builder {}
         .parse_config(&LbConfigJson::new(js2).unwrap())
         .unwrap();
-    let update2 = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![new_test_endpoint("child-0", "127.0.0.1:8000")]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update2, &cfg2, &mut env.tcc)
-        .unwrap();
+    env.send_resolver_update_with_config(
+        vec![new_test_endpoint("child-0", "127.0.0.1:8000")],
+        &cfg2,
+    )
+    .unwrap();
 
     // The update is forwarded to child-0, whose stub creates a subchannel for
     // every resolver update.  The picker is unchanged.
-    env.expect_new_subchannel();
+    env.expect_new_subchannel_for("127.0.0.1:8000");
     env.expect_no_events();
 
     // child-1 must be removed immediately (gRFC A115).
@@ -772,8 +828,8 @@ async fn remove_child_from_config_deletes_immediately() {
 }
 
 /// Verifies that PriorityPolicy::work drops its own PriorityTimerWork (without
-/// forwarding to ChildManager) and correctly forwards child balancer work items
-/// to ChildManager.
+/// forwarding to a child policy) and correctly forwards child balancer work
+/// items to the child policy that scheduled them.
 #[tokio::test]
 async fn work_item_filtering_drops_timer_work_and_forwards_child_work() {
     let child_work_called = Arc::new(Mutex::new(false));
@@ -812,22 +868,18 @@ async fn work_item_filtering_drops_timer_work_and_forwards_child_work() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![new_test_endpoint("child-0", "127.0.0.1:8000")]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+    env.send_resolver_update_with_config(
+        vec![new_test_endpoint("child-0", "127.0.0.1:8000")],
+        &cfg,
+    )
+    .unwrap();
 
-    env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
 
     // Deliver a PriorityTimerWork item: it should be consumed by PriorityPolicy
-    // and NOT forwarded to child_mgr.
-    let timer_work: WorkData = Box::new(PriorityTimerWork);
+    // and NOT forwarded to the child policy.
+    let timer_work = WorkData::new(PriorityTimerWork);
     env.policy.work(Some(timer_work), &mut env.tcc);
     assert!(
         !*child_work_called.lock().unwrap(),
@@ -835,7 +887,7 @@ async fn work_item_filtering_drops_timer_work_and_forwards_child_work() {
     );
 
     // Deliver the work item that the child scheduled in its resolver_update:
-    // It should be forwarded to ChildManager and invoke the child's work fn.
+    // It should be forwarded to the child and invoke the child's work fn.
     let child_work = env.expect_schedule_work();
     env.expect_no_events();
     env.policy.work(child_work, &mut env.tcc);
@@ -866,30 +918,277 @@ async fn picker_updates_are_debounced_for_inactive_child_events() {
     let cfg = Builder {}
         .parse_config(&LbConfigJson::new(js).unwrap())
         .unwrap();
-    let update = ResolverUpdate {
-        attributes: Default::default(),
-        endpoints: Ok(vec![
+    env.send_resolver_update_with_config(
+        vec![
             new_test_endpoint("child-0", "127.0.0.1:8000"),
             new_test_endpoint("child-1", "127.0.0.1:8001"),
-        ]),
-        service_config: Ok(None),
-        resolution_note: None,
-    };
-    env.policy
-        .resolver_update(update, &cfg, &mut env.tcc)
-        .unwrap();
+        ],
+        &cfg,
+    )
+    .unwrap();
 
-    let sc0 = env.expect_new_subchannel();
-    expect_picker_state(&mut env, ConnectivityState::Connecting);
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
     env.expect_no_events();
 
     // Transition child-0 to Ready; child-0 publishes Ready.
     env.send_subchannel_update(&sc0, &SubchannelState::ready());
-    expect_picker_state(&mut env, ConnectivityState::Ready);
+    env.expect_picker_state(ConnectivityState::Ready);
     env.expect_no_events();
 
     // An event that reconciles without altering the active child's picker
     // (such as exit_idle) does not re-emit an UpdatePicker event.
     env.policy.exit_idle(&mut env.tcc);
     env.expect_no_events();
+}
+
+/// Verifies that `PriorityPolicy::exit_idle` only wakes the currently selected
+/// priority child (and not failed higher-priority children or deactivated
+/// lower-priority children) and reconciles any picker update it produces.
+#[tokio::test]
+async fn exit_idle_wakes_only_current_priority() {
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let reg_exit_idle_stub = |policy_name: &'static str, child_name: &'static str| {
+        let calls = calls.clone();
+        let funcs = StubPolicyFuncs {
+            resolver_update: Some(Arc::new(|data, update, _cfg, controller| {
+                let addr = update
+                    .endpoints
+                    .as_ref()
+                    .ok()
+                    .and_then(|e| e.first())
+                    .and_then(|e| e.addresses.first())
+                    .cloned()
+                    .unwrap_or_default();
+                controller.new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone());
+                Ok(())
+            })),
+            work: Some(Arc::new(|_data, work_data, controller| {
+                let update = work_data
+                    .expect("expected work data")
+                    .downcast::<SubchannelUpdate>()
+                    .expect("expected SubchannelUpdate");
+                controller.update_picker(LbState {
+                    connectivity_state: update.state.connectivity_state,
+                    picker: Arc::new(QueuingPicker {}),
+                });
+            })),
+            exit_idle: Some(Arc::new(move |_data, controller| {
+                calls.lock().unwrap().push(child_name);
+                controller.update_picker(LbState {
+                    connectivity_state: ConnectivityState::Connecting,
+                    picker: Arc::new(QueuingPicker {}),
+                });
+            })),
+        };
+        test_utils::reg_stub_policy(policy_name, funcs);
+    };
+    reg_exit_idle_stub("stub_exit_idle_0", "child-0");
+    reg_exit_idle_stub("stub_exit_idle_1", "child-1");
+
+    let mut env = setup_test_env();
+
+    // Before any config is received, exit_idle is a no-op.
+    env.policy.exit_idle(&mut env.tcc);
+    assert!(calls.lock().unwrap().is_empty());
+
+    let js = r#"{
+  "priorities": ["child-0", "child-1"],
+  "children": {
+    "child-0": {"config": [{"stub_exit_idle_0": {}}]},
+    "child-1": {"config": [{"stub_exit_idle_1": {}}]}
+  }
+}"#;
+    let cfg = Builder {}
+        .parse_config(&LbConfigJson::new(js).unwrap())
+        .unwrap();
+    env.send_resolver_update_with_config(
+        vec![
+            new_test_endpoint("child-0", "127.0.0.1:8000"),
+            new_test_endpoint("child-1", "127.0.0.1:8001"),
+        ],
+        &cfg,
+    )
+    .unwrap();
+
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.expect_no_events();
+
+    // Transition child-0 to Idle and call exit_idle: child-0 is woken and its
+    // new Connecting picker is published.
+    env.send_subchannel_update(&sc0, &SubchannelState::idle());
+    env.expect_picker_state(ConnectivityState::Idle);
+    env.policy.exit_idle(&mut env.tcc);
+    assert_eq!(*calls.lock().unwrap(), vec!["child-0"]);
+    calls.lock().unwrap().clear();
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.expect_no_events();
+
+    // Fail child-0 so priority fails over to child-1, then transition child-1
+    // to Idle. Calling exit_idle wakes only child-1, not child-0.
+    env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("fail"));
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.send_subchannel_update(&sc1, &SubchannelState::idle());
+    env.expect_picker_state(ConnectivityState::Idle);
+    env.policy.exit_idle(&mut env.tcc);
+    assert_eq!(*calls.lock().unwrap(), vec!["child-1"]);
+    calls.lock().unwrap().clear();
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.expect_no_events();
+
+    // Recover child-0 to Idle so priority fails back to child-0 and deactivates
+    // child-1. Calling exit_idle wakes only child-0, not deactivated child-1.
+    env.send_subchannel_update(&sc0, &SubchannelState::idle());
+    env.expect_picker_state(ConnectivityState::Idle);
+    env.policy.exit_idle(&mut env.tcc);
+    assert_eq!(*calls.lock().unwrap(), vec!["child-0"]);
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.expect_no_events();
+}
+
+/// Verifies that a failover timer started while a child is active keeps
+/// running through deactivation and is not restarted on reactivation.
+#[tokio::test(start_paused = true)]
+async fn deactivated_child_preserves_pending_failover_timer() {
+    reg_stub("stub_dpt_0");
+    reg_stub("stub_dpt_1");
+    reg_stub("stub_dpt_2");
+
+    let mut env = setup_test_env();
+    let js = r#"{
+  "priorities": ["child-0", "child-1", "child-2"],
+  "children": {
+    "child-0": {"config": [{"stub_dpt_0": {}}]},
+    "child-1": {"config": [{"stub_dpt_1": {}}]},
+    "child-2": {"config": [{"stub_dpt_2": {}}]}
+  }
+}"#;
+    let cfg = Builder {}
+        .parse_config(&LbConfigJson::new(js).unwrap())
+        .unwrap();
+    env.send_resolver_update_with_config(
+        vec![
+            new_test_endpoint("child-0", "127.0.0.1:8000"),
+            new_test_endpoint("child-1", "127.0.0.1:8001"),
+            new_test_endpoint("child-2", "127.0.0.1:8002"),
+        ],
+        &cfg,
+    )
+    .unwrap();
+
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("a fails"));
+    env.expect_request_resolution();
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.send_subchannel_update(&sc1, &SubchannelState::transient_failure("b fails"));
+    env.expect_request_resolution();
+    let sc2 = env.expect_new_subchannel_for("127.0.0.1:8002");
+    env.expect_picker_state(ConnectivityState::Connecting);
+
+    // child-2 READY, then child-1 READY -> child-1 active, child-2 deactivated.
+    env.send_subchannel_update(&sc2, &SubchannelState::ready());
+    env.expect_picker_state(ConnectivityState::Ready);
+    env.send_subchannel_update(&sc1, &SubchannelState::ready());
+    env.expect_picker_state(ConnectivityState::Ready);
+
+    // child-1 goes CONNECTING while active: its 10s timer starts.
+    env.send_subchannel_update(&sc1, &SubchannelState::connecting());
+    env.expect_picker_state(ConnectivityState::Connecting);
+
+    // child-0 READY deactivates child-1 with ~10s remaining on its timer.
+    env.send_subchannel_update(&sc0, &SubchannelState::ready());
+    env.expect_picker_state(ConnectivityState::Ready);
+    let child_1 = env.policy.child("child-1").unwrap();
+    assert!(child_1.is_deactivated());
+    assert!(matches!(child_1.state(), Some(ChildState::Connecting(_))));
+
+    // 9s later child-0 fails; child-1's remaining timer is not restarted.
+    advance_time(Duration::from_secs(9)).await;
+    env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("a fails again"));
+    env.expect_request_resolution();
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.expect_no_events();
+
+    // Shortly after, child-1's preserved timer expires (10s after it started,
+    // not 10s after reactivation); child-2 (READY) is selected.
+    advance_time(Duration::from_secs(2)).await;
+    let data = env.expect_schedule_work();
+    env.policy.work(data, &mut env.tcc);
+    env.expect_picker_state(ConnectivityState::Ready);
+    env.expect_no_events();
+}
+
+/// Verifies that a child that is deactivated after TRANSIENT_FAILURE and goes
+/// CONNECTING while deactivated is not given a new failover timer, since it has
+/// not been READY or IDLE since failing, and so is skipped on reactivation.
+#[tokio::test(start_paused = true)]
+async fn deactivated_child_failed_then_connecting_has_no_failover_timer() {
+    reg_stub("stub_dfc_0");
+    reg_stub("stub_dfc_1");
+    reg_stub("stub_dfc_2");
+
+    let mut env = setup_test_env();
+    let js = r#"{
+  "priorities": ["child-0", "child-1", "child-2"],
+  "children": {
+    "child-0": {"config": [{"stub_dfc_0": {}}]},
+    "child-1": {"config": [{"stub_dfc_1": {}}]},
+    "child-2": {"config": [{"stub_dfc_2": {}}]}
+  }
+}"#;
+    let cfg = Builder {}
+        .parse_config(&LbConfigJson::new(js).unwrap())
+        .unwrap();
+    env.send_resolver_update_with_config(
+        vec![
+            new_test_endpoint("child-0", "127.0.0.1:8000"),
+            new_test_endpoint("child-1", "127.0.0.1:8001"),
+            new_test_endpoint("child-2", "127.0.0.1:8002"),
+        ],
+        &cfg,
+    )
+    .unwrap();
+
+    let sc0 = env.expect_new_subchannel_for("127.0.0.1:8000");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("a fails"));
+    env.expect_request_resolution();
+    let sc1 = env.expect_new_subchannel_for("127.0.0.1:8001");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.send_subchannel_update(&sc1, &SubchannelState::transient_failure("b fails"));
+    env.expect_request_resolution();
+    let sc2 = env.expect_new_subchannel_for("127.0.0.1:8002");
+    env.expect_picker_state(ConnectivityState::Connecting);
+    env.send_subchannel_update(&sc2, &SubchannelState::ready());
+    env.expect_picker_state(ConnectivityState::Ready);
+    env.expect_no_events();
+
+    // child-0 recovers; child-1 (TRANSIENT_FAILURE) and child-2 are
+    // deactivated.
+    env.send_subchannel_update(&sc0, &SubchannelState::ready());
+    env.expect_picker_state(ConnectivityState::Ready);
+    env.expect_no_events();
+    assert!(env.policy.child("child-1").unwrap().is_deactivated());
+
+    // child-1 goes CONNECTING while deactivated, without having been READY or
+    // IDLE since failing.
+    env.send_subchannel_update(&sc1, &SubchannelState::connecting());
+    env.expect_no_events();
+
+    // child-0 fails: child-1 is reactivated without a failover timer, so it is
+    // skipped and child-2 (READY) is selected immediately.
+    env.send_subchannel_update(&sc0, &SubchannelState::transient_failure("a fails again"));
+    env.expect_request_resolution();
+    env.expect_picker_state(ConnectivityState::Ready);
+    env.expect_no_events();
+    let child_1 = env.policy.child("child-1").unwrap();
+    assert!(!child_1.is_deactivated());
+    assert!(matches!(
+        child_1.state(),
+        Some(ChildState::ConnectingExpired)
+    ));
 }

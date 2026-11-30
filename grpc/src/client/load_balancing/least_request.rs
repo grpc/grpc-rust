@@ -424,7 +424,7 @@ mod test {
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestEnv;
     use crate::core::Address;
-    use crate::rt::default_runtime;
+    use crate::rt::test_runtime;
 
     /// A scripted source of random indices.  Each call pops the next value
     /// (modulo `n`); panics if the script runs out.
@@ -456,7 +456,7 @@ mod test {
     fn new_env(random: &ScriptedRandom) -> TestEnv<LeastRequestPolicy> {
         let random = random.as_fn();
         TestEnv::new(|work_scheduler| {
-            LeastRequestPolicy::new(ChildManager::new(default_runtime(), work_scheduler), random)
+            LeastRequestPolicy::new(ChildManager::new(test_runtime(), work_scheduler), random)
         })
     }
 

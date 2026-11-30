@@ -61,13 +61,13 @@ use crate::metadata::AsciiMetadataValue;
 use crate::metadata::MetadataMap;
 use crate::private::SealedToken;
 use crate::rt::GrpcRuntime;
-use crate::rt::address::ListenerAddress;
 use crate::send_future::SendFuture;
 
 pub mod builder;
 pub mod descriptor;
 pub(crate) mod http2_config;
 pub mod interceptor;
+mod listener_address;
 pub(crate) mod router;
 pub mod service;
 pub(crate) mod transport;
@@ -75,6 +75,9 @@ pub(crate) mod transport;
 use builder::ServerBuilder;
 pub use http2_config::Http2Config;
 use interceptor::Identity;
+pub use listener_address::ListenerAddress;
+pub use listener_address::TcpAddress;
+pub use listener_address::UnixListenerAddress;
 
 /// Settings to configure RPCs sent using the [`Handle`] trait.
 ///
@@ -111,7 +114,6 @@ pub trait GracefulConnection: Future<Output = Result<(), String>> + Send + 'stat
     fn graceful_shutdown(self: Pin<&mut Self>, token: SealedToken);
 }
 
-#[derive(Default)]
 pub struct Server {
     handler: Option<Arc<dyn DynHandle>>,
     runtime: GrpcRuntime,
@@ -148,7 +150,7 @@ pub trait Listener: sealed::Sealed {
     async fn accept(&self, token: SealedToken) -> Result<Self::Transport, String>;
 
     /// Returns the address this listener is bound to.
-    fn local_addr(&self) -> Box<dyn ListenerAddress>;
+    fn local_addr(&self) -> &dyn ListenerAddress;
 }
 
 /// A connection accepted by a [`Listener`] that can serve RPCs.
@@ -214,26 +216,31 @@ impl GracefulCoordinator {
 }
 
 impl Server {
-    /// Creates a new [`ServerBuilder`] with a no-op interceptor.
-    pub fn builder() -> ServerBuilder<Identity> {
-        ServerBuilder::new()
+    /// Creates a new [`ServerBuilder`] with a no-op interceptor that uses the
+    /// given runtime.
+    ///
+    /// The runtime is used for all I/O, timers, and background tasks. Runtime
+    /// implementations are provided by separate crates, e.g. `grpc-tokio`,
+    /// whose `grpc_tokio::runtime()` returns a runtime backed by Tokio.
+    pub fn builder(runtime: GrpcRuntime) -> ServerBuilder<Identity> {
+        ServerBuilder::new(runtime)
     }
 
-    /// Binds a TCP listener to `addr` with the given server credentials and HTTP/2 configuration.
+    /// Binds a TCP listener to `addr` using the given runtime, server
+    /// credentials, and HTTP/2 configuration.
+    ///
+    /// The runtime should generally be the same one passed to
+    /// [`Server::builder`].
     // TODO: Consider making this a builder to allow adding additional listener
     // configuration without breaking changes.
-    #[cfg(feature = "_runtime-tokio")]
     pub async fn tcp_listener(
         addr: std::net::SocketAddr,
         creds: Arc<dyn crate::credentials::ServerCredentials>,
         config: Http2Config,
+        runtime: GrpcRuntime,
     ) -> Result<impl Listener, String> {
-        let listener = transport::hyper::HyperListener::new_tcp_listener(
-            addr,
-            creds,
-            &crate::rt::default_runtime(),
-        )
-        .await?;
+        let listener =
+            transport::hyper::HyperListener::new_tcp_listener(addr, creds, &runtime).await?;
         Ok(listener.with_config(config))
     }
 
@@ -725,7 +732,8 @@ mod tests {
     use crate::core::test_connection_info;
     use crate::credentials::LocalServerCredentials;
     use crate::credentials::ServerCredentials;
-    use crate::rt::address::TcpAddress;
+    use crate::rt::test_runtime;
+    use crate::server::TcpAddress;
     /// A mock connection with one RPC in flight. It finishes only when the test
     /// sends on its finish sender, even after [`graceful_shutdown`], which it
     /// reports on its shutdown receiver.
@@ -834,7 +842,7 @@ mod tests {
     #[tokio::test]
     async fn server_stops_on_shutdown_signal() {
         let listener = crate::inmemory::InMemoryListener::new();
-        let server = Server::builder().build();
+        let server = Server::builder(test_runtime()).build();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -852,7 +860,7 @@ mod tests {
         let _ = shutdown_tx.send(());
 
         // Server should exit promptly.
-        GrpcRuntime::default()
+        test_runtime()
             .timeout(std::time::Duration::from_secs(2), server_handle)
             .await
             .expect("server did not shut down within 2s")
@@ -873,7 +881,7 @@ mod tests {
         drop(coordinator);
 
         // The watched task should exit promptly because `rx.changed()` returns `Err`, so the watcher returns `Ok(())`.
-        GrpcRuntime::default()
+        test_runtime()
             .timeout(Duration::from_secs(1), handle)
             .await
             .expect("watched connection did not exit when coordinator was dropped")
@@ -887,7 +895,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_serve_future_force_closes_connection() {
         let listener = crate::inmemory::InMemoryListener::new();
-        let server = Server::builder().build();
+        let server = Server::builder(test_runtime()).build();
 
         // A never-resolving signal future (we won't signal gracefully, we will drop the serve future directly).
         let (_signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
@@ -902,7 +910,7 @@ mod tests {
             });
             let _ = serve_started_tx.send(());
             // Wrap in a short timeout so the future drops mid-flight while connections are active.
-            let _ = GrpcRuntime::default()
+            let _ = test_runtime()
                 .timeout(std::time::Duration::from_millis(50), serve_fut)
                 .await;
         });
@@ -934,7 +942,7 @@ mod tests {
         drop(coordinator);
 
         // The watched task MUST self-terminate (`rx.changed()` returns `Err`, so the watcher returns `Ok(())`) despite being mid-drain.
-        GrpcRuntime::default()
+        test_runtime()
             .timeout(Duration::from_secs(1), handle)
             .await
             .expect("infinite watched connection did not exit when coordinator was dropped after graceful shutdown")
@@ -997,8 +1005,8 @@ mod tests {
                 .ok_or_else(|| "mock listener closed".to_string())
         }
 
-        fn local_addr(&self) -> Box<dyn ListenerAddress> {
-            Box::new(MockListenerAddress)
+        fn local_addr(&self) -> &dyn ListenerAddress {
+            &MockListenerAddress
         }
     }
 
@@ -1075,7 +1083,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server_handle = tokio::spawn(async move {
-            Server::builder()
+            Server::builder(test_runtime())
                 .build()
                 .serve_with_shutdown(listener, async {
                     let _ = shutdown_rx.await;
@@ -1091,7 +1099,7 @@ mod tests {
         let _ = shutdown_tx.send(());
 
         // Server should exit promptly and drop the listener.
-        GrpcRuntime::default()
+        test_runtime()
             .timeout(std::time::Duration::from_secs(2), server_handle)
             .await
             .expect("server did not shut down within 2s")
@@ -1164,7 +1172,7 @@ mod tests {
             }
         }
 
-        let server = Server::builder()
+        let server = Server::builder(test_runtime())
             .add_service(DrainingService {
                 started: handler_started.clone(),
                 unblock: unblock_rx,
@@ -1191,7 +1199,7 @@ mod tests {
             if handler_started.load(Ordering::SeqCst) {
                 break;
             }
-            GrpcRuntime::default()
+            test_runtime()
                 .sleep(std::time::Duration::from_millis(10))
                 .await;
         }
@@ -1208,7 +1216,7 @@ mod tests {
             if dropped.load(Ordering::SeqCst) {
                 break;
             }
-            GrpcRuntime::default()
+            test_runtime()
                 .sleep(std::time::Duration::from_millis(10))
                 .await;
         }
@@ -1234,7 +1242,7 @@ mod tests {
         // Unblock the handler so the RPC finishes and graceful shutdown completes.
         let _ = unblock_tx.send(());
 
-        GrpcRuntime::default()
+        test_runtime()
             .timeout(std::time::Duration::from_secs(2), server_handle)
             .await
             .expect("server did not shut down after connection drained")
@@ -1254,12 +1262,12 @@ mod tests {
                 Err("simulated listener accept error".to_string())
             }
 
-            fn local_addr(&self) -> Box<dyn ListenerAddress> {
-                Box::new(MockListenerAddress)
+            fn local_addr(&self) -> &dyn ListenerAddress {
+                &MockListenerAddress
             }
         }
 
-        let server = Server::builder().build();
+        let server = Server::builder(test_runtime()).build();
         let result = server.serve(FailingListener).await;
         assert_eq!(
             result,
@@ -1273,12 +1281,17 @@ mod tests {
         let creds: Arc<dyn ServerCredentials> = Arc::new(LocalServerCredentials::new());
         let config = Http2Config::new().with_max_recv_message_size(1024);
 
-        let listener = Server::tcp_listener("127.0.0.1:0".parse().unwrap(), creds, config)
-            .await
-            .unwrap();
+        let listener = Server::tcp_listener(
+            "127.0.0.1:0".parse().unwrap(),
+            creds,
+            config,
+            test_runtime(),
+        )
+        .await
+        .unwrap();
 
         let local_addr = listener.local_addr();
-        let tcp_addr = (&*local_addr as &dyn Any)
+        let tcp_addr = (local_addr as &dyn Any)
             .downcast_ref::<TcpAddress>()
             .expect("expected TcpAddress");
         assert!(tcp_addr.0.port() > 0);

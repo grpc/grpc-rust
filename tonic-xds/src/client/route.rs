@@ -26,7 +26,8 @@ use crate::client::cluster::ClusterRef;
 use crate::client::deadline::DeadlinePolicy;
 use crate::client::retry::{RetryClassifierFactory, RetrySharedConfig};
 use crate::common::async_util::BoxFuture;
-use crate::xds::cache::{ClusterError, XdsConfig};
+use crate::xds::cache::{ClusterError, ClusterSnapshot, XdsConfig};
+use crate::xds::resource::ClusterResource;
 use crate::xds::resource::route_config::{
     RouteConfigMetadata, RouteConfigResource, VirtualHostConfig,
 };
@@ -76,6 +77,10 @@ pub(crate) struct RouteDecision {
     /// attempt with the error, as gRPC's cds LB policy fails picks for a failed
     /// cluster (gRFC A74). `None` when the router provisions no cluster clients.
     pub cluster_ref: Option<Result<ClusterRef, ClusterError>>,
+    /// The accepted CDS resource of `cluster`, from the same [`RoutingSnapshot`]
+    /// as `cluster_ref`, for the pre-LB interceptor. `None` when the cluster's
+    /// CDS resource failed or the router tracks no clusters.
+    pub cluster_cds: Option<Arc<ClusterResource>>,
 }
 
 /// A hook that runs before xDS route selection.
@@ -109,11 +114,19 @@ pub(crate) struct RoutingSnapshot {
     /// indexed by route position (`O(1)` lookup on the hot path). Routes that
     /// inherit a virtual-host policy share one `Arc<RetrySharedConfig>`.
     retry_policies: Vec<Option<Arc<RetrySharedConfig>>>,
-    /// Resolution outcome for each cluster the matched virtual host references,
-    /// keyed by cluster name: a provisioned [`ClusterRef`] when CDS + EDS
-    /// resolved, or else the [`ClusterError`] that requests routed to the
-    /// cluster fail with. Empty when the router provisions no cluster clients.
-    clusters: HashMap<String, Result<ClusterRef, ClusterError>>,
+    /// Each cluster the matched virtual host references, keyed by cluster name.
+    /// Empty when the router provisions no cluster clients.
+    clusters: HashMap<String, ClusterEntry>,
+}
+
+/// A cluster in a [`RoutingSnapshot`].
+#[derive(Debug)]
+pub(crate) struct ClusterEntry {
+    /// A provisioned [`ClusterRef`] when CDS + EDS resolved, or else the
+    /// [`ClusterError`] that requests routed to the cluster fail with.
+    pub(crate) outcome: Result<ClusterRef, ClusterError>,
+    /// The cluster's accepted CDS resource, or `None` when its CDS failed.
+    pub(crate) cds: Option<Arc<ClusterResource>>,
 }
 
 impl RoutingSnapshot {
@@ -123,7 +136,7 @@ impl RoutingSnapshot {
         resource: Arc<RouteConfigResource>,
         virtual_host_index: usize,
         factory: &dyn RetryClassifierFactory,
-        clusters: HashMap<String, Result<ClusterRef, ClusterError>>,
+        clusters: HashMap<String, ClusterEntry>,
     ) -> Self {
         let mut compiled: HashMap<usize, Option<Arc<RetrySharedConfig>>> = HashMap::new();
         let retry_policies = resource
@@ -164,39 +177,46 @@ impl RoutingSnapshot {
         self.retry_policies.get(route_idx).and_then(Clone::clone)
     }
 
-    /// The resolution outcome for `cluster_name`, if the snapshot tracks clusters.
-    pub(crate) fn cluster_outcome(
-        &self,
-        cluster_name: &str,
-    ) -> Option<Result<&ClusterRef, &ClusterError>> {
-        self.clusters.get(cluster_name).map(Result::as_ref)
+    /// The entry for `cluster_name`, if the snapshot tracks clusters.
+    pub(crate) fn cluster_entry(&self, cluster_name: &str) -> Option<&ClusterEntry> {
+        self.clusters.get(cluster_name)
     }
 
     /// The healthy client of `cluster_name`, if one is attached.
     #[cfg(test)]
     pub(crate) fn cluster(&self, cluster_name: &str) -> Option<&ClusterRef> {
-        self.clusters.get(cluster_name)?.as_ref().ok()
+        self.clusters.get(cluster_name)?.outcome.as_ref().ok()
     }
 
     /// Returns `true` when `self` already reflects `config`'s route resource,
-    /// matched virtual host, and per-cluster errors, including those of
-    /// clusters without endpoints (assuming healthy `ClusterRef` handles did
-    /// not change).
+    /// matched virtual host, per-cluster CDS resources, and per-cluster errors
+    /// (including those of clusters without endpoints, assuming healthy
+    /// `ClusterRef` handles did not change).
     pub(crate) fn matches_config(&self, config: &XdsConfig) -> bool {
         Arc::ptr_eq(&self.resource, &config.route_config)
             && self.virtual_host_index == config.virtual_host_index
             && self.clusters.len() == config.clusters.len()
-            && config
-                .clusters
-                .iter()
-                .all(|(name, res)| match (self.clusters.get(name), res) {
-                    (Some(Ok(_)), Ok(_)) => true,
-                    (Some(Err(a)), Err(b)) => a == b,
-                    (Some(Err(a)), Ok(snap)) => {
-                        snap.endpoints.is_none() && *a == snap.no_endpoints_error(name)
+            && config.clusters.iter().all(|(name, res)| {
+                let Some(entry) = self.clusters.get(name) else {
+                    return false;
+                };
+                let same_cds = |snap: &ClusterSnapshot| {
+                    entry
+                        .cds
+                        .as_ref()
+                        .is_some_and(|cds| Arc::ptr_eq(cds, &snap.cluster))
+                };
+                match (&entry.outcome, res) {
+                    (Ok(_), Ok(snap)) => same_cds(snap),
+                    (Err(a), Err(b)) => a == b,
+                    (Err(a), Ok(snap)) => {
+                        same_cds(snap)
+                            && snap.endpoints.is_none()
+                            && *a == snap.no_endpoints_error(name)
                     }
                     _ => false,
-                })
+                }
+            })
     }
 }
 
@@ -416,6 +436,7 @@ mod tests {
                 retry_config: None,
                 max_stream_duration: None,
                 cluster_ref: None,
+                cluster_cds: None,
             })
         }
     }
@@ -615,6 +636,7 @@ mod tests {
                     retry_config: None,
                     max_stream_duration: None,
                     cluster_ref: None,
+                    cluster_cds: None,
                 })
             }
         }

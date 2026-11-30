@@ -517,20 +517,20 @@ impl FirstPassState {
                 let (subchannel, state) = ctx
                     .controller
                     .new_subchannel(addr, ctx.work_scheduler.clone());
-                // A shared subchannel may already be failing; its error is the
-                // latest one. Reused subchannels' errors were recorded when
-                // they arrived.
-                if state.connectivity_state == ConnectivityState::TransientFailure
-                    && let Some(err) = &state.last_connection_error
-                {
-                    last_connection_error = Some(err.clone());
-                }
                 SubchannelEntry {
                     subchannel,
                     state,
                     failed_in_first_pass: false,
                 }
             };
+            // A shared subchannel may already be failing. This may result in an
+            // error that is not the latest if multiple subchannels are failing,
+            // but any of these errors are valid.
+            if entry.state.connectivity_state == ConnectivityState::TransientFailure
+                && let Some(err) = &entry.state.last_connection_error
+            {
+                last_connection_error = Some(err.clone());
+            }
 
             if entry.state.connectivity_state == ConnectivityState::Ready {
                 return ReadyState::enter(ctx, addresses, entry.subchannel);
@@ -1883,33 +1883,6 @@ mod test {
         env.expect_no_events();
     }
 
-    // A pass that starts with every subchannel already in TRANSIENT_FAILURE
-    // ends at once, and reports the latest connection error.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_pass_starting_in_transient_failure_reports_connection_error() {
-        let mut env = new_env();
-        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
-        env.expect_connect_to("addr2");
-        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
-        env.expect_failing_picker("addr2 failed");
-        env.expect_request_resolution();
-
-        // In steady state, addr1 fails again with a newer error.
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_connect_to("addr1");
-        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 newest"));
-        env.expect_no_events();
-
-        // Both subchannels are reused and still in TRANSIENT_FAILURE, so the
-        // new pass has nothing to attempt. It reports the newest error, though
-        // addr2 is last in address order.
-        env.send_resolver_update(create_endpoints(&["addr1", "addr2"]))
-            .unwrap();
-        env.expect_failing_picker("addr1 newest");
-        env.expect_request_resolution();
-        env.expect_no_events();
-    }
-
     // Out-of-Order Failure Detection
     // Ensures the policy waits for all parallel connection attempts to drop
     // before failing the channel.
@@ -2072,6 +2045,45 @@ mod test {
         .unwrap();
         env.expect_new_subchannels(&["addr1", "addr2"]);
         env.expect_failing_picker("all addresses in transient failure");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
+
+    // A new address list takes the reported error from its own failing
+    // subchannels, in list order: after a reorder, the error of the failing
+    // subchannel that is now last.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_reordered_failing_subchannels_report_last_error() {
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
+        env.expect_connect_to("addr2");
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_failing_picker("addr2 failed");
+        env.expect_request_resolution();
+
+        env.send_resolver_update(create_endpoints(&["addr2", "addr1"]))
+            .unwrap();
+        // addr1 is now last.
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
+
+    // A new address list that removes a failing address no longer reports
+    // that address's error.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_removed_address_error_not_reported() {
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
+        env.expect_connect_to("addr2");
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_failing_picker("addr2 failed");
+        env.expect_request_resolution();
+
+        // addr2 is removed while addr1 is still failing.
+        env.send_resolver_update(create_endpoints(&["addr1"]))
+            .unwrap();
+        env.expect_failing_picker("connection refused");
         env.expect_request_resolution();
         env.expect_no_events();
     }

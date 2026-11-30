@@ -1,10 +1,9 @@
 [package]
 name = "xds-client"
 description = "An xDS client implementation in Rust"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.5"
 edition = "2024"
-homepage = "https://github.com/hyperium/tonic"
-repository = "https://github.com/hyperium/tonic"
+repository = "https://github.com/grpc/grpc-rust"
 license = "MIT"
 rust-version = { workspace = true }
 publish = true
@@ -16,7 +15,7 @@ workspace = true
 bytes = "1.11.0"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "macros"] }
-rand = "0.10"
+rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
 
 # Optional dependencies for tonic transport
 tonic = { version = "0.14", optional = true }
@@ -36,8 +35,9 @@ transport-tonic = [
     "dep:tokio-stream",
     "dep:http",
 ]
-tonic-tls-ring = ["transport-tonic", "tonic/tls-ring"]
-tonic-tls-aws-lc = ["transport-tonic", "tonic/tls-aws-lc"]
+_tonic-tls-any = ["transport-tonic"]
+tonic-tls-ring = ["_tonic-tls-any", "tonic/tls-ring"]
+tonic-tls-aws-lc = ["_tonic-tls-any", "tonic/tls-aws-lc"]
 rt-tokio = ["tokio/rt", "tokio/time"]
 codegen-prost = ["dep:envoy-types", "dep:prost"]
 test-util = []
@@ -47,11 +47,13 @@ tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
     "net",
+    "test-util",
 ] }
 tonic = { version = "0.14" }
 async-stream = "0.3"
 envoy-types = "0.7"
 prost = "0.14"
+xds-test-util = { path = "../xds-test-util" }
 
 [[example]]
 name = "basic"

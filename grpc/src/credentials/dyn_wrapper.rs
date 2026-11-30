@@ -22,7 +22,7 @@
  *
  */
 
-use tonic::async_trait;
+use crate::async_trait;
 
 use crate::credentials::ProtocolInfo;
 use crate::credentials::ServerCredentials;
@@ -56,7 +56,7 @@ where
         source: BoxEndpoint,
         runtime: GrpcRuntime,
     ) -> Result<ServerHandshakeOutput<BoxEndpoint>, String> {
-        let output = SendFuture::make_send(self.accept(source, runtime, private::Internal)).await?;
+        let output = SendFuture::make_send(self.accept(source, runtime, private::UnstableToken)).await?;
         Ok(ServerHandshakeOutput {
             endpoint: Box::new(output.endpoint),
             security: output.security,
@@ -91,7 +91,7 @@ mod tests {
         assert_eq!(info.security_protocol, "local");
 
         let addr = "127.0.0.1:0";
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 

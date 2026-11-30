@@ -28,24 +28,23 @@
 //! manages the connection lifecycle via the channel state machine,
 //! and routes requests to ready endpoints via a [`ChannelPicker`].
 //!
-//! Outlier detection (gRFC A50) is integrated via [`OutlierDetector`],
-//! which is always present. The actor inside is conditionally spawned
-//! based on the [`OutlierDetectionConfig`] passed at construction —
-//! `OutlierDetectionConfig::default()` is the disabled config, in
-//! which case the sweep never runs and no ejections fire. When
-//! enabled, the sweep broadcasts the current ejected-address set on a
-//! `watch` channel each time the set changes; the LB consumes the
-//! latest snapshot, consumes the matching [`ReadyChannel`] via
-//! [`ReadyChannel::eject`], and tracks the resulting
-//! [`EjectedChannel`] in `ejected`. When the timer fires, the
-//! resolved [`UnejectedChannel`] is routed back into `ready` or
-//! `connecting`.
+//! Outlier detection (gRFC A50) is integrated via [`OutlierDetector`].
+//! CDS sends the cluster's [`OutlierDetectionConfig`] over a `watch`
+//! channel the sweep listens to, so detection can be turned on,
+//! retuned or turned off without the LB being rebuilt. The sweep
+//! broadcasts the current ejected-address set on a `watch` channel
+//! each time the set changes; the LB consumes the latest snapshot,
+//! consumes the matching [`ReadyChannel`] via [`ReadyChannel::eject`],
+//! and tracks the resulting [`EjectedChannel`] in `ejected`. When the
+//! timer fires, the resolved [`UnejectedChannel`] is routed back into
+//! `ready` or `connecting`.
 //!
-//! TODO: wire dynamic outlier-detection config updates from xDS
-//! (`ArcSwap::store` on the config + A50 §7 disable transition
-//! handling). The actor will pick up new configs by reading the
-//! `ArcSwap` on each tick — no restart needed. To land in a
-//! follow-up PR.
+//! TODO: A50 §7 asks that removing outlier detection from CDS un-eject
+//! every address at once. Today removal stops new ejections
+//! immediately, but addresses already ejected return when their own
+//! `EjectedChannel` timer expires (bounded by `max_ejection_time`)
+//! rather than instantly. Forcing them back early needs a way to
+//! resolve those timers ahead of their deadline.
 //!
 //! [`EjectedChannel`]: crate::client::loadbalance::channel_state::EjectedChannel
 //! [`UnejectedChannel`]: crate::client::loadbalance::channel_state::UnejectedChannel
@@ -57,10 +56,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use indexmap::{IndexMap, IndexSet};
+use tokio::sync::watch;
 use tower::Service;
 use tower::discover::{Change, Discover};
-
-use arc_swap::ArcSwap;
 
 use crate::client::endpoint::{Connector, EndpointAddress};
 use crate::client::loadbalance::channel_state::{
@@ -68,9 +66,35 @@ use crate::client::loadbalance::channel_state::{
 };
 use crate::client::loadbalance::errors::LbError;
 use crate::client::loadbalance::keyed_futures::KeyedFutures;
+use crate::client::loadbalance::outcome::{
+    CallOutcome, HealthOutcome, OutcomeClassifier, OutcomeSource,
+};
 use crate::client::loadbalance::outlier_detection::{OutlierDetector, OutlierStatsRegistry};
 use crate::client::loadbalance::pickers::ChannelPicker;
 use crate::xds::resource::outlier_detection::OutlierDetectionConfig;
+
+/// Maps a completed call to an outlier-detection sample: `Some(true)` records
+/// endpoint success, `Some(false)` records endpoint failure, and `None` records
+/// nothing. A response produced locally before the endpoint was called (an A32
+/// circuit-breaker drop) never reaches the classifier, because it says nothing
+/// about the endpoint's health on any transport.
+fn outlier_outcome<Resp: OutcomeSource, Error>(
+    result: &Result<Resp, Error>,
+    classifier: &dyn OutcomeClassifier,
+) -> Option<bool> {
+    let outcome = match result {
+        Ok(response) if response.is_local_pre_endpoint_response() => return None,
+        Ok(response) => response.call_outcome(),
+        Err(_) => CallOutcome::Error,
+    };
+    // The transport-specific classifier decides what this outcome means
+    // for outlier detection; `Ignore` records nothing (e.g. HTTP 4xx).
+    match classifier.classify(outcome) {
+        HealthOutcome::Success => Some(true),
+        HealthOutcome::Failure => Some(false),
+        HealthOutcome::Ignore => None,
+    }
+}
 
 /// Future returned by [`LoadBalancer::call`]. Either resolves
 /// immediately with an [`LbError`] or drives the selected channel.
@@ -120,13 +144,13 @@ pub(crate) struct LoadBalancer<D, C: Connector, Req> {
     /// `EjectedChannel` whose `Sleep` fires when the ejection
     /// window expires.
     ejected: KeyedFutures<EndpointAddress, UnejectedChannel<C::Service>>,
-    /// Per-LB outlier-detection plumbing. Always present; the
-    /// housekeeping actor inside is conditionally spawned based on
-    /// whether the config had an algorithm enabled at construction.
-    /// When disabled, the data path's `record_outcome` short-circuits
-    /// and nothing reads from `eject_rx`.
     outlier: OutlierDetector,
     picker: Arc<dyn ChannelPicker<ReadyChannel<C::Service>, Req> + Send + Sync>,
+    /// Transport-specific mapping of each call's result to an outlier-detection
+    /// health verdict. gRPC uses `GrpcOutcomeClassifier`; HTTP and other
+    /// transports inject their own so their status codes are interpreted
+    /// correctly.
+    outcome_classifier: Arc<dyn OutcomeClassifier>,
 }
 
 impl<D, C, Req> LoadBalancer<D, C, Req>
@@ -136,18 +160,15 @@ where
     C: Connector + Send + Sync + 'static,
     C::Service: Clone + Send + 'static,
 {
-    /// Construct a load balancer driven by `config`. Wrapping the
-    /// config in `ArcSwap` lets future xDS subscription updates
-    /// reconfigure detection without rebuilding the LB; until that
-    /// wiring lands, the value is effectively read-once at
-    /// construction. `OutlierDetectionConfig::default()` is the
-    /// disabled config — both algorithms `None` ⇒ no actor, no
-    /// ejection.
+    /// Construct a load balancer driven by `config`, the channel CDS updates
+    /// are sent over. `OutlierDetectionConfig::default()` is the disabled
+    /// config.
     pub(crate) fn new(
         discovery: D,
         connector: Arc<C>,
         picker: Arc<dyn ChannelPicker<ReadyChannel<C::Service>, Req> + Send + Sync>,
-        config: Arc<ArcSwap<OutlierDetectionConfig>>,
+        config: watch::Receiver<OutlierDetectionConfig>,
+        outcome_classifier: Arc<dyn OutcomeClassifier>,
     ) -> Self {
         let (registry, eject_rx) = OutlierStatsRegistry::new(config);
         let outlier = OutlierDetector::new(registry, eject_rx);
@@ -160,6 +181,7 @@ where
             ejected: KeyedFutures::new(),
             outlier,
             picker,
+            outcome_classifier,
         }
     }
 
@@ -340,7 +362,7 @@ where
     D::Error: Into<tower::BoxError>,
     C: Connector + Send + Sync + 'static,
     C::Service: Service<Req> + Clone + Send + 'static,
-    <C::Service as Service<Req>>::Response: Send + 'static,
+    <C::Service as Service<Req>>::Response: Send + 'static + OutcomeSource,
     <C::Service as Service<Req>>::Error: Into<tower::BoxError>,
     <C::Service as Service<Req>>::Future: Send + 'static,
     Req: Send + 'static,
@@ -364,7 +386,7 @@ where
         // No ready endpoints. Fail fast iff discovery is closed and
         // nothing else can produce one.
         match discover_result {
-            Poll::Ready(LbError::DiscoverClosed) if self.connecting.len() == 0 => {
+            Poll::Ready(LbError::DiscoverClosed) if self.connecting.is_empty() => {
                 Poll::Ready(Err(LbError::Stagnation))
             }
             Poll::Ready(e) => {
@@ -388,12 +410,23 @@ where
         // Cheap clone (all Arc-shared internals) so the async block
         // can take ownership without holding the picker borrow.
         let mut svc = picked.clone();
+        // `None` while outlier detection is off, so a disabled cluster pays
+        // neither the `Arc` clone nor the classification.
+        let classifier = self
+            .outlier
+            .registry()
+            .is_counting_enabled()
+            .then(|| Arc::clone(&self.outcome_classifier));
         LbFuture::Pending(Box::pin(async move {
             tower::ServiceExt::ready(&mut svc)
                 .await
                 .map_err(|e| LbError::LbChannelPollReadyError(e.into()))?;
             let result = svc.call(req).await;
-            svc.record_outcome(result.is_ok());
+            if let Some(classifier) = classifier.as_deref()
+                && let Some(success) = outlier_outcome(&result, classifier)
+            {
+                svc.record_outcome(success);
+            }
             result.map_err(|e| LbError::LbChannelCallError(e.into()))
         }))
     }
@@ -402,7 +435,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::endpoint::Connector;
+    use crate::client::circuit_breaking::LocalCircuitBreakerDrop;
+    use crate::client::endpoint::{Connector, XdsEndpoint};
     use crate::client::loadbalance::pickers::p2c::P2cPicker;
     use crate::common::async_util::BoxFuture;
     use futures_util::FutureExt;
@@ -410,6 +444,41 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc;
     use tower::load::Load;
+
+    use crate::client::loadbalance::outcome::GrpcOutcomeClassifier;
+    use std::sync::LazyLock;
+
+    /// Mock endpoint response. `MockResponse` carries no HTTP metadata, so it
+    /// satisfies the load balancer's `OutcomeSource` bound as a 200 with no
+    /// headers — a success under `GrpcOutcomeClassifier`, matching the
+    /// pre-classifier `record_outcome(result.is_ok())` behavior.
+    ///
+    /// This is a dedicated newtype rather than an `impl` on a primitive so the
+    /// mock can never collide with a future `OutcomeSource` implementation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MockResponse(&'static str);
+
+    static EMPTY_HEADERS: LazyLock<http::HeaderMap> = LazyLock::new(http::HeaderMap::new);
+
+    impl OutcomeSource for MockResponse {
+        fn call_outcome(&self) -> CallOutcome<'_> {
+            CallOutcome::Response {
+                status: http::StatusCode::OK,
+                headers: &EMPTY_HEADERS,
+            }
+        }
+    }
+
+    /// Classifier returning a fixed verdict, so tests can assert the LB records
+    /// exactly what the classifier says regardless of the transport result.
+    #[derive(Debug)]
+    struct FixedClassifier(HealthOutcome);
+
+    impl OutcomeClassifier for FixedClassifier {
+        fn classify(&self, _outcome: CallOutcome<'_>) -> HealthOutcome {
+            self.0
+        }
+    }
 
     // -- Mock service --
 
@@ -438,9 +507,9 @@ mod tests {
     }
 
     impl Service<&'static str> for MockService {
-        type Response = &'static str;
+        type Response = MockResponse;
         type Error = tower::BoxError;
-        type Future = future::Ready<Result<&'static str, tower::BoxError>>;
+        type Future = future::Ready<Result<MockResponse, tower::BoxError>>;
 
         fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             if self.fail_poll_ready.load(Ordering::Relaxed) {
@@ -455,7 +524,7 @@ mod tests {
             if self.fail_call.load(Ordering::Relaxed) {
                 future::ready(Err("injected call error".into()))
             } else {
-                future::ready(Ok("ok"))
+                future::ready(Ok(MockResponse("ok")))
             }
         }
     }
@@ -513,9 +582,12 @@ mod tests {
     impl Connector for MockConnector {
         type Service = MockService;
 
-        fn connect(&self, addr: &EndpointAddress) -> BoxFuture<Self::Service> {
+        fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.senders.lock().unwrap().insert(addr.clone(), tx);
+            self.senders
+                .lock()
+                .unwrap()
+                .insert(endpoint.address().clone(), tx);
             Box::pin(async move { rx.await.unwrap() })
         }
     }
@@ -546,8 +618,14 @@ mod tests {
         let connector = Arc::new(MockConnector::new());
         let picker: Arc<dyn ChannelPicker<ReadyChannel<MockService>, &'static str> + Send + Sync> =
             Arc::new(P2cPicker);
-        let config = Arc::new(ArcSwap::from_pointee(OutlierDetectionConfig::default()));
-        let lb = LoadBalancer::new(discover, connector.clone(), picker, config);
+        let (_config_tx, config) = watch::channel(OutlierDetectionConfig::default());
+        let lb = LoadBalancer::new(
+            discover,
+            connector.clone(),
+            picker,
+            config,
+            Arc::new(GrpcOutcomeClassifier),
+        );
         (lb, connector)
     }
 
@@ -598,8 +676,14 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let picker: Arc<dyn ChannelPicker<ReadyChannel<MockService>, &'static str> + Send + Sync> =
             Arc::new(RecordingPicker { seen: seen.clone() });
-        let config = Arc::new(ArcSwap::from_pointee(OutlierDetectionConfig::default()));
-        let lb = LoadBalancer::new(discover, connector, picker, config);
+        let (_config_tx, config) = watch::channel(OutlierDetectionConfig::default());
+        let lb = LoadBalancer::new(
+            discover,
+            connector,
+            picker,
+            config,
+            Arc::new(GrpcOutcomeClassifier),
+        );
         (lb, seen)
     }
 
@@ -609,6 +693,27 @@ mod tests {
 
     fn remove(port: u16) -> DiscoverItem {
         Ok(Change::Remove(addr(port)))
+    }
+
+    #[test]
+    fn circuit_breaker_drops_are_not_endpoint_outlier_outcomes() {
+        let grpc = GrpcOutcomeClassifier;
+        let normal: Result<http::Response<()>, tower::BoxError> = Ok(http::Response::new(()));
+        assert_eq!(outlier_outcome(&normal, &grpc), Some(true));
+
+        let mut dropped_response = http::Response::new(());
+        dropped_response
+            .extensions_mut()
+            .insert(LocalCircuitBreakerDrop);
+        let dropped: Result<http::Response<()>, tower::BoxError> = Ok(dropped_response);
+        assert_eq!(outlier_outcome(&dropped, &grpc), None);
+        // The drop is skipped before classification, so even a classifier that
+        // would count every call as a failure records nothing for it.
+        let always_failure = FixedClassifier(HealthOutcome::Failure);
+        assert_eq!(outlier_outcome(&dropped, &always_failure), None);
+
+        let error: Result<http::Response<()>, tower::BoxError> = Err("endpoint error".into());
+        assert_eq!(outlier_outcome(&error, &grpc), Some(false));
     }
 
     /// A burst of inserts drained in one poll rebuilds the ring exactly once,
@@ -882,7 +987,7 @@ mod tests {
         drive_to_ready(&mut lb, &connector).await;
 
         let result = lb.call("hello").await;
-        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(result.unwrap(), MockResponse("ok"));
     }
 
     #[tokio::test]
@@ -901,7 +1006,7 @@ mod tests {
 
         let num_requests = 1000;
         for _ in 0..num_requests {
-            assert_eq!(lb.call("hello").await.unwrap(), "ok");
+            assert_eq!(lb.call("hello").await.unwrap(), MockResponse("ok"));
         }
 
         // Check all endpoints were called.
@@ -1011,11 +1116,21 @@ mod tests {
         discover: MockDiscover,
         config: OutlierDetectionConfig,
     ) -> (Lb, Arc<MockConnector>, Arc<OutlierStatsRegistry>) {
+        make_lb_with_classifier(discover, config, Arc::new(GrpcOutcomeClassifier))
+    }
+
+    /// Like [`make_lb_with_outlier`], but with a caller-supplied outcome
+    /// classifier so tests can exercise the transport-agnostic seam.
+    fn make_lb_with_classifier(
+        discover: MockDiscover,
+        config: OutlierDetectionConfig,
+        classifier: Arc<dyn OutcomeClassifier>,
+    ) -> (Lb, Arc<MockConnector>, Arc<OutlierStatsRegistry>) {
         let connector = Arc::new(MockConnector::new());
         let picker: Arc<dyn ChannelPicker<ReadyChannel<MockService>, &'static str> + Send + Sync> =
             Arc::new(P2cPicker);
-        let config = Arc::new(ArcSwap::from_pointee(config));
-        let lb = LoadBalancer::new(discover, connector.clone(), picker, config);
+        let (_config_tx, config) = watch::channel(config);
+        let lb = LoadBalancer::new(discover, connector.clone(), picker, config, classifier);
         let registry = lb.outlier.registry().clone();
         (lb, connector, registry)
     }
@@ -1078,6 +1193,99 @@ mod tests {
         assert!(!lb.ready.contains_key(&addr(8084)));
         // The registry's `ejected_count` should reflect the same.
         assert!(registry.len() == 5);
+    }
+
+    #[tokio::test]
+    async fn outcome_classifier_failure_ejects_despite_transport_success() {
+        // Every transport call succeeds ("ok"), but a Failure-returning
+        // classifier makes outlier detection treat each as a failure — proving
+        // the ejection signal now comes from the classifier, not `is_ok()`.
+        let (tx, discover) = new_discover();
+        let (mut lb, connector, registry) = make_lb_with_classifier(
+            discover,
+            fp_config(
+                /*threshold*/ 50, /*request_volume*/ 5, /*minimum_hosts*/ 3,
+            ),
+            Arc::new(FixedClassifier(HealthOutcome::Failure)),
+        );
+
+        for port in 8080..=8084 {
+            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
+                .await
+                .unwrap();
+        }
+        drive_to_ready(&mut lb, &connector).await;
+
+        for _ in 0..100 {
+            lb.call("hello").await.unwrap();
+        }
+        registry.run_housekeeping();
+        let _ = poll_ready_now(&mut lb);
+
+        assert!(
+            !lb.ejected.is_empty(),
+            "a success classified as Failure should drive ejection",
+        );
+    }
+
+    #[tokio::test]
+    async fn outcome_classifier_ignore_records_nothing() {
+        // Every transport call fails, but an Ignore-returning classifier records
+        // neither success nor failure, so no endpoint is ever ejected.
+        let (tx, discover) = new_discover();
+        let (mut lb, connector, registry) = make_lb_with_classifier(
+            discover,
+            fp_config(
+                /*threshold*/ 50, /*request_volume*/ 5, /*minimum_hosts*/ 3,
+            ),
+            Arc::new(FixedClassifier(HealthOutcome::Ignore)),
+        );
+
+        for port in 8080..=8084 {
+            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
+                .await
+                .unwrap();
+        }
+        drive_to_ready(&mut lb, &connector).await;
+        // Every endpoint fails at the transport level.
+        for port in 8080..=8084 {
+            connector
+                .service(&addr(port))
+                .fail_call
+                .store(true, Ordering::Relaxed);
+        }
+
+        for _ in 0..100 {
+            let _ = lb.call("hello").await;
+        }
+
+        // Ignore records neither success nor failure, so the counters stay at
+        // zero. A "not ejected" check can't prove this: a classifier that
+        // recorded a success on each failing call would also never eject.
+        // `add_channel` is get-or-create, so this reads the state the load
+        // balancer has been recording into.
+        for port in 8080..=8084 {
+            assert_eq!(registry.add_channel(addr(port)).counters(), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_are_not_recorded_while_outlier_detection_is_disabled() {
+        let (tx, discover) = new_discover();
+        let (mut lb, connector, registry) =
+            make_lb_with_outlier(discover, OutlierDetectionConfig::default());
+
+        for port in 8080..=8081 {
+            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
+                .await
+                .unwrap();
+        }
+        drive_to_ready(&mut lb, &connector).await;
+        call_each(&mut lb, 20).await;
+
+        for port in 8080..=8081 {
+            assert_eq!(registry.add_channel(addr(port)).counters(), (0, 0));
+        }
     }
 
     #[tokio::test]

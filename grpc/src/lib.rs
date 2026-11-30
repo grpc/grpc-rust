@@ -33,9 +33,15 @@
 //! Please see [our website] for everything you should need to get started using
 //! gRPC.
 //!
+//! # Runtimes
+//!
+//! This crate is runtime-agnostic: all I/O, timers, and task spawning are
+//! performed through a pluggable runtime that must be provided when creating
+//! a channel or server. Tokio support is provided by the `grpc-tokio` crate.
+//!
 //! # Feature Flags
 //!
-//! The only currently-supported feature flags are the defaults.
+//! There are currently no supported feature flags.
 //!
 //! # Modules
 //!
@@ -44,6 +50,7 @@
 //! * [`metadata`] - Data sent with all RPCs typically used by interceptors
 //! * [`core`] - Common types shared between clients and servers
 //! * [`attributes`] - Generic key/value storage used by gRPC plugins
+//! * [`rt`] - The runtime used for I/O, timers, and background tasks
 //!
 //! [gRPC]: https://grpc.io
 //! [our website]: https://grpc.io/docs/languages/rust
@@ -55,26 +62,35 @@ pub(crate) mod codec;
 pub mod core;
 pub mod credentials;
 pub mod metadata;
+pub mod rt;
+pub mod server;
 
 mod byte_str;
 mod inmemory;
 mod macros;
-mod rt;
 mod send_future;
-mod server;
 mod status;
 
 pub use status::Result;
 pub use status::StatusCodeError;
 pub use status::StatusError;
+/// A re-export of [`async-trait`](https://docs.rs/async-trait) for use with
+/// codegen.
+pub use tonic::async_trait;
 
 #[cfg(feature = "__unstable")]
 #[doc(hidden)]
 pub mod __unstable {
+    pub use crate::private::UnstableToken;
+    pub use crate::private::UnstableTrait;
+
     pub mod rt {
-        pub use crate::rt::*;
+        pub use crate::rt::unstable::*;
     }
     pub mod client {
+        pub mod boxed {
+            pub use crate::client::boxed::*;
+        }
         pub mod load_balancing {
             pub use crate::client::load_balancing::*;
         }
@@ -85,15 +101,91 @@ pub mod __unstable {
             pub use crate::client::service_config::*;
         }
     }
+    pub mod credentials {
+        pub mod client {
+            pub use crate::credentials::client::*;
+        }
+        pub mod server {
+            pub use crate::credentials::server::*;
+        }
+        pub mod common {
+            pub use crate::credentials::common::*;
+        }
+
+        pub const fn protocol_info_new(
+            security_protocol: &'static str,
+        ) -> crate::credentials::ProtocolInfo {
+            crate::credentials::ProtocolInfo::new(security_protocol)
+        }
+    }
 }
 
+#[cfg(feature = "__internal")]
+#[doc(hidden)]
+pub mod __internal {
+    pub use crate::private::InternalToken;
+    pub use crate::private::InternalTrait;
+
+    pub mod client {
+        pub mod name_resolution {
+            pub mod config_selector {
+                pub use crate::client::name_resolution::config_selector::*;
+            }
+        }
+    }
+}
+
+/// These private types are only intended to be used in exported traits, where
+/// the trait must be exposed for direct use, but we need to put some
+/// restrictions on the trait. Prefer to use 'pub use' in __unstable or
+/// __internal instead of using this.
+///
+/// For functions and struct methods, instead of using this, forwarding
+/// functions are added to __unstable or __internal.
+///
+/// For structs and enums, instead of using this, 'pub use' is added to
+/// __unstable or __internal.
 mod private {
-    /// A zero-sized type used to seal methods on a public trait.
+    /// A zero-sized type used on an exported trait so only the grpc crate can
+    /// call or implement methods with this argument. These methods may be
+    /// modified or deleted. The type is private to this crate.
+    pub struct SealedToken;
+    /// A trait used as a supertrait of an exported trait so only the grpc crate
+    /// can implement the trait and methods may be added. The type is private
+    /// to this crate. The traits are unrestricted for consumers.
     ///
-    /// Because this type is private to this crate, it cannot be constructed or
-    /// named by external crates. As a result, any method requiring an `Internal`
-    /// argument becomes uncallable from outside the crate.
-    pub struct Internal;
+    /// This trait does not imply that methods may be modified or deleted.
+    /// [`SealedToken`] must be used in addition to this trait to denote sealed
+    /// methods.
+    pub trait SealedTrait {}
+
+    /// A zero-sized type used on an exported trait where only grpc-authored
+    /// crates should call or implement methods with this argument. These
+    /// methods may be modified or deleted.
+    pub struct InternalToken;
+    /// A trait used as a supertrait of an exported trait where only
+    /// grpc-authored crates should implement the trait and methods may be
+    /// added. The traits are unrestricted for consumers.
+    ///
+    /// This trait does not imply that methods may be modified or deleted.
+    /// [`InternalToken`] must be used in addition to this trait to denote
+    /// internal methods.
+    pub trait InternalTrait {}
+
+    /// A zero-sized type used on an exported trait for methods which may be
+    /// modified or deleted. Unstable methods are generally not safe to use from
+    /// libraries since libraries should not require a specific version of the
+    /// grpc crate.
+    pub struct UnstableToken;
+    /// A trait used as a supertrait of an exported trait where methods may be
+    /// added. The traits are unrestricted for consumers. Unstable traits are
+    /// generally not safe to implement from libraries since libraries should
+    /// not require a specific version of the grpc crate.
+    ///
+    /// This trait does not imply that methods may be modified or deleted.
+    /// [`UnstableToken`] must be used in addition to this trait to denote
+    /// unstable methods.
+    pub trait UnstableTrait {}
 }
 
 #[cfg(test)]
@@ -103,3 +195,6 @@ mod echo_pb {
         "/src/generated/grpc_examples_echo.rs"
     ));
 }
+
+#[cfg(test)]
+mod stub_server;

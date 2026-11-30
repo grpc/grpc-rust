@@ -98,7 +98,7 @@ where
 }
 
 /// A [`Encoder`] that knows how to encode `T`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProstEncoder<T> {
     _pd: PhantomData<T>,
     buffer_settings: BufferSettings,
@@ -111,6 +111,12 @@ impl<T> ProstEncoder<T> {
             _pd: PhantomData,
             buffer_settings,
         }
+    }
+}
+
+impl<T> Default for ProstEncoder<T> {
+    fn default() -> Self {
+        Self::new(Default::default())
     }
 }
 
@@ -131,7 +137,7 @@ impl<T: Message> Encoder for ProstEncoder<T> {
 }
 
 /// A [`Decoder`] that knows how to decode `U`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProstDecoder<U> {
     _pd: PhantomData<U>,
     buffer_settings: BufferSettings,
@@ -144,6 +150,12 @@ impl<U> ProstDecoder<U> {
             _pd: PhantomData,
             buffer_settings,
         }
+    }
+}
+
+impl<U> Default for ProstDecoder<U> {
+    fn default() -> Self {
+        Self::new(Default::default())
     }
 }
 
@@ -295,8 +307,9 @@ mod tests {
         assert!(body.is_end_stream());
     }
 
-    // skip on windows because CI stumbles over our 4GB allocation
-    #[cfg(not(target_family = "windows"))]
+    // Skip on Windows because CI stumbles over our 4GB allocation, and on
+    // 32-bit targets because that allocation exceeds the addressable size.
+    #[cfg(all(not(target_family = "windows"), target_pointer_width = "64"))]
     #[tokio::test]
     async fn encode_too_big() {
         let encoder = MockEncoder::default();

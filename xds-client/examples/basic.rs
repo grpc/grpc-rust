@@ -191,7 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for name in &args.listeners {
         println!("Watching for Listener: '{name}'");
 
-        let mut watcher = client.watch::<Listener>(name).await;
+        let mut watcher = client.watch::<Listener>(name);
         let tx = event_tx.clone();
 
         tokio::spawn(async move {
@@ -228,8 +228,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ResourceEvent::ResourceChanged {
                 result: Err(error), ..
             } => {
-                // Resource was invalidated (validation error, deleted, etc.)
-                println!("Resource invalidated: {error}");
+                // No usable resource (invalid or does not exist)
+                println!("Resource unavailable: {error}");
             }
 
             ResourceEvent::AmbientError { error, .. } => {

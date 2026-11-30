@@ -38,19 +38,56 @@
     unused,
     clippy::all
 )]
-pub(crate) mod generated {
-    include!(concat!(env!("OUT_DIR"), "/generated/mod.rs"));
+mod generated {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/generated/google/protobuf/generated.rs"
+    ));
 }
+
+/// xDS Bootstrap data structure and parser.
+mod bootstrap;
+
+mod client_pool;
 
 /// Validated xDS resource types (LDS/RDS/CDS/EDS), each implementing
 /// `xds_client::Resource` so they can be deserialized, named, and validated
 /// per their respective gRFCs (A27 core resource types, A28 route matching,
 /// A37 aggregate clusters).
-pub(crate) mod resource;
+mod resource;
+
+/// Pure routing utilities.
+mod routing;
+
+/// xDS load balancing policies (gRFC A31 and friends), plus
+/// [`load_balancing::register`] to install them in the gRPC LB registry.
+mod load_balancing;
 
 /// [`xds_config::XdsConfig`]: the atomic xDS configuration snapshot assembled
 /// from a channel's Listener/RouteConfiguration/Cluster/Endpoints resources.
-pub(crate) mod xds_config;
+mod xds_config;
+
+/// The xDS resolver, which routes each RPC to a cluster.
+// TODO: remove once the resolver builds config selectors from `XdsConfig`
+// updates.
+#[cfg_attr(not(test), expect(dead_code))]
+mod resolver;
+
+/// Weighted random sampling, shared by the resolver's config selector and LB
+/// pickers.
+// TODO: remove once the resolver is no longer dead code.
+#[cfg_attr(not(test), expect(dead_code))]
+mod sampling;
+
+/// `grpc` crate based [`xds_client::Transport`] implementation.
+mod transport;
+
+mod xds_client_runtime;
+
+/// The xDS dependency manager (gRFC A74), which watches the resources a
+/// channel depends on and assembles them into [`xds_config::XdsConfig`]
+/// snapshots.
+mod dependency_manager;
 
 #[cfg(test)]
 mod tests {
@@ -62,10 +99,10 @@ mod tests {
     //! `generated` module is `pub(crate)` — doctests compile as an external
     //! crate and can only reach the public API.
 
-    use crate::generated::envoy::config::{
-        cluster::v3::Cluster, endpoint::v3::ClusterLoadAssignment, listener::v3::Listener,
-        route::v3::RouteConfiguration,
-    };
+    use crate::generated::envoy_config_cluster_v3_cluster_proto::Cluster;
+    use crate::generated::envoy_config_endpoint_v3_endpoint_proto::ClusterLoadAssignment;
+    use crate::generated::envoy_config_listener_v3_listener_proto::Listener;
+    use crate::generated::envoy_config_route_v3_route_proto::RouteConfiguration;
 
     /// Encodes then decodes a message. `serialize` / `parse` are methods of the
     /// `protobuf::Message` trait (in scope via the `M: protobuf::Message` bound).

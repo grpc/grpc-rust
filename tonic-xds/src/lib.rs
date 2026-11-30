@@ -133,7 +133,39 @@
 //! // let client = MyServiceClient::new(channel);
 //! ```
 //!
-//! ## TLS Security (gRFC A29)
+//! ## ADS TLS Security (gRFC A65)
+//!
+//! The `tls` channel credential secures the control-plane ADS connection. Its
+//! optional config accepts CA roots, an mTLS identity, and a refresh interval:
+//!
+//! ```json
+//! {
+//!   "xds_servers": [{
+//!     "server_uri": "xds.example.com:443",
+//!     "channel_creds": [{
+//!       "type": "tls",
+//!       "config": {
+//!         "ca_certificate_file": "/etc/certs/ca.pem",
+//!         "certificate_file": "/etc/certs/client.pem",
+//!         "private_key_file": "/etc/certs/client.key",
+//!         "refresh_interval": "60s"
+//!       }
+//!     }]
+//!   }]
+//! }
+//! ```
+//!
+//! If `ca_certificate_file` is omitted, system roots are used. The certificate
+//! and private-key fields must be set together; omitting both configures normal
+//! server-authenticated TLS. Files are refreshed in the background (every 600s
+//! by default), and each ADS reconnect uses the latest successfully read
+//! snapshot.
+//!
+//! `google_default` is parsed for bootstrap forward compatibility but is not
+//! currently implemented. Place `tls` or `insecure` after it as a supported
+//! fallback.
+//!
+//! ## Data-plane TLS Security (gRFC A29)
 //!
 //! Upstream data-plane TLS is enabled when:
 //!
@@ -185,40 +217,146 @@
 //! | Route matching (domain, path, headers) | [A28] | Supported |
 //! | Weighted cluster traffic splitting | [A28] | Supported |
 //! | Case-insensitive header matching | [A63] | Supported |
+//! | Timeouts (max stream duration) | [A31] | Supported |
 //! | Client-side P2C load balancing | | Supported |
+//! | ADS TLS and mTLS credentials | [A65] | Supported |
 //! | TLS endpoint connections | [A29] | Supported |
+//! | xDS config dump via CSDS ([`CsdsService`]) | [A40] | Supported |
 //! | Least-request load balancing | [A48] | Planned |
+//! | Dual-stack endpoints (multiple addresses per endpoint) | [A61] | Planned |
+//!
+//! ## Connecting ahead of traffic
+//!
+//! A new channel resolves its xDS configuration right away, but its load
+//! balancers may wait for requests before connecting endpoints.
+//! [`XdsChannel::connect`] has them connect every endpoint of every routed
+//! cluster without waiting, as does the channel's first request; endpoints
+//! discovered later connect as they arrive. [`XdsChannel::xds_config`]
+//! watches the [`XdsConfig`] the channel routes by, so a caller can tell when
+//! every endpoint has connected.
+//!
+//! The built-in connector's connections dial on their first request, so
+//! warming connections up needs a custom [`MakeConnector`] that dials eagerly.
+//! The default backend connects a cluster's endpoints one at a time, waiting
+//! for each connector future, so such a connector should return its service
+//! at once and dial in the background; [`LbBackend::XdsLb`] connects endpoints
+//! concurrently.
+//!
+//! ```rust,no_run
+//! # async fn example(channel: tonic_xds::XdsChannelGrpc) {
+//! channel.connect();
+//! let mut config = channel.xds_config();
+//! if let Some(Ok(config)) = config.next().await {
+//!     for (name, cluster) in config.clusters() {
+//!         let endpoints = cluster.ok().and_then(|c| c.endpoints());
+//!         println!("{name}: {} endpoints", endpoints.map_or(0, Iterator::count));
+//!     }
+//! }
+//! # }
+//! ```
+//!
+//! ## Load-balancer backend
+//!
+//! By default each cluster is balanced by Tower's power-of-two-choices
+//! `Balance`, fed endpoints that discovery has already connected.
+//!
+//! [`LbBackend::XdsLb`] selects this crate's own balancer instead, which
+//! receives unconnected endpoints plus a connector and so owns the connection
+//! lifecycle — the prerequisite for ejecting outliers and for pluggable
+//! pickers such as ring-hash. It is still maturing: outlier detection is
+//! compiled in but left disabled, and only the P2C picker is selected, so the
+//! two backends behave the same today.
+//!
+//! ```rust,no_run
+//! use tonic_xds::{LbBackend, XdsChannelBuilder, XdsChannelConfig, XdsUri};
+//!
+//! let target = XdsUri::parse("xds:///myservice:50051").unwrap();
+//! let channel = XdsChannelBuilder::new(XdsChannelConfig::new(target))
+//!     .with_lb_backend(LbBackend::XdsLb)
+//!     .build_grpc_channel()
+//!     .unwrap();
+//! ```
+//!
+//! [`XdsChannelBuilder::build_grpc_channel`],
+//! [`XdsChannelBuilder::build_grpc_channel_with_connector`] and
+//! [`XdsChannelBuilder::build_transport_channel`] all honour it, and the
+//! channel types are unchanged, so switching needs no other code change.
+//!
+//! ## Sharing an xDS client
+//!
+//! Every channel takes its xDS client, and ADS stream, from an
+//! [`XdsClientPool`]. A channel built without one gets a pool of its own, so
+//! its client is not shared. Channels using the same pool share one client
+//! per key. The key defaults to the channel's target URI, as in
+//! [gRFC A71]; give every channel the same key to share one client across the
+//! process. The pool holds the bootstrap and ADS settings for its clients.
+//!
+//! ```rust,no_run
+//! use tonic_xds::{XdsChannelBuilder, XdsChannelConfig, XdsClientPool, XdsUri};
+//!
+//! // Loads the bootstrap from the environment.
+//! let pool = XdsClientPool::builder().build().unwrap();
+//!
+//! let build = |target: &str| {
+//!     XdsChannelBuilder::new(XdsChannelConfig::new(XdsUri::parse(target).unwrap()))
+//!         .with_xds_client_pool(pool.clone())
+//!         .with_xds_client_key("my-app")
+//!         .build_grpc_channel()
+//!         .unwrap()
+//! };
+//! let foo = build("xds:///foo:50051");
+//! let bar = build("xds:///bar:50051"); // Shares `foo`'s ADS stream.
+//! ```
 //!
 //! [A27]: https://github.com/grpc/proposal/blob/master/A27-xds-global-load-balancing.md
 //! [A28]: https://github.com/grpc/proposal/blob/master/A28-xds-traffic-splitting-and-routing.md
 //! [A29]: https://github.com/grpc/proposal/blob/master/A29-xds-tls-security.md
+//! [A31]: https://github.com/grpc/proposal/blob/master/A31-xds-timeout-support-and-config-selector.md
+//! [A40]: https://github.com/grpc/proposal/blob/master/A40-csds-support.md
 //! [A48]: https://github.com/grpc/proposal/blob/master/A48-xds-least-request-lb-policy.md
+//! [A61]: https://github.com/grpc/proposal/blob/master/A61-IPv4-IPv6-dualstack-backends.md
 //! [A63]: https://github.com/grpc/proposal/blob/master/A63-xds-string-matcher-ignore-case.md
+//! [A65]: https://github.com/grpc/proposal/blob/master/A65-xds-mtls-creds-in-bootstrap.md
+//! [gRFC A71]: https://github.com/grpc/proposal/blob/master/A71-xds-fallback.md
 
 pub(crate) mod client;
 pub(crate) mod common;
+pub(crate) mod csds;
 pub(crate) mod xds;
 
 pub use client::channel::{
-    BuildError, XdsChannel, XdsChannelBuilder, XdsChannelConfig, XdsChannelGrpc,
+    BuildError, LbBackend, XdsChannel, XdsChannelBuilder, XdsChannelConfig, XdsChannelGrpc,
     XdsTransportChannel,
 };
 pub use client::endpoint::{
-    ClusterConfig, Connector, EndpointAddress, EndpointChannel, MakeConnector,
+    ClusterConfig, Connector, ControlPlaneConfig, ControlPlaneConnector, EndpointAddress,
+    EndpointChannel, MakeConnector, XdsEndpoint,
 };
+pub use client::pool::{XdsClientPool, XdsClientPoolBuilder};
+pub use client::pre_lb::{PreLbAction, PreLbInterceptor, RoutedCluster};
 pub use client::retry::{
     GrpcRetryClassifierFactory, RetryClassifier, RetryClassifierFactory, RetryOutcome,
     is_retryable_connection_error,
 };
 pub use client::route::PreRouteInterceptor;
 pub use common::async_util::BoxFuture;
+pub use csds::CsdsService;
 pub use shared_http_body::SharedBody;
 pub use xds::bootstrap::{
     BootstrapConfig, BootstrapConfigBuilder, BootstrapError, ChannelCredentialType,
 };
+pub use xds::cache::{
+    CacheWatch, ClusterError, ClusterSnapshot, XdsConfig, XdsConfigError, XdsConfigResult,
+};
+pub use xds::cert_provider_config::TlsChannelCredentials;
+pub use xds::cluster_discovery::GrpcMakeConnector;
 pub use xds::resource::route_config::{RouteConfigMetadata, TypedMetadata};
 pub use xds::uri::{XdsUri, XdsUriError};
-pub use xds_client::TonicCallCredentials;
+/// Re-export of the error type returned by
+/// [`ClusterSecurityConfig::from_cluster_bytes`], so callers can name it
+/// without a direct `xds-client` dependency.
+pub use xds_client::Error as XdsError;
+pub use xds_client::{RetryPolicy, ServerConfig, TonicCallCredentials};
 
 #[cfg(feature = "_tls-any")]
 pub use client::endpoint::{ClusterTlsConfig, ClusterTlsError};
@@ -228,6 +366,7 @@ pub use client::endpoint::{ClusterTlsConfig, ClusterTlsError};
 pub use rustls::client::danger::ServerCertVerifier;
 #[cfg(feature = "_tls-any")]
 pub use xds::cert_provider::{CertProviderError, CertificateData, CertificateProvider, Identity};
+pub use xds::resource::security::ClusterSecurityConfig;
 
 pub use xds_client::{Instrument, InstrumentKind, KeyValue, MetricsRecorder, StringValue, Value};
 

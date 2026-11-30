@@ -216,7 +216,7 @@ struct InterceptingController<'a> {
     proxy_options: &'a Arc<ProxyOptions>,
 }
 
-impl<'a> ChannelController for InterceptingController<'a> {
+impl ChannelController for InterceptingController<'_> {
     fn update(&mut self, mut update: ResolverUpdate) -> Result<(), String> {
         if let Ok(endpoints) = &mut update.endpoints {
             for endpoint in endpoints {
@@ -266,6 +266,7 @@ mod tests {
     use crate::client::name_resolution::test_utils::TestChannelController;
     use crate::client::name_resolution::test_utils::TestWorkScheduler;
     use crate::core::Address;
+    use crate::private::UnstableToken;
     use crate::rt;
     use crate::rt::GrpcEndpoint;
     use crate::rt::GrpcRuntime;
@@ -282,7 +283,7 @@ mod tests {
         lookup_result: Result<Vec<IpAddr>, String>,
     }
 
-    #[tonic::async_trait]
+    #[crate::async_trait]
     impl rt::DnsResolver for FakeDns {
         async fn lookup_host_name(&self, _: &str) -> Result<Vec<IpAddr>, String> {
             self.lookup_result.clone()
@@ -316,6 +317,10 @@ mod tests {
 
         fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Sleep>> {
             self.inner.sleep(duration)
+        }
+
+        fn now(&self) -> std::time::Instant {
+            self.inner.now()
         }
 
         fn tcp_stream(
@@ -381,7 +386,7 @@ mod tests {
         };
         let options = ResolverOptions {
             authority: target.authority_host_port(),
-            runtime: GrpcRuntime::new(runtime),
+            runtime: GrpcRuntime::new(runtime, UnstableToken),
             work_scheduler,
         };
 
@@ -503,7 +508,7 @@ mod tests {
         };
         let options = ResolverOptions {
             authority: target.authority_host_port(),
-            runtime: GrpcRuntime::new(runtime),
+            runtime: GrpcRuntime::new(runtime, UnstableToken),
             work_scheduler,
         };
 

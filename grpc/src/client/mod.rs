@@ -26,7 +26,7 @@
 //!
 //! This module provides the core types and traits for building gRPC clients.
 //! While most applications will use generated code (e.g. using
-//! [`protoc-gen-rust-grpc`](https://crates.io/protoc-gen-rust-grpc)) to
+//! [`protoc-gen-grpc-rust`](https://crates.io/protoc-gen-grpc-rust)) to
 //! interact with gRPC services, this module provides the underlying primitives.
 //!
 //! # Key Concepts
@@ -49,18 +49,25 @@
 //!   trailers received from the server during its response.
 
 use std::fmt::Display;
-use std::time::Instant;
-
-use tonic::async_trait;
 
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
+use crate::core::StreamEnded;
 use crate::metadata::MetadataMap;
+
+pub(crate) mod boxed;
+
+mod call_options;
+pub use call_options::CallOptions;
 
 mod channel;
 pub use channel::Channel;
+pub use channel::ChannelBuilder;
+pub use channel::ChannelRecvStream;
+pub use channel::ChannelSendStream;
 
+mod deadline;
 mod subchannel;
 
 pub mod interceptor;
@@ -111,35 +118,6 @@ impl Display for ConnectivityState {
     }
 }
 
-/// Settings to configure RPCs sent using the [`Invoke`] trait.
-///
-/// Most applications will not need this type, and will set options via the
-/// generated (e.g. protobuf) APIs instead.
-#[derive(Default, Clone)]
-#[non_exhaustive]
-pub struct CallOptions {
-    /// The deadline for the call.  If unset, the call may run indefinitely.
-    deadline: Option<Instant>,
-}
-
-impl CallOptions {
-    /// Constructs a new [`CallOptions`] with the default settings.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Applies a deadline to the call; when the deadline is reached, the call
-    /// is cancelled.
-    pub fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = Some(deadline);
-    }
-
-    /// Reads the deadline currently set in the [`CallOptions`].
-    pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
-}
-
 /// A trait which may be implemented by types to perform RPCs (Remote Procedure
 /// Calls, often shortened to "call").
 ///
@@ -163,34 +141,6 @@ pub trait Invoke: Sync {
         headers: RequestHeaders,
         options: CallOptions,
     ) -> (Self::SendStream, Self::RecvStream);
-}
-
-/// A dyn-compatible version of [`Invoke`].
-#[async_trait]
-pub trait DynInvoke: Send + Sync {
-    /// Starts an RPC, returning the send and receive streams to interact with
-    /// it.
-    ///
-    /// Note that dyn_invoke is asynchronous, and may block as needed if the
-    /// channel is still connecting or if the connection the RPC is routed to
-    /// has reached its maximum stream limit.
-    async fn dyn_invoke(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-    ) -> (Box<dyn DynSendStream>, Box<dyn DynRecvStream>);
-}
-
-#[async_trait]
-impl<T: Invoke> DynInvoke for T {
-    async fn dyn_invoke(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-    ) -> (Box<dyn DynSendStream>, Box<dyn DynRecvStream>) {
-        let (tx, rx) = self.invoke(headers, options).await;
-        (Box::new(tx), Box::new(rx))
-    }
 }
 
 /// Like [`Invoke`], but not reusable.  Blanket implemented on references to
@@ -236,8 +186,8 @@ impl<T: Invoke> InvokeOnce for &T {
 /// generated APIs (e.g.  protobuf) to perform RPCs instead.
 #[trait_variant::make(Send)]
 pub trait SendStream {
-    /// Sends `msg` on the stream.  If `Err(())` is returned, the message could
-    /// not be delivered because the stream was closed.  Future calls to
+    /// Sends `msg` on the stream.  If [`StreamEnded`] is returned, the message
+    /// could not be delivered because the stream was closed.  Future calls to
     /// SendStream will do nothing.
     ///
     /// # Cancel safety
@@ -245,27 +195,11 @@ pub trait SendStream {
     /// This method is not intended to be cancellation safe.  If the returned
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the SendStream are undefined and data may be lost.
-    async fn send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()>;
-}
-
-/// A dyn-compatible version of [`SendStream`].
-#[async_trait]
-pub trait DynSendStream: Send {
-    /// A dynamic version of [`SendStream::send`].
-    async fn dyn_send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()>;
-}
-
-#[async_trait]
-impl<T: SendStream> DynSendStream for T {
-    async fn dyn_send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()> {
-        self.send(msg, options).await
-    }
-}
-
-impl<'a> SendStream for Box<dyn DynSendStream + 'a> {
-    async fn send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()> {
-        (**self).dyn_send(msg, options).await
-    }
+    async fn send(
+        &mut self,
+        msg: &dyn SendMessage,
+        options: SendOptions,
+    ) -> Result<(), StreamEnded>;
 }
 
 /// Settings for sending request messages on a client [`SendStream`].
@@ -345,26 +279,6 @@ pub trait RecvStream {
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the RecvStream are undefined and data may be lost.
     async fn recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem;
-}
-
-/// A dyn-compatible version of [`RecvStream`].
-#[async_trait]
-pub trait DynRecvStream: Send {
-    /// A dynamic version of [`RecvStream::recv`].
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem;
-}
-
-#[async_trait]
-impl<T: RecvStream> DynRecvStream for T {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem {
-        self.recv(msg).await
-    }
-}
-
-impl<'a> RecvStream for Box<dyn DynRecvStream + 'a> {
-    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem {
-        (**self).dyn_recv(msg).await
-    }
 }
 
 /// Contains all information transmitted in the response headers of an RPC.

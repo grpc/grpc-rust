@@ -84,9 +84,13 @@ impl Timer for HyperCompatTimer {
     }
 
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        let now = Instant::now();
+        let now = self.inner.now();
         let duration = deadline.saturating_duration_since(now);
         self.sleep(duration)
+    }
+
+    fn now(&self) -> Instant {
+        self.inner.now()
     }
 }
 
@@ -120,7 +124,7 @@ impl hyper::rt::Read for HyperStream {
             match self
                 .project()
                 .inner
-                .poll_read_private(cx, &mut tbuf, private::Internal)
+                .poll_read_private(cx, &mut tbuf, private::SealedToken)
             {
                 Poll::Ready(Ok(())) => tbuf.filled().len(),
                 other => return other,
@@ -142,23 +146,23 @@ impl hyper::rt::Write for HyperStream {
     ) -> Poll<Result<usize, io::Error>> {
         self.project()
             .inner
-            .poll_write_private(cx, buf, private::Internal)
+            .poll_write_private(cx, buf, private::SealedToken)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         self.project()
             .inner
-            .poll_flush_private(cx, private::Internal)
+            .poll_flush_private(cx, private::SealedToken)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         self.project()
             .inner
-            .poll_shutdown_private(cx, private::Internal)
+            .poll_shutdown_private(cx, private::SealedToken)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored_private(private::Internal)
+        self.inner.is_write_vectored_private(private::SealedToken)
     }
 
     fn poll_write_vectored(
@@ -168,6 +172,6 @@ impl hyper::rt::Write for HyperStream {
     ) -> Poll<Result<usize, io::Error>> {
         self.project()
             .inner
-            .poll_write_vectored_private(cx, bufs, private::Internal)
+            .poll_write_vectored_private(cx, bufs, private::SealedToken)
     }
 }

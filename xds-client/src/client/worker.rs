@@ -24,33 +24,55 @@
 
 //! ADS worker that manages the xDS stream.
 //!
-//! The worker runs as a background task, managing:
-//! - The ADS stream lifecycle (connection, reconnection)
-//! - Resource subscriptions and version/nonce tracking
-//! - Dispatching resources to watchers
-//! - ACK/NACK protocol
+//! The worker processes watcher and transport events serially. It owns resource
+//! subscriptions, the cache, versions, and nonces, and dispatches
+//! watcher notifications and ACK/NACK requests.
+//!
+//! A separate transport task owns retry state, connects, waits for backoff, and reads
+//! and writes the ADS stream concurrently. Network waits and watcher processing
+//! do not block the worker from registering watchers or replaying cached resources.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
-use crate::client::config::{ClientConfig, ServerConfig};
+use crate::client::config::ClientConfig;
+use crate::client::config::ServerConfig;
 use crate::client::retry::Backoff;
-use crate::client::watch::{ProcessingDone, ResourceEvent};
+use crate::client::retry::RetryPolicy;
+use crate::client::snapshot::AcceptedResource;
+use crate::client::snapshot::RejectedUpdate;
+use crate::client::snapshot::ResourceSnapshot;
+use crate::client::snapshot::ResourceStatus;
+use crate::client::watch::ProcessingDone;
+use crate::client::watch::ResourceEvent;
 use crate::codec::XdsCodec;
-use crate::error::{Error, Result};
-use crate::message::{DiscoveryRequest, DiscoveryResponse, ErrorDetail, Node};
-use crate::metrics::{self, KeyValue, MetricsRecorder};
-use crate::resource::{DecodedResource, DecoderFn};
+use crate::error::Error;
+use crate::error::Result;
+use crate::message::DiscoveryRequest;
+use crate::message::DiscoveryResponse;
+use crate::message::ErrorDetail;
+use crate::message::Node;
+use crate::metrics::KeyValue;
+use crate::metrics::MetricsRecorder;
+use crate::metrics::{self};
+use crate::resource::DecodedResource;
+use crate::resource::DecoderFn;
 use crate::runtime::Runtime;
-use crate::transport::{Transport, TransportBuilder, TransportStream};
+use crate::transport::ADS_METHOD;
+use crate::transport::Transport;
+use crate::transport::TransportBuilder;
+use crate::transport::TransportReceiver;
+use crate::transport::TransportSender;
 
 /// Per-client A78 metric attributes (`grpc.target` + `grpc.xds.server`).
 ///
@@ -241,37 +263,6 @@ impl Default for WatcherId {
     }
 }
 
-/// Commands sent from `XdsClient` to the worker.
-pub(crate) enum WorkerCommand {
-    /// Subscribe to a resource.
-    Watch {
-        /// The type URL of the resource.
-        type_url: &'static str,
-        /// The resource name (empty string for wildcard subscription).
-        name: String,
-        /// Unique identifier for this watcher.
-        watcher_id: WatcherId,
-        /// Channel to send resource events to the watcher.
-        event_tx: mpsc::Sender<ResourceEvent<DecodedResource>>,
-        /// Decoder function for this resource type.
-        decoder: DecoderFn,
-        /// Whether all resources must be present in SotW responses (per A53).
-        all_resources_required_in_sotw: bool,
-    },
-    /// Unsubscribe a watcher.
-    Unwatch {
-        /// The watcher to remove.
-        watcher_id: WatcherId,
-    },
-    /// Timer expired for a resource that was never received (gRFC A57).
-    ResourceTimerExpired {
-        /// The type URL of the resource.
-        type_url: String,
-        /// The resource name.
-        name: String,
-    },
-}
-
 /// Represents the subscription mode for a resource type.
 ///
 /// This enum captures the mutually exclusive subscription states:
@@ -296,6 +287,14 @@ impl SubscriptionMode {
             Self::Named(names) => names.iter().cloned().collect(),
         }
     }
+
+    /// Returns true if the resource `name` is subscribed to.
+    fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::Wildcard => true,
+            Self::Named(names) => names.contains(name),
+        }
+    }
 }
 
 /// State of a cached resource per gRFC A88.
@@ -305,23 +304,19 @@ enum ResourceState {
     Requested,
     /// Resource has been successfully received and validated.
     Received,
-    /// Resource validation failed. Contains the error message.
-    NACKed(String),
+    /// Resource validation failed. Contains this resource's rejected update.
+    NACKed(RejectedUpdate),
     /// Resource does not exist (server indicated deletion or absence).
     DoesNotExist,
 }
 
 impl ResourceState {
-    /// Canonical A78 `grpc.xds.cache_state` attribute value for this state.
-    ///
-    /// When gRFC A88 (data error caching) is implemented, a `NACKedButCached`
-    /// variant will map to `"nacked_but_cached"` here.
-    fn cache_state_label(&self) -> &'static str {
+    fn status(&self) -> ResourceStatus {
         match self {
-            ResourceState::Requested => "requested",
-            ResourceState::Received => "acked",
-            ResourceState::NACKed(_) => "nacked",
-            ResourceState::DoesNotExist => "does_not_exist",
+            ResourceState::Requested => ResourceStatus::Requested,
+            ResourceState::Received => ResourceStatus::Acked,
+            ResourceState::NACKed(_) => ResourceStatus::Nacked,
+            ResourceState::DoesNotExist => ResourceStatus::DoesNotExist,
         }
     }
 }
@@ -331,9 +326,12 @@ impl ResourceState {
 struct CachedResource {
     /// Current state of the resource.
     state: ResourceState,
-    /// The decoded resource, if successfully received.
-    /// None if state is Requested, NACKed, or DoesNotExist.
+    /// The last accepted resource, if any. Per gRFC A88, it stays cached
+    /// across later data errors (NACKs and deletions), which watchers then
+    /// receive as ambient errors.
     resource: Option<Arc<DecodedResource>>,
+    /// The last accepted version as received, for snapshots.
+    accepted: Option<AcceptedResource>,
 }
 
 impl CachedResource {
@@ -342,30 +340,16 @@ impl CachedResource {
         Self {
             state: ResourceState::Requested,
             resource: None,
+            accepted: None,
         }
     }
 
     /// Create a cached resource in Received state.
-    fn received(resource: Arc<DecodedResource>) -> Self {
+    fn received(resource: Arc<DecodedResource>, accepted: AcceptedResource) -> Self {
         Self {
             state: ResourceState::Received,
             resource: Some(resource),
-        }
-    }
-
-    /// Create a cached resource in DoesNotExist state.
-    fn does_not_exist() -> Self {
-        Self {
-            state: ResourceState::DoesNotExist,
-            resource: None,
-        }
-    }
-
-    /// Create a cached resource in NACKed state.
-    fn nacked(error: String) -> Self {
-        Self {
-            state: ResourceState::NACKed(error),
-            resource: None,
+            accepted: Some(accepted),
         }
     }
 
@@ -374,30 +358,52 @@ impl CachedResource {
         matches!(self.state, ResourceState::Requested)
     }
 
-    /// Convert cached state to a ResourceEvent for notifying watchers.
-    /// Returns None if state is Requested (nothing to notify yet).
-    fn to_event(&self) -> Option<ResourceEvent<DecodedResource>> {
-        // Cache-dump events for new watchers do not gate flow control.
-        let done = ProcessingDone::detached();
-        match &self.state {
-            ResourceState::Received => {
-                self.resource
-                    .as_ref()
-                    .map(|r| ResourceEvent::ResourceChanged {
-                        result: Ok(Arc::clone(r)),
-                        done,
-                    })
-            }
-            ResourceState::DoesNotExist => Some(ResourceEvent::ResourceChanged {
-                result: Err(Error::ResourceDoesNotExist),
-                done,
-            }),
-            ResourceState::NACKed(error) => Some(ResourceEvent::ResourceChanged {
-                result: Err(Error::Validation(error.clone())),
-                done,
-            }),
-            ResourceState::Requested => None,
+    /// Canonical `grpc.xds.cache_state` attribute value for this entry
+    /// (gRFC A78, A88).
+    fn cache_state_label(&self) -> &'static str {
+        let cached = self.resource.is_some();
+        match self.state {
+            ResourceState::Requested => "requested",
+            ResourceState::Received => "acked",
+            ResourceState::NACKed(_) if cached => "nacked_but_cached",
+            ResourceState::NACKed(_) => "nacked",
+            ResourceState::DoesNotExist if cached => "does_not_exist_but_cached",
+            ResourceState::DoesNotExist => "does_not_exist",
         }
+    }
+
+    /// Event reporting this entry's data error, if any. Per gRFC A88, the
+    /// error is ambient while a resource is cached, so watchers keep using it.
+    fn error_event(&self, done: ProcessingDone) -> Option<ResourceEvent<DecodedResource>> {
+        let error = match &self.state {
+            ResourceState::NACKed(rejected) => Error::Validation(rejected.details.clone()),
+            ResourceState::DoesNotExist => Error::ResourceDoesNotExist,
+            ResourceState::Requested | ResourceState::Received => return None,
+        };
+        Some(if self.resource.is_some() {
+            ResourceEvent::AmbientError { error, done }
+        } else {
+            ResourceEvent::ResourceChanged {
+                result: Err(error),
+                done,
+            }
+        })
+    }
+
+    /// Events replaying this entry to a new watcher: the cached resource, then
+    /// any data error, in that order (gRFC A88).
+    fn replay(&self) -> impl Iterator<Item = ResourceEvent<DecodedResource>> {
+        // Replayed events do not gate flow control.
+        let resource = self
+            .resource
+            .as_ref()
+            .map(|r| ResourceEvent::ResourceChanged {
+                result: Ok(Arc::clone(r)),
+                done: ProcessingDone::detached(),
+            });
+        resource
+            .into_iter()
+            .chain(self.error_event(ProcessingDone::detached()))
     }
 }
 
@@ -416,9 +422,11 @@ struct TypeState {
     watchers: HashMap<WatcherId, WatcherEntry>,
     /// Current subscription mode (wildcard or named resources).
     subscription: SubscriptionMode,
-    /// Resource cache: name -> cached resource.
+    /// Resource cache: name -> cached resource. Holds only resources some
+    /// watcher subscribes to.
     cache: HashMap<String, CachedResource>,
-    /// Whether missing resources in SotW should be treated as deleted (per A53).
+    /// Whether missing resources in SotW should be treated as deleted (per the
+    /// xDS protocol).
     all_resources_required_in_sotw: bool,
 }
 
@@ -482,12 +490,40 @@ impl TypeState {
     }
 
     /// Get senders for all watchers interested in a specific resource.
-    fn matching_watchers(&self, name: &str) -> Vec<mpsc::Sender<ResourceEvent<DecodedResource>>> {
+    fn matching_watchers(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = &mpsc::UnboundedSender<ResourceEvent<DecodedResource>>> {
         self.watchers
             .values()
-            .filter(|e| e.subscription.matches(name))
-            .map(|e| e.event_tx.clone())
-            .collect()
+            .filter(move |e| e.subscription.matches(name))
+            .map(|e| &e.event_tx)
+    }
+
+    /// Notifies the watchers of `name` of its data error, if any.
+    fn notify_error(&self, name: &str, done: &ProcessingDone) {
+        let Some(cached) = self.cache.get(name) else {
+            return;
+        };
+        for event_tx in self.matching_watchers(name) {
+            if let Some(event) = cached.error_event(done.share()) {
+                let _ = event_tx.send(event);
+            }
+        }
+    }
+
+    /// Snapshots of the cached resources.
+    fn snapshot(&self) -> impl Iterator<Item = ResourceSnapshot> + '_ {
+        self.cache.iter().map(|(name, cached)| ResourceSnapshot {
+            type_url: self.type_url.to_string(),
+            name: name.clone(),
+            status: cached.state.status(),
+            accepted: cached.accepted.clone(),
+            rejected: match &cached.state {
+                ResourceState::NACKed(rejected) => Some(rejected.clone()),
+                _ => None,
+            },
+        })
     }
 
     /// Current number of cached resources in each `grpc.xds.cache_state`, keyed
@@ -496,7 +532,7 @@ impl TypeState {
     fn resource_state_counts(&self) -> HashMap<&'static str, i64> {
         let mut counts: HashMap<&'static str, i64> = HashMap::new();
         for cached in self.cache.values() {
-            *counts.entry(cached.state.cache_state_label()).or_insert(0) += 1;
+            *counts.entry(cached.cache_state_label()).or_insert(0) += 1;
         }
         counts
     }
@@ -540,187 +576,258 @@ impl WatcherSubscription {
 #[derive(Debug)]
 struct WatcherEntry {
     /// Channel to send events to this watcher.
-    event_tx: mpsc::Sender<ResourceEvent<DecodedResource>>,
+    event_tx: mpsc::UnboundedSender<ResourceEvent<DecodedResource>>,
     /// What resources this watcher is subscribed to.
     subscription: WatcherSubscription,
 }
 
+/// All inputs to the state actor share one FIFO message queue.
+/// Commands, timer expirations, and transport events are processed in enqueue
+/// order. Concurrent producers have no ordering guarantee before enqueueing.
+pub(crate) enum WorkerCommand {
+    Watcher(WatchEvent),
+    Transport(TransportEvent),
+    TransportStopped,
+    /// Report the status of every subscribed resource.
+    Snapshot {
+        /// Channel to send the snapshot to.
+        reply: oneshot::Sender<Vec<ResourceSnapshot>>,
+    },
+}
+
+/// Watcher registrations, cancellations, and resource timer expirations.
+pub(crate) enum WatchEvent {
+    /// Subscribe to a resource.
+    Watch {
+        /// The type URL of the resource.
+        type_url: &'static str,
+        /// The resource name (empty string for wildcard subscription).
+        name: String,
+        /// Unique identifier for this watcher.
+        watcher_id: WatcherId,
+        /// Channel to send resource events to the watcher.
+        event_tx: mpsc::UnboundedSender<ResourceEvent<DecodedResource>>,
+        /// Decoder function for this resource type.
+        decoder: DecoderFn,
+        /// Whether all resources must be present in SotW responses (per the
+        /// xDS protocol).
+        all_resources_required_in_sotw: bool,
+    },
+    /// Unsubscribe a watcher.
+    Unwatch {
+        /// The watcher to remove.
+        watcher_id: WatcherId,
+    },
+    /// Timer expired for a resource that was never received (gRFC A57).
+    ResourceTimerExpired {
+        /// The type URL of the resource.
+        type_url: String,
+        /// The resource name.
+        name: String,
+        /// Identifies the timer, so cancelled expirations cannot affect its replacement.
+        timer_id: u64,
+    },
+}
+
+/// Events from the transport lifecycle, in Ready -> Response* -> Failed order.
+/// Connection or stream setup failures emit Failed without a preceding Ready.
+/// The lifecycle waits for the actor to finish processing failure before starting another
+/// session, so events from different sessions cannot interleave.
+pub(crate) enum TransportEvent {
+    Ready {
+        writes: mpsc::UnboundedSender<Bytes>,
+        cancel: oneshot::Sender<()>,
+    },
+    Response {
+        bytes: Bytes,
+        done: ProcessingDone,
+    },
+    Failed {
+        /// Reports whether this stream received a successfully decoded response.
+        saw_response_tx: oneshot::Sender<bool>,
+    },
+}
+
 /// The ADS worker manages the xDS stream and dispatches resources to watchers.
-pub(crate) struct AdsWorker<TB, C, R> {
-    /// Transport builder for creating transports to xDS servers.
-    transport_builder: TB,
+pub(crate) struct AdsWorker<C, R> {
     /// Codec for encoding/decoding messages.
     codec: C,
     /// Runtime for spawning tasks and sleeping.
     runtime: R,
     /// Node identification.
     node: Node,
-    /// Backoff calculator for reconnection attempts.
-    backoff: Backoff,
-    /// Priority-ordered list of xDS servers.
-    /// Index 0 has the highest priority.
-    servers: Vec<ServerConfig>,
     /// Timeout for initial resource response (gRFC A57). None = disabled.
     resource_initial_timeout: Option<Duration>,
-    /// Sender for timer callback commands.
-    command_tx: mpsc::Sender<WorkerCommand>,
-    /// Receiver for commands from XdsClient.
-    command_rx: mpsc::Receiver<WorkerCommand>,
+    /// Weak sender for timer callback commands, so AdsWorker does not keep its own channel open.
+    command_tx: mpsc::WeakUnboundedSender<WorkerCommand>,
+    /// Receiver for watcher events (including resource timers) and transport events.
+    command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
     /// Per-type_url state.
     type_states: HashMap<String, TypeState>,
     /// Cancellation handles for resource timers (gRFC A57).
     /// Key is (type_url, resource_name). Dropping the sender cancels the timer.
-    resource_timers: HashMap<(String, String), oneshot::Sender<()>>,
+    resource_timers: HashMap<(String, String), (u64, oneshot::Sender<()>)>,
+    /// IDs continue across reconnects and subscription removal, wrapping at u64::MAX.
+    next_resource_timer_id: u64,
     /// Optional backend + per-client A78 metric attributes
     /// (`grpc.target` + `grpc.xds.server`).
     recorder: RecorderHandle,
 }
 
-/// A watcher notification staged during response handling: the channel to
-/// deliver on and the event, carrying its `ProcessingDone` token. Events
-/// that participate in ADS flow control share the response's single
-/// `ProcessingDone` signal; the others carry a detached token.
-type Delivery = (
-    mpsc::Sender<ResourceEvent<DecodedResource>>,
-    ResourceEvent<DecodedResource>,
-);
-
-/// In-flight watcher deliveries for one response: sends every staged event
-/// (with backpressure) and resolves once all watchers signal `ProcessingDone`.
-/// While unresolved it gates reading the *next* response, but nothing else —
-/// see [`AdsWorker::run_connected`].
-type PendingDispatch = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-/// Outcome of a connected ADS session (see [`AdsWorker::run_connected`]).
-enum ConnectedOutcome {
-    /// All `XdsClient` handles were dropped; the worker should shut down.
-    Shutdown,
-    /// The ADS stream failed; the worker should reconnect. `saw_response`
-    /// indicates whether at least one response was received before the failure
-    /// — per gRFC A78, a stream that fails after a response is not counted as a
-    /// server failure.
-    Failed { saw_response: bool },
-}
-
-impl<TB, C, R> AdsWorker<TB, C, R>
+impl<C, R> AdsWorker<C, R>
 where
-    TB: TransportBuilder,
     C: XdsCodec,
     R: Runtime,
 {
     /// Create a new worker.
     pub(crate) fn new(
-        transport_builder: TB,
         codec: C,
         runtime: R,
-        config: ClientConfig,
-        command_tx: mpsc::Sender<WorkerCommand>,
-        command_rx: mpsc::Receiver<WorkerCommand>,
+        config: &ClientConfig,
+        command_tx: mpsc::UnboundedSender<WorkerCommand>,
+        command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
         recorder: Option<Arc<dyn MetricsRecorder>>,
     ) -> Self {
-        let target: Arc<str> = Arc::from(config.target.unwrap_or_default());
+        let target: Arc<str> = Arc::from(config.target.clone().unwrap_or_default());
         Self {
-            transport_builder,
             codec,
             runtime,
-            node: config.node,
-            backoff: Backoff::new(config.retry_policy),
-            servers: config.servers,
+            node: config.node.clone(),
             resource_initial_timeout: config.resource_initial_timeout,
-            command_tx,
+            command_tx: command_tx.downgrade(),
             command_rx,
             type_states: HashMap::new(),
             resource_timers: HashMap::new(),
+            next_resource_timer_id: 0,
             recorder: RecorderHandle::new(recorder, target),
         }
     }
 
     /// Run the worker event loop.
     ///
-    /// This method runs until all `XdsClient` handles are dropped
+    /// This method runs until all client handles and watchers are dropped
     /// (which closes the command channel).
-    pub(crate) async fn run(mut self) {
-        // gRFC A78 defines `grpc.xds_client.server_failure` as a count of xDS
-        // servers *going from healthy to unhealthy*. `healthy` mirrors the
-        // `connected` gauge so the counter (and gauge) are recorded only on that
-        // transition.
-        let mut healthy = false;
-        loop {
-            // Wait for at least one subscription before connecting.
-            // This prevents deadlock with servers that require a message before
-            // sending response headers - we need something to send.
-            while self.type_states.is_empty() {
-                match self.command_rx.recv().await {
-                    Some(cmd) => {
-                        let _ = self
-                            .handle_command::<<TB::Transport as Transport>::Stream>(None, cmd)
-                            .await;
+    ///
+    /// Serialization contract: this task alone mutates subscriptions, cached
+    /// resources, versions, and nonces. Each message is handled to
+    /// completion before the next message is received, including any stream
+    /// cancellation caused by that message.
+    ///
+    /// Handlers must stay synchronous and must not block on network operations,
+    /// watcher consumption, or ProcessingDone. They enqueue writes and watcher
+    /// events; the transport task performs connection, retry, and I/O waits.
+    pub(crate) async fn run<TB: TransportBuilder>(
+        mut self,
+        transport_context: TransportContext<R, TB>,
+    ) {
+        let server = match transport_context.servers.first() {
+            Some(server) => server,
+            None => return, // No servers configured
+        };
+        self.recorder.set_server(Arc::from(server.uri()));
+
+        // gRFC A78 defines `grpc.xds_client.connected` to be initialized as
+        // "For a given server, set to 1 when the stream is initially created."
+        let mut context = StreamContext::new();
+        self.recorder.record_connected(true);
+        let (_shutdown, shutdown_rx) = oneshot::channel::<()>();
+        let command_tx = self.command_tx.clone();
+        let mut transport_task = Some(async move {
+            tokio::select! {
+                _ = transport_context.run(&command_tx) => {}
+                // Covers setup, backoff, I/O, and a held ProcessingDone token.
+                _ = shutdown_rx => {}
+            }
+            let _ = send_worker_command(&command_tx, WorkerCommand::TransportStopped);
+        });
+        // Process each event to completion before receiving the next one, so
+        // subscriptions and cached resources change in a defined order.
+        // Handlers enqueue requests and notifications without awaiting network
+        // I/O or watcher consumption.
+        while let Some(message) = self.command_rx.recv().await {
+            let result = match message {
+                WorkerCommand::Watcher(cmd) => {
+                    let sender = context
+                        .session
+                        .as_ref()
+                        .filter(|s| s.cancel.is_some())
+                        .map(|s| &s.writes);
+                    let result = self.handle_command(sender, cmd);
+                    if !self.type_states.is_empty()
+                        && let Some(task) = transport_task.take()
+                    {
+                        self.runtime.spawn(task);
                     }
-                    None => return,
+                    result
                 }
-            }
-
-            // Nonces are tied to the stream
-            for type_state in self.type_states.values_mut() {
-                type_state.nonce.clear();
-            }
-
-            // Connect to server.
-            // Future extension (gRFC A71): Try servers in priority order with fallback.
-            let server = match self.servers.first() {
-                Some(s) => s,
-                None => return, // No servers configured
+                WorkerCommand::Transport(event) => self.handle_transport_event(event, &mut context),
+                WorkerCommand::TransportStopped => break,
+                WorkerCommand::Snapshot { reply } => {
+                    let _ = reply.send(self.snapshot());
+                    Ok(())
+                }
             };
-            self.recorder.set_server(Arc::from(server.uri()));
-
-            let transport = match self.transport_builder.build(server).await {
-                Ok(t) => t,
-                Err(_) => {
-                    self.record_unhealthy(&mut healthy);
-                    match self.backoff.next_backoff() {
-                        Some(backoff) => self.runtime.sleep(backoff).await,
-                        None => return, // Max attempts exceeded
-                    }
-                    continue;
-                }
-            };
-
-            let stream = match transport.new_stream(self.build_initial_requests()).await {
-                Ok(s) => s,
-                Err(_) => {
-                    self.record_unhealthy(&mut healthy);
-                    match self.backoff.next_backoff() {
-                        Some(backoff) => self.runtime.sleep(backoff).await,
-                        None => return, // Max attempts exceeded
-                    }
-                    continue;
-                }
-            };
-
-            if !healthy {
-                self.recorder.record_connected(true);
-                healthy = true;
+            // Every protocol or write failure retires the stream the same way.
+            if result.is_err()
+                && let Some(active) = &mut context.session
+            {
+                drop(active.cancel.take());
+                self.resource_timers.clear();
             }
+        }
+        if context.healthy {
+            self.recorder.record_connected(false);
+        }
+    }
 
-            match self.run_connected(stream).await {
-                ConnectedOutcome::Shutdown => return,
-                ConnectedOutcome::Failed { saw_response } => {
-                    // gRFC A78: a server goes unhealthy (one `server_failure`) on
-                    // a connectivity failure or when the ADS stream fails
-                    // *without* seeing a response message. A stream that failed
-                    // after receiving a response is not counted; just reconnect.
-                    if saw_response {
-                        self.backoff.reset();
-                    } else {
-                        self.record_unhealthy(&mut healthy);
-                    }
-                    match self.backoff.next_backoff() {
-                        Some(backoff) => self.runtime.sleep(backoff).await,
-                        None => return, // Max attempts exceeded
-                    }
-                    continue;
+    /// Apply a lifecycle event without waiting on transport I/O.
+    fn handle_transport_event(
+        &mut self,
+        event: TransportEvent,
+        context: &mut StreamContext,
+    ) -> Result<()> {
+        match event {
+            TransportEvent::Ready { writes, cancel } => {
+                for state in self.type_states.values_mut() {
+                    state.nonce.clear();
                 }
+                let active = ActiveStream::new(writes, cancel);
+                // Reconcile subscriptions from current actor state after setup.
+                let result = self.send_initial_requests(&active.writes);
+                context.session = Some(active);
+                result
             }
+            TransportEvent::Response { bytes, done } => {
+                let Some(active) = context.session.as_mut().filter(|s| s.cancel.is_some()) else {
+                    // Ignore queued responses from a retired stream.
+                    return Ok(());
+                };
+                let response = self.codec.decode_response(bytes)?;
+                active.saw_response = true;
+                self.record_healthy(&mut context.healthy);
+                self.handle_response(&active.writes, response, done)
+            }
+            TransportEvent::Failed { saw_response_tx } => {
+                // Dropping the handles cancels timers while the stream is unavailable.
+                self.resource_timers.clear();
+                let saw_response = context.session.take().is_some_and(|s| s.saw_response);
+                if !saw_response {
+                    self.record_unhealthy(&mut context.healthy);
+                }
+                let _ = saw_response_tx.send(saw_response);
+                Ok(())
+            }
+        }
+    }
+
+    /// Record an xDS server transition to healthy (gRFC A78
+    /// `grpc.xds_client.connected`). Sets the `connected` gauge to 1, but only
+    /// on the unhealthy -> healthy edge, so repeated reconnect attempts during
+    /// a single outage are not counted.
+    fn record_healthy(&self, healthy: &mut bool) {
+        if !*healthy {
+            self.recorder.record_connected(true);
+            *healthy = true;
         }
     }
 
@@ -737,123 +844,33 @@ where
         }
     }
 
-    /// Build initial DiscoveryRequests for all active subscriptions.
-    ///
-    /// These are sent when establishing the stream to prevent deadlock with
-    /// servers that don't send response headers until they receive a request.
-    fn build_initial_requests(&self) -> Vec<Bytes> {
-        let mut requests = Vec::new();
-
-        for (type_url, type_state) in &self.type_states {
-            if type_state.watchers.is_empty() {
-                continue;
-            }
-
-            let resource_names = type_state.resource_names_for_request();
-
-            let request = DiscoveryRequest {
-                node: &self.node,
-                type_url,
-                resource_names: &resource_names,
-                version_info: &type_state.version_info,
-                response_nonce: "", // Initial request has empty nonce
-                error_detail: None,
-            };
-
-            if let Ok(bytes) = self.codec.encode_request(&request) {
-                requests.push(bytes);
-            }
+    /// Send initial DiscoveryRequests for all active subscriptions.
+    fn send_initial_requests(&mut self, sender: &mpsc::UnboundedSender<Bytes>) -> Result<()> {
+        let type_urls: Vec<_> = self
+            .type_states
+            .iter()
+            .filter(|(_, state)| !state.watchers.is_empty())
+            .map(|(type_url, _)| type_url.clone())
+            .collect();
+        for type_url in type_urls {
+            self.send_request(sender, &type_url)?;
         }
 
-        requests
-    }
-
-    /// Run the main event loop while connected.
-    ///
-    /// Returns [`ConnectedOutcome::Shutdown`] if the worker should shut down
-    /// (command channel closed), or [`ConnectedOutcome::Failed`] if the stream
-    /// failed and the worker should reconnect (carrying whether a response was
-    /// seen, per gRFC A78).
-    async fn run_connected<S: TransportStream>(&mut self, mut stream: S) -> ConnectedOutcome {
-        // Whether at least one response was received on this stream. Per gRFC
-        // A78 a stream that fails *after* receiving a response is not counted as
-        // a server failure.
-        let mut saw_response = false;
-        // Watcher deliveries for the last response, still in flight (ADS flow
-        // control, per gRFC A88). While `Some`, the next response is not read
-        // — but commands keep draining below. Awaiting the deliveries inline
-        // in `handle_response` instead would freeze the whole loop: a watcher
-        // that issues commands (e.g. cascading watches) while holding its
-        // `ProcessingDone` token could fill the command channel and deadlock
-        // against a worker that only resumes once that token drops.
-        let mut pending: Option<PendingDispatch> = None;
-        loop {
-            tokio::select! {
-                result = stream.recv(), if pending.is_none() => {
-                    match result {
-                        Ok(Some(bytes)) => {
-                            saw_response = true;
-                            match self.handle_response(&mut stream, bytes).await {
-                                Ok(dispatch) => pending = dispatch,
-                                Err(_) => return ConnectedOutcome::Failed { saw_response },
-                            }
-                        }
-                        // Stream closed by server or errored; reconnect.
-                        Ok(None) | Err(_) => return ConnectedOutcome::Failed { saw_response },
-                    }
-                }
-
-                // `unwrap` is safe: the branch is disabled when `pending` is `None`.
-                _ = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
-                    pending = None;
-                }
-
-                cmd = self.command_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            if self.handle_command(Some(&mut stream), cmd).await.is_err() {
-                                return ConnectedOutcome::Failed { saw_response };
-                            }
-                        }
-                        None => return ConnectedOutcome::Shutdown,
-                    }
-                }
-            }
-        }
-    }
-
-    /// Build the in-flight delivery future for one response's staged watcher
-    /// notifications, or `None` when there is nothing to deliver.
-    fn dispatch_pending(
-        deliveries: Vec<Delivery>,
-        done_rx: oneshot::Receiver<()>,
-    ) -> Option<PendingDispatch> {
-        if deliveries.is_empty() {
-            return None;
-        }
-        Some(Box::pin(async move {
-            for (event_tx, event) in deliveries {
-                // Backpressure: await if the watcher's channel is full. Send
-                // errors (watcher dropped) are ignored; the rejected event's
-                // `ProcessingDone` token drops with it.
-                let _ = event_tx.send(event).await;
-            }
-            // Resolves once every token sharing this response's signal drops.
-            let _ = done_rx.await;
-        }))
+        Ok(())
     }
 
     /// Handle a command, optionally sending network requests if connected.
     ///
-    /// When `stream` is `None`, only state updates are performed (disconnected mode).
-    /// When `stream` is `Some`, subscription changes trigger network requests.
-    async fn handle_command<S: TransportStream>(
+    /// When `sender` is `None`, only state updates are performed (disconnected mode).
+    /// When `sender` is `Some`, subscription changes trigger network requests via
+    /// the unbounded write channel.
+    fn handle_command(
         &mut self,
-        stream: Option<&mut S>,
-        cmd: WorkerCommand,
+        sender: Option<&mpsc::UnboundedSender<Bytes>>,
+        cmd: WatchEvent,
     ) -> Result<()> {
         match cmd {
-            WorkerCommand::Watch {
+            WatchEvent::Watch {
                 type_url,
                 name,
                 watcher_id,
@@ -861,42 +878,64 @@ where
                 decoder,
                 all_resources_required_in_sotw,
             } => {
-                if self.add_watcher(
+                let subscriptions_changed = self.add_watcher(
                     type_url,
                     name,
                     watcher_id,
                     event_tx,
                     decoder,
                     all_resources_required_in_sotw,
-                ) && let Some(stream) = stream
-                {
-                    self.send_request(stream, type_url).await?;
+                );
+                if let Some(sender) = sender {
+                    if subscriptions_changed {
+                        self.send_request(sender, type_url)?;
+                    } else {
+                        // The current subscription already covers this watch,
+                        // including a named watch added under a wildcard.
+                        self.start_pending_resource_timers(type_url);
+                    }
                 }
             }
-            WorkerCommand::Unwatch { watcher_id } => {
+            WatchEvent::Unwatch { watcher_id } => {
                 if let Some((type_url, true)) = self.remove_watcher(watcher_id)
-                    && let Some(stream) = stream
+                    && let Some(sender) = sender
                 {
-                    self.send_request(stream, &type_url).await?;
+                    self.send_request(sender, &type_url)?;
                 }
             }
-            WorkerCommand::ResourceTimerExpired { type_url, name } => {
-                self.handle_resource_timeout(&type_url, &name).await;
+            WatchEvent::ResourceTimerExpired {
+                type_url,
+                name,
+                timer_id,
+            } => {
+                self.handle_resource_timeout(&type_url, &name, timer_id);
             }
         }
         Ok(())
     }
 
+    /// Snapshots of every subscribed resource, sorted by type URL and name.
+    fn snapshot(&self) -> Vec<ResourceSnapshot> {
+        let mut snapshot: Vec<ResourceSnapshot> = self
+            .type_states
+            .values()
+            .flat_map(TypeState::snapshot)
+            .collect();
+        snapshot.sort_by(|a, b| (&a.type_url, &a.name).cmp(&(&b.type_url, &b.name)));
+        snapshot
+    }
+
     /// Add a watcher to the state.
     ///
-    /// If the resource is already cached, the watcher receives the cached state immediately.
+    /// A named watcher receives any cached state immediately. Wildcard watchers
+    /// receive subsequent updates without replaying the cache.
     /// Returns true if subscriptions changed (need to send new request to server).
     fn add_watcher(
         &mut self,
         type_url: &'static str,
         name: String,
         watcher_id: WatcherId,
-        event_tx: mpsc::Sender<ResourceEvent<DecodedResource>>,
+        event_tx: mpsc::UnboundedSender<ResourceEvent<DecodedResource>>,
         decoder: DecoderFn,
         all_resources_required_in_sotw: bool,
     ) -> bool {
@@ -911,8 +950,6 @@ where
         let old_subscription = type_state.subscription.clone();
         let watcher_subscription = WatcherSubscription::from_name(name.clone());
 
-        // Track if we need to start a timer (resource in Requested state)
-        let mut start_timer_for: Option<String> = None;
         // Track newly-inserted cache entry for the resources gauge (None -> Requested).
         let mut was_new = false;
 
@@ -927,14 +964,9 @@ where
                 Entry::Occupied(o) => o.into_mut(),
             };
 
-            if let Some(event) = cached.to_event() {
-                // Send cached state to watcher (non-blocking, ignore if full)
-                let _ = event_tx.try_send(event);
-            }
-
-            if cached.is_requested() {
-                // Resource pending - start a timer (gRFC A57)
-                start_timer_for = Some(resource_name.clone());
+            // Enqueue cached state without waiting for the watcher.
+            for event in cached.replay() {
+                let _ = event_tx.send(event);
             }
         }
 
@@ -956,17 +988,11 @@ where
                 .sync_resource_counts(&type_state.type_url, &counts);
         }
 
-        // Start timer if resource is in Requested state
-        if let (Some(resource_name), Some(timeout)) =
-            (start_timer_for, self.resource_initial_timeout)
-        {
-            self.start_resource_timer(&type_url_string, resource_name, timeout);
-        }
-
         subscriptions_changed
     }
 
-    /// Remove a watcher from the state.
+    /// Remove a watcher from the state, evicting resources no watcher
+    /// subscribes to anymore.
     /// Returns the type_url and whether subscriptions changed.
     fn remove_watcher(&mut self, watcher_id: WatcherId) -> Option<(String, bool)> {
         let type_url = self
@@ -992,13 +1018,29 @@ where
                 .sync_resource_counts(&type_url_arc, &HashMap::new());
             // Cancel all pending resource timers for this type.
             self.resource_timers.retain(|key, _| key.0 != type_url);
+        } else if subscriptions_changed {
+            // Like gRPC core, forget unsubscribed resources, so the cache stays
+            // bounded and a later watch waits for a fresh copy.
+            let subscription = &type_state.subscription;
+            type_state
+                .cache
+                .retain(|name, _| subscription.includes(name));
+            self.resource_timers
+                .retain(|(url, name), _| *url != type_url || subscription.includes(name));
+            let counts = type_state.resource_state_counts();
+            self.recorder
+                .sync_resource_counts(&type_state.type_url, &counts);
         }
 
         Some((type_url, subscriptions_changed))
     }
 
-    /// Send a DiscoveryRequest for a type.
-    async fn send_request<S: TransportStream>(&self, stream: &mut S, type_url: &str) -> Result<()> {
+    /// Send a DiscoveryRequest for a type to the unbounded write channel.
+    fn send_request(
+        &mut self,
+        sender: &mpsc::UnboundedSender<Bytes>,
+        type_url: &str,
+    ) -> Result<()> {
         let type_state = match self.type_states.get(type_url) {
             Some(s) => s,
             None => return Ok(()),
@@ -1015,57 +1057,88 @@ where
         };
 
         let bytes = self.codec.encode_request(&request)?;
-        stream.send(bytes).await
+        sender.send(bytes).map_err(|_| Error::StreamClosed)?;
+        self.start_pending_resource_timers(type_url);
+        Ok(())
     }
 
-    /// Handle a response from the server.
+    fn start_pending_resource_timers(&mut self, type_url: &str) {
+        // Start timers after queuing subscriptions following new_stream().
+        // Its completion is our readiness proxy, not proof of channel connectivity
+        // or stream dispatch as required by A57. Reconnect uses this same path.
+        let Some(timeout) = self.resource_initial_timeout else {
+            return;
+        };
+        let Some(type_state) = self.type_states.get(type_url) else {
+            return;
+        };
+        let pending: Vec<_> = type_state
+            .watchers
+            .values()
+            .filter_map(|watcher| match &watcher.subscription {
+                WatcherSubscription::Named(name)
+                    if type_state.cache.get(name).is_some_and(|c| c.is_requested()) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for name in pending {
+            self.start_resource_timer(type_url, name, timeout);
+        }
+    }
+
+    /// Handle a response from the server. Problems with `response` will be handled directly, and
+    /// not cause an `Err` return.
     ///
     /// Implements partial success per gRFC A46: valid resources are accepted even
     /// if some resources in the response fail validation. Each resource is processed
     /// independently:
     /// - Valid resources are cached and dispatched to watchers
-    /// - Invalid resources are cached as NACKed and errors sent to specific watchers
+    /// - Invalid resources are marked NACKed and errors sent to specific watchers
     /// - Missing resources (for types with ALL_RESOURCES_REQUIRED_IN_SOTW) are marked deleted
     ///
-    /// Cache/state updates and the ACK/NACK happen here; the watcher
-    /// notifications are only *staged* and returned as a [`PendingDispatch`]
-    /// future (`None` when there is nothing to deliver) for `run_connected`
-    /// to drive, so a slow (or stuck) watcher delays reading the next
-    /// response — ADS flow control — without freezing command processing.
-    async fn handle_response<S: TransportStream>(
+    /// Per gRFC A88, these data errors keep any previously accepted version
+    /// cached, and its watchers receive them as ambient errors.
+    ///
+    /// Cache/state updates, notification enqueueing, and the ACK/NACK form one
+    /// synchronous actor turn. Watcher queues are unbounded, so a slow watcher
+    /// cannot suspend this turn. `ProcessingDone` gates only the next stream read.
+    fn handle_response(
         &mut self,
-        stream: &mut S,
-        bytes: Bytes,
-    ) -> Result<Option<PendingDispatch>> {
-        let response = self.codec.decode_response(bytes)?;
+        sender: &mpsc::UnboundedSender<Bytes>,
+        response: DiscoveryResponse,
+        done: ProcessingDone,
+    ) -> Result<()> {
         let type_url = response.type_url.clone();
 
         let (type_url_arc, decoder) = match self.type_states.get(&type_url) {
             Some(s) => (Arc::clone(&s.type_url), &s.decoder),
             None => {
-                return Ok(None);
+                return Ok(());
             }
         };
-
-        // One shared `ProcessingDone` signal for the whole response: every
-        // flow-control event carries a share of it, and the receiver resolves
-        // when the last share (including the original, dropped on return
-        // from this function) is gone.
-        let (done, done_rx) = ProcessingDone::channel();
 
         // Decode all resources, tracking valid and invalid separately.
         // Per A46, we accept valid resources even if some fail validation.
         // Per A88, we categorize errors:
         // - top_level_errors: deserialization failures where name cannot be extracted
         // - per_resource_errors: validation failures where name is known
-        let mut valid_resources: Vec<DecodedResource> = Vec::new();
+        let now = SystemTime::now();
+        let mut valid_resources: Vec<(DecodedResource, AcceptedResource)> = Vec::new();
         let mut top_level_errors: Vec<String> = Vec::new();
         let mut per_resource_errors: Vec<(String, String)> = Vec::new(); // (name, error)
 
         for resource_any in &response.resources {
             match decoder(resource_any.value.clone()) {
                 crate::resource::DecodeResult::Success { resource, .. } => {
-                    valid_resources.push(resource);
+                    let accepted = AcceptedResource::new(
+                        response.version_info.clone(),
+                        resource_any.clone(),
+                        now,
+                    );
+                    valid_resources.push((resource, accepted));
                 }
                 crate::resource::DecodeResult::ResourceError { name, error } => {
                     per_resource_errors.push((name, error.to_string()));
@@ -1087,138 +1160,109 @@ where
             type_state.nonce = response.nonce.clone();
         }
 
-        let received_names: HashSet<String> = valid_resources
+        // Resources present in the response, valid or not.
+        let seen_names: HashSet<String> = valid_resources
             .iter()
-            .map(|r| r.name().to_string())
+            .map(|(r, _)| r.name().to_string())
+            .chain(per_resource_errors.iter().map(|(name, _)| name.clone()))
             .collect();
 
-        // Stage watcher notifications instead of sending them here: the sends
-        // (and the ProcessingDone waits) happen in the returned deliveries,
-        // driven by `run_connected` concurrently with command processing.
-        // State/cache updates still happen synchronously below, so the ACK
-        // reflects the accepted config regardless of watcher progress.
-        let mut deliveries = Vec::new();
+        let nack_error = nack_error_message(&top_level_errors, &per_resource_errors);
 
-        self.dispatch_resources(&mut deliveries, &type_url, valid_resources, &done);
+        self.dispatch_resources(&type_url, valid_resources, &done);
 
         // Only notify watchers for per-resource errors (where we know the name).
         // Top-level errors have no associated name, so no watcher to notify.
-        for (resource_name, error) in &per_resource_errors {
-            self.notify_resource_error(&mut deliveries, &type_url, resource_name, error);
+        for (resource_name, error) in per_resource_errors {
+            let rejected = RejectedUpdate::new(response.version_info.clone(), error, now);
+            self.notify_resource_error(&type_url, &resource_name, rejected, &done);
         }
 
-        // Detect deleted resources (per A53):
-        // For resource types with ALL_RESOURCES_REQUIRED_IN_SOTW = true,
-        // any previously-received resource not in this response is deleted.
-        self.detect_deleted_resources(&mut deliveries, &type_url, &received_names, &done);
+        // Detect deleted resources: for resource types with
+        // ALL_RESOURCES_REQUIRED_IN_SOTW = true, a cached resource missing
+        // from this response has been deleted.
+        self.detect_deleted_resources(&type_url, &seen_names, &done);
 
-        let has_errors = !top_level_errors.is_empty() || !per_resource_errors.is_empty();
-        if !has_errors {
-            // Only update version on ACK; NACK must keep the old version so the
-            // server knows which version the client is still running.
-            if let Some(ts) = self.type_states.get_mut(&type_url) {
-                ts.version_info = response.version_info.clone();
+        match nack_error {
+            None => {
+                // Only update version on ACK; NACK must keep the old version so the
+                // server knows which version the client is still running.
+                if let Some(ts) = self.type_states.get_mut(&type_url) {
+                    ts.version_info = response.version_info.clone();
+                }
+                self.send_ack(sender, &response)?;
             }
-            self.send_ack(stream, &response).await?;
-        } else {
-            // Build NACK message combining both error categories
-            let mut error_parts = Vec::new();
-
-            if !top_level_errors.is_empty() {
-                error_parts.push(format!("top level errors: {}", top_level_errors.join("; ")));
-            }
-
-            if !per_resource_errors.is_empty() {
-                let per_resource_msg = per_resource_errors
-                    .iter()
-                    .map(|(name, err)| format!("{name}: {err}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                error_parts.push(per_resource_msg);
-            }
-
-            self.send_nack(stream, &response, error_parts.join("; "))
-                .await?;
+            Some(error) => self.send_nack(sender, &response, error)?,
         }
 
-        Ok(Self::dispatch_pending(deliveries, done_rx))
+        Ok(())
     }
 
-    /// Update the cache from decoded resources and stage watcher deliveries.
+    /// Update the cache from decoded resources and notify matching watchers.
     ///
-    /// The staged events share the response's `ProcessingDone` signal, which
-    /// gates reading the next response (ADS flow control); the sends
-    /// themselves happen in the [`PendingDispatch`] future, with backpressure
-    /// on full channels.
+    /// Delivered events share the response's `ProcessingDone` signal, which
+    /// gates reading the next response (ADS flow control).
     fn dispatch_resources(
         &mut self,
-        deliveries: &mut Vec<Delivery>,
         type_url: &str,
-        resources: Vec<DecodedResource>,
+        resources: Vec<(DecodedResource, AcceptedResource)>,
         done: &ProcessingDone,
     ) {
-        let watcher_info: Vec<_> = match self.type_states.get_mut(type_url) {
-            Some(s) => {
-                for resource in &resources {
-                    let resource_name = resource.name().to_string();
-                    s.cache.insert(
-                        resource_name,
-                        CachedResource::received(Arc::new(resource.clone())),
-                    );
-                }
-                let counts = s.resource_state_counts();
-                self.recorder.sync_resource_counts(&s.type_url, &counts);
-                s.watchers
-                    .iter()
-                    .map(|(id, entry)| (*id, entry.event_tx.clone(), entry.subscription.clone()))
-                    .collect()
-            }
-            None => return,
+        let Some(type_state) = self.type_states.get_mut(type_url) else {
+            return;
         };
 
-        // Cancel resource timers for received resources (gRFC A57).
-        for resource in &resources {
-            self.resource_timers
-                .remove(&(type_url.to_string(), resource.name().to_string()));
-        }
-
-        for resource in resources {
+        for (resource, accepted) in resources {
             let resource_name = resource.name().to_string();
+            // Skip resources no watcher subscribes to, e.g. ones sent before
+            // the server saw an unsubscription.
+            if !type_state.subscription.includes(&resource_name) {
+                continue;
+            }
             let resource = Arc::new(resource);
+            type_state.cache.insert(
+                resource_name.clone(),
+                CachedResource::received(Arc::clone(&resource), accepted),
+            );
+            // Cancel the initial resource timer (gRFC A57).
+            self.resource_timers
+                .remove(&(type_url.to_string(), resource_name.clone()));
 
-            for (_watcher_id, event_tx, subscription) in &watcher_info {
-                if subscription.matches(&resource_name) {
-                    let event = ResourceEvent::ResourceChanged {
-                        result: Ok(Arc::clone(&resource)),
-                        done: done.share(),
-                    };
-                    deliveries.push((event_tx.clone(), event));
-                }
+            for event_tx in type_state.matching_watchers(&resource_name) {
+                let _ = event_tx.send(ResourceEvent::ResourceChanged {
+                    result: Ok(Arc::clone(&resource)),
+                    done: done.share(),
+                });
             }
         }
+        let counts = type_state.resource_state_counts();
+        self.recorder
+            .sync_resource_counts(&type_state.type_url, &counts);
     }
 
-    /// Stage validation-error notifications for a specific resource.
+    /// Record a validation error for a specific resource and notify its watchers.
     ///
     /// Per gRFC A46/A88, errors are routed only to watchers interested in
-    /// that specific resource (plus wildcard watchers). Error events do not
-    /// gate flow control (they carry a detached `ProcessingDone` token).
+    /// that specific resource (plus wildcard watchers). A previously accepted
+    /// version stays cached, so the error is ambient. Errors for resources no
+    /// watcher subscribes to are ignored.
     fn notify_resource_error(
         &mut self,
-        deliveries: &mut Vec<Delivery>,
         type_url: &str,
         resource_name: &str,
-        error: &str,
+        rejected: RejectedUpdate,
+        done: &ProcessingDone,
     ) {
         let type_state = match self.type_states.get_mut(type_url) {
-            Some(s) => s,
-            None => return,
+            Some(s) if s.subscription.includes(resource_name) => s,
+            _ => return,
         };
 
-        type_state.cache.insert(
-            resource_name.to_string(),
-            CachedResource::nacked(error.to_string()),
-        );
+        type_state
+            .cache
+            .entry(resource_name.to_string())
+            .or_insert_with(CachedResource::requested)
+            .state = ResourceState::NACKed(rejected);
         let counts = type_state.resource_state_counts();
         self.recorder
             .sync_resource_counts(&type_state.type_url, &counts);
@@ -1227,26 +1271,20 @@ where
         self.resource_timers
             .remove(&(type_url.to_string(), resource_name.to_string()));
 
-        for event_tx in type_state.matching_watchers(resource_name) {
-            let event = ResourceEvent::ResourceChanged {
-                result: Err(Error::Validation(error.to_string())),
-                done: ProcessingDone::detached(),
-            };
-            deliveries.push((event_tx, event));
-        }
+        type_state.notify_error(resource_name, done);
     }
 
-    /// Detect resources that were deleted (present in cache but not in response)
-    /// and stage the deletion notifications.
+    /// Detect deleted resources (cached but missing from the response) and
+    /// notify matching watchers.
     ///
-    /// Per gRFC A53, for resource types with ALL_RESOURCES_REQUIRED_IN_SOTW = true,
-    /// if a previously-received resource is absent from a new SotW response,
-    /// it is treated as deleted.
+    /// For resource types with ALL_RESOURCES_REQUIRED_IN_SOTW = true, a SotW
+    /// response contains every subscribed resource, so a missing one has been
+    /// deleted. Per gRFC A88, the resource stays cached, and the deletion is
+    /// an ambient error.
     fn detect_deleted_resources(
         &mut self,
-        deliveries: &mut Vec<Delivery>,
         type_url: &str,
-        received_names: &HashSet<String>,
+        seen_names: &HashSet<String>,
         done: &ProcessingDone,
     ) {
         let type_state = match self.type_states.get_mut(type_url) {
@@ -1258,27 +1296,22 @@ where
             return;
         }
 
-        let deleted_names: Vec<String> = type_state
-            .cache
-            .iter()
-            .filter(|(name, cached)| {
-                matches!(cached.state, ResourceState::Received) && !received_names.contains(*name)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-
-        for name in deleted_names {
-            type_state
-                .cache
-                .insert(name.clone(), CachedResource::does_not_exist());
-
-            for event_tx in type_state.matching_watchers(&name) {
-                let event = ResourceEvent::ResourceChanged {
-                    result: Err(Error::ResourceDoesNotExist),
-                    done: done.share(),
-                };
-                deliveries.push((event_tx, event));
+        // A resource not received yet may be missing because the response
+        // predates its request; the resource timer covers it instead. A
+        // deletion is reported once, not on every response that omits it.
+        let mut deleted_names = Vec::new();
+        for (name, cached) in &mut type_state.cache {
+            if cached.resource.is_some()
+                && !matches!(cached.state, ResourceState::DoesNotExist)
+                && !seen_names.contains(name)
+            {
+                cached.state = ResourceState::DoesNotExist;
+                deleted_names.push(name.clone());
             }
+        }
+
+        for name in &deleted_names {
+            type_state.notify_error(name, done);
         }
 
         // Reconcile the resources gauge once from the updated cache.
@@ -1287,10 +1320,10 @@ where
             .sync_resource_counts(&type_state.type_url, &counts);
     }
 
-    /// Send an ACK for a response.
-    async fn send_ack<S: TransportStream>(
+    /// Send an ACK for a response to the unbounded write channel.
+    fn send_ack(
         &self,
-        stream: &mut S,
+        sender: &mpsc::UnboundedSender<Bytes>,
         response: &DiscoveryResponse,
     ) -> Result<()> {
         let type_state = match self.type_states.get(&response.type_url) {
@@ -1309,13 +1342,14 @@ where
         };
 
         let bytes = self.codec.encode_request(&request)?;
-        stream.send(bytes).await
+        sender.send(bytes).map_err(|_| Error::StreamClosed)?;
+        Ok(())
     }
 
-    /// Send a NACK for a response.
-    async fn send_nack<S: TransportStream>(
+    /// Send a NACK for a response to the unbounded write channel.
+    fn send_nack(
         &self,
-        stream: &mut S,
+        sender: &mpsc::UnboundedSender<Bytes>,
         response: &DiscoveryResponse,
         error_message: String,
     ) -> Result<()> {
@@ -1338,7 +1372,8 @@ where
         };
 
         let bytes = self.codec.encode_request(&request)?;
-        stream.send(bytes).await
+        sender.send(bytes).map_err(|_| Error::StreamClosed)?;
+        Ok(())
     }
 
     /// Start a timer for a resource in Requested state (gRFC A57).
@@ -1357,6 +1392,8 @@ where
         }
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let timer_id = self.next_resource_timer_id;
+        self.next_resource_timer_id = timer_id.wrapping_add(1);
         let type_url_owned = type_url.to_string();
         let command_tx = self.command_tx.clone();
         let runtime = self.runtime.clone();
@@ -1364,63 +1401,263 @@ where
         self.runtime.spawn(async move {
             tokio::select! {
                 _ = runtime.sleep(timeout) => {
-                    let _ = command_tx.send(WorkerCommand::ResourceTimerExpired {
-                        type_url: type_url_owned,
-                        name,
-                    }).await;
+                    let _ = send_worker_command(
+                        &command_tx,
+                        WorkerCommand::Watcher(WatchEvent::ResourceTimerExpired {
+                            type_url: type_url_owned,
+                            name,
+                            timer_id,
+                        }),
+                    );
                 }
                 _ = cancel_rx => {}
             }
         });
 
-        self.resource_timers.insert(key, cancel_tx);
+        self.resource_timers.insert(key, (timer_id, cancel_tx));
     }
 
     /// Handle a resource timer expiration (gRFC A57).
     ///
     /// If the resource is still in Requested state, marks it as DoesNotExist
     /// and notifies all watchers interested in this resource.
-    async fn handle_resource_timeout(&mut self, type_url: &str, name: &str) {
-        self.resource_timers
-            .remove(&(type_url.to_string(), name.to_string()));
+    fn handle_resource_timeout(&mut self, type_url: &str, name: &str, timer_id: u64) {
+        // Cancellation cannot retract an expiration already in the command queue.
+        let key = (type_url.to_string(), name.to_string());
+        let Entry::Occupied(timer) = self.resource_timers.entry(key) else {
+            return;
+        };
+        if timer.get().0 != timer_id {
+            return;
+        }
+        timer.remove();
 
         let type_state = match self.type_states.get_mut(type_url) {
             Some(s) => s,
             None => return,
         };
 
-        let is_pending = type_state
+        let Some(cached) = type_state
             .cache
-            .get(name)
-            .map(|c| c.is_requested())
-            .unwrap_or(true);
-
-        if !is_pending {
+            .get_mut(name)
+            .filter(|cached| cached.is_requested())
+        else {
             return;
-        }
-
-        type_state
-            .cache
-            .insert(name.to_string(), CachedResource::does_not_exist());
+        };
+        cached.state = ResourceState::DoesNotExist;
         let counts = type_state.resource_state_counts();
         self.recorder
             .sync_resource_counts(&type_state.type_url, &counts);
 
-        for event_tx in type_state.matching_watchers(name) {
-            let event = ResourceEvent::ResourceChanged {
-                result: Err(Error::ResourceDoesNotExist),
-                done: ProcessingDone::detached(),
-            };
-            let _ = event_tx.send(event).await;
+        type_state.notify_error(name, &ProcessingDone::detached());
+    }
+}
+
+/// Runtime, transport builder, and configuration owned by the lifecycle task.
+pub(crate) struct TransportContext<R, TB> {
+    runtime: R,
+    builder: TB,
+    servers: Vec<ServerConfig>,
+    retry_policy: RetryPolicy,
+}
+
+impl<R: Runtime, TB: TransportBuilder> TransportContext<R, TB> {
+    pub(crate) fn new(
+        runtime: R,
+        builder: TB,
+        servers: Vec<ServerConfig>,
+        retry_policy: RetryPolicy,
+    ) -> Self {
+        Self {
+            runtime,
+            builder,
+            servers,
+            retry_policy,
         }
     }
+
+    /// One long-lived lifecycle task. It owns transport handles and waits, but
+    /// never reads or mutates resource, subscription, version, or nonce state.
+    async fn run(self, command_tx: &mpsc::WeakUnboundedSender<WorkerCommand>) {
+        // Future extension (gRFC A71): Try servers in priority order with fallback.
+        let Some(server) = self.servers.first() else {
+            return;
+        };
+        let mut backoff = Backoff::new(self.retry_policy);
+        loop {
+            if let Ok(transport) = self.builder.build(server).await
+                && let Ok((tx, rx)) = transport.new_stream(ADS_METHOD).await
+            {
+                let (writes, write_rx) = mpsc::unbounded_channel();
+                let (cancel, cancelled) = oneshot::channel();
+                if send_worker_command(
+                    command_tx,
+                    WorkerCommand::Transport(TransportEvent::Ready { writes, cancel }),
+                )
+                .is_err()
+                {
+                    return;
+                }
+                // Read and write futures live only for this session. Cancelling one
+                // disposes of both; an old completion token cannot resume new I/O.
+                tokio::select! {
+                    _ = Self::run_stream::<TB::Transport>(tx, rx, write_rx, command_tx) => {}
+                    _ = cancelled => {}
+                }
+            }
+
+            let (saw_response_tx, saw_response_rx) = oneshot::channel();
+            if send_worker_command(
+                command_tx,
+                WorkerCommand::Transport(TransportEvent::Failed { saw_response_tx }),
+            )
+            .is_err()
+            {
+                return;
+            }
+            // Only the actor can distinguish decoded responses from invalid bytes.
+            let Ok(saw_response) = saw_response_rx.await else {
+                return;
+            };
+            if saw_response {
+                backoff.reset();
+            }
+            self.runtime.sleep(backoff.next_backoff()).await;
+        }
+    }
+
+    /// Concurrent stream I/O within the lifecycle task. ProcessingDone gates reads
+    /// only; writes keep running while watchers apply a response.
+    async fn run_stream<T: Transport>(
+        mut tx: T::Sender,
+        mut rx: T::Receiver,
+        mut writes: mpsc::UnboundedReceiver<Bytes>,
+        command_tx: &mpsc::WeakUnboundedSender<WorkerCommand>,
+    ) {
+        let write_loop = async {
+            while let Some(bytes) = writes.recv().await {
+                if tx.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let read_loop = async {
+            while let Ok(Some(bytes)) = rx.recv().await {
+                let (done, processed) = ProcessingDone::channel();
+                if send_worker_command(
+                    command_tx,
+                    WorkerCommand::Transport(TransportEvent::Response { bytes, done }),
+                )
+                .is_err()
+                {
+                    break;
+                }
+                let _ = processed.await;
+            }
+        };
+        tokio::select! {
+            _ = write_loop => {}
+            _ = read_loop => {}
+        }
+    }
+}
+
+/// Tracks server health across reconnects and the current stream, if any.
+struct StreamContext {
+    healthy: bool,
+    session: Option<ActiveStream>,
+}
+
+impl StreamContext {
+    fn new() -> Self {
+        Self {
+            healthy: true,
+            session: None,
+        }
+    }
+}
+
+/// Holds the current stream's request queue, cancellation signal, and response history.
+/// Cached resources stay in the worker so retiring this stream does not discard them.
+struct ActiveStream {
+    writes: mpsc::UnboundedSender<Bytes>,
+    cancel: Option<oneshot::Sender<()>>,
+    saw_response: bool,
+}
+
+impl ActiveStream {
+    fn new(writes: mpsc::UnboundedSender<Bytes>, cancel: oneshot::Sender<()>) -> Self {
+        Self {
+            writes,
+            cancel: Some(cancel),
+            saw_response: false,
+        }
+    }
+}
+
+// Use a weak sender so background tasks don't prevent worker shutdown
+// after all client handles and watchers are dropped.
+fn send_worker_command(
+    command_tx: &mpsc::WeakUnboundedSender<WorkerCommand>,
+    message: WorkerCommand,
+) -> Result<()> {
+    command_tx
+        .upgrade()
+        .ok_or(Error::StreamClosed)?
+        .send(message)
+        .map_err(|_| Error::StreamClosed)
+}
+
+/// The NACK error for a response, or `None` if every resource was valid.
+fn nack_error_message(
+    top_level_errors: &[String],
+    per_resource_errors: &[(String, String)],
+) -> Option<String> {
+    let mut error_parts = Vec::new();
+
+    if !top_level_errors.is_empty() {
+        error_parts.push(format!("top level errors: {}", top_level_errors.join("; ")));
+    }
+
+    if !per_resource_errors.is_empty() {
+        let per_resource_msg = per_resource_errors
+            .iter()
+            .map(|(name, err)| format!("{name}: {err}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        error_parts.push(per_resource_msg);
+    }
+
+    (!error_parts.is_empty()).then(|| error_parts.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    use bytes::Bytes;
 
     use super::*;
+    use crate::Error;
+    use crate::XdsClient;
+    use crate::client::config::ClientConfig;
+    use crate::client::config::ServerConfig;
+    use crate::client::watch::ResourceEvent;
+    use crate::client::watch::ResourceWatcher;
+    use crate::codec::XdsCodec;
+    use crate::error::Result;
+    use crate::message::DiscoveryRequest;
+    use crate::message::DiscoveryResponse;
+    use crate::message::Node;
+    use crate::message::ResourceAny;
+    use crate::resource::Resource;
+    use crate::resource::TypeUrl;
+    use crate::runtime::tokio::TokioRuntime;
+    use crate::transport::TransportBuilder;
+    use crate::transport::mock::MockServer;
+    use crate::transport::mock::MockTransport;
+    use crate::transport::mock::mock_transport;
 
     /// Captures every measurement so tests can assert on the call sequence.
     #[derive(Default)]
@@ -1612,30 +1849,10 @@ mod tests {
         assert_eq!(events[0].instrument, "grpc.xds_client.resources");
         assert_eq!(gauge_for(&events, "acked"), Some(0));
     }
-}
-
-/// Regression tests for the worker's ADS flow control: watcher deliveries and
-/// `ProcessingDone` waits must not freeze the event loop (deadlock with
-/// watchers that issue commands while holding the token) and must gate
-/// reading the next response.
-#[cfg(test)]
-mod flow_control_tests {
-    use std::time::Duration;
-
-    use bytes::Bytes;
-
-    use crate::client::config::ClientConfig;
-    use crate::client::watch::{ResourceEvent, ResourceWatcher};
-    use crate::codec::XdsCodec;
-    use crate::error::Result;
-    use crate::message::{DiscoveryRequest, DiscoveryResponse, Node, ResourceAny};
-    use crate::resource::{Resource, TypeUrl};
-    use crate::runtime::tokio::TokioRuntime;
-    use crate::transport::mock::{MockServer, mock_transport};
-    use crate::{XdsClient, error::Error};
 
     const TEST_TYPE_URL: &str = "type.googleapis.com/test.Resource";
     const SOTW_TYPE_URL: &str = "type.googleapis.com/test.SotwResource";
+    const VERSIONED_TYPE_URL: &str = "type.googleapis.com/test.VersionedResource";
 
     /// Minimal resource: the message is the resource name itself. Names
     /// starting with `bad` fail validation (a per-resource error, per A46).
@@ -1663,8 +1880,36 @@ mod flow_control_tests {
         }
     }
 
-    /// Like [`TestResource`] but with `ALL_RESOURCES_REQUIRED_IN_SOTW`, so
-    /// resources missing from a response are treated as deleted (gRFC A53).
+    /// A resource sent as `name` or `name#bad`. Unlike [`TestResource`],
+    /// validity depends on the content rather than the name, so one resource
+    /// can be accepted, rejected, and accepted again. The validation error
+    /// names the resource, so each rejection is distinct.
+    #[derive(Debug, Clone)]
+    struct VersionedResource;
+
+    impl Resource for VersionedResource {
+        type Message = String;
+        const TYPE_URL: TypeUrl = TypeUrl::new(VERSIONED_TYPE_URL);
+        const ALL_RESOURCES_REQUIRED_IN_SOTW: bool = false;
+
+        fn deserialize(bytes: Bytes) -> Result<Self::Message> {
+            String::from_utf8(bytes.to_vec()).map_err(|e| Error::Validation(e.to_string()))
+        }
+
+        fn name(message: &Self::Message) -> &str {
+            message.split('#').next().unwrap_or_default()
+        }
+
+        fn validate(message: Self::Message) -> Result<Self> {
+            if let Some(name) = message.strip_suffix("#bad") {
+                return Err(Error::Validation(format!("{name} is bad")));
+            }
+            Ok(Self)
+        }
+    }
+
+    /// Like [`VersionedResource`] but with `ALL_RESOURCES_REQUIRED_IN_SOTW`,
+    /// so resources missing from a response are treated as deleted.
     #[derive(Debug, Clone)]
     struct SotwResource;
 
@@ -1674,15 +1919,15 @@ mod flow_control_tests {
         const ALL_RESOURCES_REQUIRED_IN_SOTW: bool = true;
 
         fn deserialize(bytes: Bytes) -> Result<Self::Message> {
-            String::from_utf8(bytes.to_vec()).map_err(|e| Error::Validation(e.to_string()))
+            VersionedResource::deserialize(bytes)
         }
 
         fn name(message: &Self::Message) -> &str {
-            message
+            VersionedResource::name(message)
         }
 
-        fn validate(_message: Self::Message) -> Result<Self> {
-            Ok(Self)
+        fn validate(message: Self::Message) -> Result<Self> {
+            VersionedResource::validate(message).map(|_| Self)
         }
     }
 
@@ -1758,11 +2003,12 @@ mod flow_control_tests {
         let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
         let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
 
-        let watcher = client.watch::<T>("res-0").await;
+        let watcher = client.watch::<T>("res-0");
         let mut server = tokio::time::timeout(Duration::from_secs(5), servers.recv())
             .await
             .expect("timed out waiting for stream")
             .expect("transport dropped");
+        assert_eq!(server.method, ADS_METHOD);
         let _initial = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
             .await
             .expect("timed out waiting for initial request")
@@ -1774,6 +2020,892 @@ mod flow_control_tests {
         connected_client_for::<TestResource>().await
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn response_before_watch_is_replayed_from_cache() {
+        let (client, mut watcher_a, _server) = connected_client().await;
+        let (done, processed) = ProcessingDone::channel();
+        client
+            .command_tx
+            .send(WorkerCommand::Transport(TransportEvent::Response {
+                bytes: response("1", "nonce", &["res-0"]),
+                done,
+            }))
+            .unwrap();
+        // Enqueue both inputs before yielding to the actor. The response must
+        // populate the cache before this watch is registered.
+        let mut watcher_b = client.watch::<TestResource>("res-0");
+        let (cached, cached_done) = next_changed(&mut watcher_b).await;
+        let (original, original_done) = next_changed(&mut watcher_a).await;
+        assert!(Arc::ptr_eq(&cached.unwrap(), &original.unwrap()));
+        drop(original_done);
+        // Holding the cached token cannot hold the earlier response's signal.
+        tokio::time::timeout(Duration::from_millis(100), processed)
+            .await
+            .expect("later watch was included in the earlier response")
+            .unwrap_err();
+        drop(cached_done);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReconnectPhase {
+        Build,
+        Stream,
+        #[cfg(feature = "codegen-prost")]
+        Backoff,
+    }
+
+    struct GatedBuilder {
+        inner: crate::transport::mock::MockTransportBuilder,
+        phase: ReconnectPhase,
+        gates: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    }
+
+    struct GatedTransport {
+        inner: MockTransport,
+        phase: ReconnectPhase,
+        gates: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    }
+
+    async fn connection_gate(gates: &mpsc::UnboundedSender<oneshot::Sender<()>>) -> Result<()> {
+        let (release, wait) = oneshot::channel();
+        gates.send(release).map_err(|_| Error::StreamClosed)?;
+        wait.await.map_err(|_| Error::StreamClosed)
+    }
+
+    impl TransportBuilder for GatedBuilder {
+        type Transport = GatedTransport;
+
+        async fn build(&self, server: &ServerConfig) -> Result<Self::Transport> {
+            if !matches!(self.phase, ReconnectPhase::Stream) {
+                connection_gate(&self.gates).await?;
+            }
+            Ok(GatedTransport {
+                inner: self.inner.build(server).await?,
+                phase: self.phase,
+                gates: self.gates.clone(),
+            })
+        }
+    }
+
+    impl Transport for GatedTransport {
+        type Sender = <MockTransport as Transport>::Sender;
+        type Receiver = <MockTransport as Transport>::Receiver;
+
+        async fn new_stream(&self, method: &'static str) -> Result<(Self::Sender, Self::Receiver)> {
+            if matches!(self.phase, ReconnectPhase::Stream) {
+                connection_gate(&self.gates).await?;
+            }
+            self.inner.new_stream(method).await
+        }
+    }
+
+    #[derive(Clone)]
+    struct ObservedRuntime {
+        sleeps: mpsc::UnboundedSender<Duration>,
+    }
+
+    impl Runtime for ObservedRuntime {
+        fn spawn<F>(&self, future: F)
+        where
+            F: std::future::Future<Output = ()> + Send + 'static,
+        {
+            TokioRuntime.spawn(future);
+        }
+
+        async fn sleep(&self, duration: Duration) {
+            let _ = self.sleeps.send(duration);
+            TokioRuntime.sleep(duration).await;
+        }
+
+        fn now(&self) -> std::time::Instant {
+            TokioRuntime.now()
+        }
+    }
+
+    #[cfg(feature = "codegen-prost")]
+    #[derive(Debug)]
+    struct EdsResource(envoy_types::pb::envoy::config::endpoint::v3::ClusterLoadAssignment);
+
+    #[cfg(feature = "codegen-prost")]
+    impl Resource for EdsResource {
+        type Message = envoy_types::pb::envoy::config::endpoint::v3::ClusterLoadAssignment;
+        const TYPE_URL: TypeUrl =
+            TypeUrl::new("type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment");
+        const ALL_RESOURCES_REQUIRED_IN_SOTW: bool = false;
+
+        fn deserialize(bytes: Bytes) -> Result<Self::Message> {
+            use prost::Message;
+            Self::Message::decode(bytes).map_err(Error::Decode)
+        }
+
+        fn name(message: &Self::Message) -> &str {
+            &message.cluster_name
+        }
+
+        fn validate(message: Self::Message) -> Result<Self> {
+            if message.cluster_name.is_empty() {
+                return Err(Error::Validation("empty EDS resource name".into()));
+            }
+            Ok(Self(message))
+        }
+    }
+
+    #[cfg(feature = "codegen-prost")]
+    async fn cached_eds_during_reconnect(phase: ReconnectPhase) {
+        use envoy_types::pb::envoy::config::core::v3 as core;
+        use envoy_types::pb::envoy::service::discovery::v3 as discovery;
+        use envoy_types::pb::google::protobuf::Any;
+        use envoy_types::pb::google::protobuf::UInt32Value;
+        use prost::Message;
+
+        let (inner, mut servers) = mock_transport();
+        let (gates_tx, mut gates) = mpsc::unbounded_channel();
+        let (sleeps_tx, mut sleeps) = mpsc::unbounded_channel();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(None)
+            .with_retry_policy(crate::RetryPolicy::default().with_jitter(0.0).unwrap());
+        let client = XdsClient::builder(
+            config,
+            GatedBuilder {
+                inner,
+                phase,
+                gates: gates_tx,
+            },
+            crate::codec::prost::ProstCodec,
+            ObservedRuntime { sleeps: sleeps_tx },
+        )
+        .build();
+
+        let mut a = client.watch::<EdsResource>("cached-eds");
+        gates.recv().await.unwrap().send(()).unwrap();
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        let mut assignment =
+            xds_test_util::config::build_cla("cached-eds", &[("127.0.0.1".into(), 8080)]);
+        let locality = &mut assignment.endpoints[0];
+        locality.locality = Some(core::Locality {
+            region: "region".into(),
+            zone: "zone".into(),
+            sub_zone: "subzone".into(),
+        });
+        locality.load_balancing_weight = Some(UInt32Value { value: 7 });
+        locality.lb_endpoints[0].health_status = core::HealthStatus::Healthy as i32;
+        locality.lb_endpoints[0].load_balancing_weight = Some(UInt32Value { value: 3 });
+        let mut response = discovery::DiscoveryResponse {
+            version_info: "accepted-version".into(),
+            nonce: "old-nonce".into(),
+            type_url: EdsResource::TYPE_URL.as_str().into(),
+            resources: vec![Any {
+                type_url: EdsResource::TYPE_URL.as_str().into(),
+                value: assignment.encode_to_vec(),
+            }],
+            ..Default::default()
+        };
+        server
+            .responses
+            .send(Ok(Some(response.encode_to_vec().into())))
+            .unwrap();
+        let (cached, done) = next_changed(&mut a).await;
+        let cached = cached.unwrap();
+        assert_eq!(cached.0, assignment);
+        drop(done);
+        let ack =
+            discovery::DiscoveryRequest::decode(server.requests.recv().await.unwrap()).unwrap();
+        assert_eq!(ack.version_info, "accepted-version");
+        assert_eq!(ack.response_nonce, "old-nonce");
+        server.responses.send(Ok(None)).unwrap();
+
+        // Observe backoff start instead of guessing with wall-clock sleeps.
+        let backoff = sleeps.recv().await.unwrap();
+        let gate = if matches!(phase, ReconnectPhase::Backoff) {
+            None
+        } else {
+            Some(gates.recv().await.unwrap())
+        };
+        let replay_started = tokio::time::Instant::now();
+        // A stays alive, so the last-watcher cache eviction cannot occur.
+        let mut b = client.watch::<EdsResource>("cached-eds");
+        let (result, done) = tokio::time::timeout(Duration::from_millis(100), next_changed(&mut b))
+            .await
+            .expect("cached replay blocked on reconnect");
+        let replayed = result.unwrap();
+        assert_eq!(replayed.0, assignment);
+        assert!(Arc::ptr_eq(&cached, &replayed));
+        // Keep the detached replay token across reconnection.
+        assert!(servers.try_recv().is_err());
+        assert!(
+            gates.try_recv().is_err(),
+            "commands restarted the connection attempt"
+        );
+        let gate = match gate {
+            Some(gate) => {
+                assert!(
+                    !gate.is_closed(),
+                    "commands cancelled the connection attempt"
+                );
+                gate
+            }
+            None => {
+                assert!(replay_started.elapsed() < backoff);
+                gates.recv().await.unwrap()
+            }
+        };
+
+        // Register and remove another subscription while setup is pending.
+        let removed = client.watch::<EdsResource>("removed-eds");
+        drop(removed);
+        let _added = client.watch::<EdsResource>("added-eds");
+        // A cached replay is a barrier for the preceding commands.
+        let mut barrier = client.watch::<EdsResource>("cached-eds");
+        drop(next_changed(&mut barrier).await);
+        gate.send(()).unwrap();
+        let mut replacement = servers.recv().await.unwrap();
+        let initial =
+            discovery::DiscoveryRequest::decode(replacement.requests.recv().await.unwrap())
+                .unwrap();
+        let mut names = initial.resource_names;
+        names.sort();
+        assert_eq!(names, ["added-eds", "cached-eds"]);
+        assert_eq!(initial.version_info, "accepted-version");
+        assert!(initial.response_nonce.is_empty());
+        // Neither the detached replay token nor old-session state blocks new reads.
+        response.version_info = "next-version".into();
+        response.nonce = "new-nonce".into();
+        replacement
+            .responses
+            .send(Ok(Some(response.encode_to_vec().into())))
+            .unwrap();
+        let (updated, updated_done) = next_changed(&mut b).await;
+        let updated = updated.unwrap();
+        assert_eq!(updated.0, assignment);
+        assert!(!Arc::ptr_eq(&cached, &updated));
+        drop((done, updated_done));
+    }
+
+    #[cfg(feature = "codegen-prost")]
+    #[tokio::test(start_paused = true)]
+    async fn cached_eds_replayed_during_transport_build() {
+        cached_eds_during_reconnect(ReconnectPhase::Build).await;
+    }
+
+    #[cfg(feature = "codegen-prost")]
+    #[tokio::test(start_paused = true)]
+    async fn cached_eds_replayed_during_stream_creation() {
+        cached_eds_during_reconnect(ReconnectPhase::Stream).await;
+    }
+
+    #[cfg(feature = "codegen-prost")]
+    #[tokio::test(start_paused = true)]
+    async fn cached_eds_replayed_during_backoff() {
+        cached_eds_during_reconnect(ReconnectPhase::Backoff).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_timer_waits_for_initial_stream() {
+        for phase in [ReconnectPhase::Build, ReconnectPhase::Stream] {
+            let (inner, mut servers) = mock_transport();
+            let (gates_tx, mut gates) = mpsc::unbounded_channel();
+            let timeout = Duration::from_secs(15);
+            let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+                .with_resource_initial_timeout(Some(timeout));
+            let client = XdsClient::builder(
+                config,
+                GatedBuilder {
+                    inner,
+                    phase,
+                    gates: gates_tx,
+                },
+                FakeCodec,
+                TokioRuntime,
+            )
+            .build();
+            let mut watcher = client.watch::<TestResource>("res-0");
+            let gate = gates.recv().await.unwrap();
+            tokio::time::advance(timeout * 2).await;
+            assert_no_event(
+                &mut watcher,
+                "resource expired before the initial stream was ready",
+            )
+            .await;
+            assert!(!gate.is_closed());
+            assert!(servers.try_recv().is_err());
+            gate.send(()).unwrap();
+            let mut server = servers.recv().await.unwrap();
+            server.requests.recv().await.unwrap();
+            tokio::time::advance(timeout - Duration::from_secs(1)).await;
+            assert_no_event(&mut watcher, "setup time shortened the resource deadline").await;
+            let (result, _done) =
+                tokio::time::timeout(Duration::from_secs(1), next_changed(&mut watcher))
+                    .await
+                    .expect("initial subscription did not start a timer");
+            assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn additional_watcher_does_not_reset_resource_timer() {
+        let (builder, mut servers) = mock_transport();
+        let (sleeps_tx, mut sleeps) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout));
+        let client = XdsClient::builder(
+            config,
+            builder,
+            FakeCodec,
+            ObservedRuntime { sleeps: sleeps_tx },
+        )
+        .build();
+        let mut first = client.watch::<TestResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        assert_eq!(sleeps.recv().await.unwrap(), timeout);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut second = client.watch::<TestResource>("res-0");
+        // Changing another subscription exercises the shared send/timer path too.
+        let _other = client.watch::<TestResource>("res-1");
+        server.requests.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for watcher in [&mut first, &mut second] {
+            let (result, _done) =
+                tokio::time::timeout(Duration::from_millis(100), next_changed(watcher))
+                    .await
+                    .expect("additional watcher reset the original deadline");
+            assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn named_watch_under_wildcard_starts_resource_timer() {
+        let (builder, mut servers) = mock_transport();
+        let (sleeps_tx, mut sleeps) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout));
+        let client = XdsClient::builder(
+            config,
+            builder,
+            FakeCodec,
+            ObservedRuntime { sleeps: sleeps_tx },
+        )
+        .build();
+        let _wildcard = client.watch::<TestResource>("");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        let mut named = client.watch::<TestResource>("res-0");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), sleeps.recv())
+                .await
+                .expect("named watch under wildcard did not start a timer")
+                .unwrap(),
+            timeout,
+        );
+        assert!(
+            server.requests.try_recv().is_err(),
+            "wildcard already covers the named resource"
+        );
+        tokio::time::advance(timeout).await;
+        let (result, _done) = next_changed(&mut named).await;
+        assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+    }
+
+    /// A re-watch after the last watcher of a resource is dropped gets a fresh
+    /// resource timer rather than the dropped watch's deadline.
+    #[tokio::test(start_paused = true)]
+    async fn rewatch_after_drop_restarts_resource_timer() {
+        let (builder, mut servers) = mock_transport();
+        let (sleeps_tx, mut sleeps) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout));
+        let client = XdsClient::builder(
+            config,
+            builder,
+            FakeCodec,
+            ObservedRuntime { sleeps: sleeps_tx },
+        )
+        .build();
+        // Keeps the type subscribed after res-1 is dropped.
+        let _other = client.watch::<TestResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        let dropped = watch_synced(&client, &mut server, "res-1").await;
+        // Both timers run from t=0 before res-1 is dropped.
+        for _ in 0..2 {
+            assert_eq!(sleeps.recv().await.unwrap(), timeout);
+        }
+        drop(dropped);
+        server.requests.recv().await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut rewatched = watch_synced(&client, &mut server, "res-1").await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_no_event(&mut rewatched, "re-watch kept the dropped watch's deadline").await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (result, _done) = next_changed(&mut rewatched).await;
+        assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_resource_does_not_start_another_timer() {
+        let (builder, mut servers) = mock_transport();
+        let (sleeps_tx, mut sleeps) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout));
+        let client = XdsClient::builder(
+            config,
+            builder,
+            FakeCodec,
+            ObservedRuntime { sleeps: sleeps_tx },
+        )
+        .build();
+        let mut first = client.watch::<TestResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        assert_eq!(sleeps.recv().await.unwrap(), timeout);
+        server
+            .responses
+            .send(Ok(Some(response("1", "n1", &["res-0"]))))
+            .unwrap();
+        let (original, done) = next_changed(&mut first).await;
+        drop(done);
+        server.requests.recv().await.unwrap();
+        let mut cached = client.watch::<TestResource>("res-0");
+        let (replayed, done) = next_changed(&mut cached).await;
+        assert!(Arc::ptr_eq(&original.unwrap(), &replayed.unwrap()));
+        drop(done);
+        // A new unresolved name should be the only new timer on this request.
+        let _other = client.watch::<TestResource>("res-1");
+        server.requests.recv().await.unwrap();
+        assert_eq!(sleeps.recv().await.unwrap(), timeout);
+        tokio::time::advance(timeout * 2).await;
+        assert_no_event(&mut first, "cached resource expired").await;
+        assert_no_event(&mut cached, "cached replay started a timer").await;
+        assert!(
+            sleeps.try_recv().is_err(),
+            "cached resource started an extra timer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_timer_is_stopped_during_backoff() {
+        let (builder, mut servers) = mock_transport();
+        let (sleeps_tx, mut sleeps) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let backoff = Duration::from_secs(60);
+        let policy = crate::RetryPolicy::default()
+            .with_max_backoff(backoff)
+            .unwrap()
+            .with_initial_backoff(backoff)
+            .unwrap()
+            .with_jitter(0.0)
+            .unwrap();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout))
+            .with_retry_policy(policy);
+        let client = XdsClient::builder(
+            config,
+            builder,
+            FakeCodec,
+            ObservedRuntime { sleeps: sleeps_tx },
+        )
+        .build();
+        let mut first = client.watch::<TestResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        assert_eq!(sleeps.recv().await.unwrap(), timeout);
+        server.responses.send(Ok(None)).unwrap();
+        assert_eq!(sleeps.recv().await.unwrap(), backoff);
+        let mut second = client.watch::<TestResource>("res-1");
+        tokio::time::advance(timeout * 2).await;
+        assert_no_event(&mut first, "existing resource expired during backoff").await;
+        assert_no_event(&mut second, "new resource expired during backoff").await;
+        assert!(servers.try_recv().is_err(), "backoff ended early");
+        assert!(
+            sleeps.try_recv().is_err(),
+            "new watch started a timer during backoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncached_resource_does_not_expire_while_reconnect_is_pending() {
+        for phase in [ReconnectPhase::Build, ReconnectPhase::Stream] {
+            uncached_resource_during_reconnect(phase).await;
+        }
+    }
+
+    async fn uncached_resource_during_reconnect(phase: ReconnectPhase) {
+        let (inner, mut servers) = mock_transport();
+        let (gates_tx, mut gates) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout));
+        let client = XdsClient::builder(
+            config,
+            GatedBuilder {
+                inner,
+                phase,
+                gates: gates_tx,
+            },
+            FakeCodec,
+            TokioRuntime,
+        )
+        .build();
+        let mut cached = client.watch::<TestResource>("res-0");
+        gates.recv().await.unwrap().send(()).unwrap();
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        server
+            .responses
+            .send(Ok(Some(response("1", "n1", &["res-0"]))))
+            .unwrap();
+        let (resource, done) = next_changed(&mut cached).await;
+        assert!(resource.is_ok());
+        drop(done);
+        server.requests.recv().await.unwrap();
+        server.responses.send(Ok(None)).unwrap();
+        let gate = gates.recv().await.unwrap();
+
+        let mut unresolved = client.watch::<TestResource>("res-1");
+        // Cached replay confirms the preceding registration was processed.
+        let mut barrier = client.watch::<TestResource>("res-0");
+        assert!(next_changed(&mut barrier).await.0.is_ok());
+
+        tokio::time::advance(timeout).await;
+        let event = tokio::time::timeout(Duration::from_millis(100), unresolved.next()).await;
+        assert!(!gate.is_closed(), "reconnect attempt was cancelled");
+        assert!(servers.try_recv().is_err(), "reconnect gate was bypassed");
+        assert!(
+            event.is_err(),
+            "uncached resource expired before its subscription was sent: {event:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_timer_is_cancelled_on_disconnect_and_restarted_on_reconnect() {
+        let (inner, mut servers) = mock_transport();
+        let (gates_tx, mut gates) = mpsc::unbounded_channel();
+        let timeout = Duration::from_secs(15);
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(timeout));
+        let client = XdsClient::builder(
+            config,
+            GatedBuilder {
+                inner,
+                phase: ReconnectPhase::Build,
+                gates: gates_tx,
+            },
+            FakeCodec,
+            TokioRuntime,
+        )
+        .build();
+        let mut watcher = client.watch::<TestResource>("res-0");
+        gates.recv().await.unwrap().send(()).unwrap();
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        // Part of the first deadline elapses without a resource response.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        server.responses.send(Ok(None)).unwrap();
+        let gate = gates.recv().await.unwrap();
+
+        // Disconnected time must not cause a resource absence notification.
+        tokio::time::advance(timeout).await;
+        assert!(!gate.is_closed(), "reconnect attempt was cancelled");
+        assert!(servers.try_recv().is_err(), "reconnect gate was bypassed");
+        assert_no_event(&mut watcher, "resource timer kept running after disconnect").await;
+
+        gate.send(()).unwrap();
+        let mut replacement = servers.recv().await.unwrap();
+        replacement.requests.recv().await.unwrap();
+        // An expiration queued by the first stream must not consume the
+        // replacement stream's timer for the same resource.
+        client
+            .command_tx
+            .send(WorkerCommand::Watcher(WatchEvent::ResourceTimerExpired {
+                type_url: TEST_TYPE_URL.to_string(),
+                name: "res-0".to_string(),
+                timer_id: 0,
+            }))
+            .unwrap();
+        assert_no_event(
+            &mut watcher,
+            "stale expiration consumed the replacement timer",
+        )
+        .await;
+        // Reconnection grants a full deadline, rather than the remaining time
+        // from the first stream. No server response is needed for expiration.
+        tokio::time::advance(timeout - Duration::from_secs(1)).await;
+        assert_no_event(&mut watcher, "reconnect did not restart the full deadline").await;
+        let (result, _done) =
+            tokio::time::timeout(Duration::from_secs(1), next_changed(&mut watcher))
+                .await
+                .expect("resource timer was not restarted after reconnect");
+        assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_watcher_drop_cancels_pending_connection() {
+        for phase in [ReconnectPhase::Build, ReconnectPhase::Stream] {
+            let (inner, _servers) = mock_transport();
+            let (gates_tx, mut gates) = mpsc::unbounded_channel();
+            let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+                .with_resource_initial_timeout(None);
+            let client = XdsClient::builder(
+                config,
+                GatedBuilder {
+                    inner,
+                    phase,
+                    gates: gates_tx,
+                },
+                FakeCodec,
+                TokioRuntime,
+            )
+            .build();
+            let watcher = client.watch::<TestResource>("res-0");
+            let mut gate = gates.recv().await.unwrap();
+            drop(client);
+            // A watcher alone keeps the actor and its pending connection alive.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), gate.closed())
+                    .await
+                    .is_err()
+            );
+            drop(watcher);
+            tokio::time::timeout(Duration::from_millis(100), gate.closed())
+                .await
+                .expect("pending connection outlived final watcher");
+            assert!(
+                gates.recv().await.is_none(),
+                "transport builder was retained"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_session_deliveries_and_tokens_survive_reconnect() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(None);
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+        let mut watcher = client.watch::<TestResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        server
+            .responses
+            .send(Ok(Some(response("1", "n1", &["res-0"]))))
+            .unwrap();
+        assert_eq!(
+            parse_request(&server.requests.recv().await.unwrap()),
+            ("1".into(), "n1".into())
+        );
+
+        // Keep the committed event queued. Fail a write while the reader waits
+        // for its completion token, forcing disposal of that entire session.
+        drop(server.requests);
+        let _extra = client.watch::<TestResource>("res-1");
+        let mut replacement = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("held token blocked reconnect")
+            .unwrap();
+        assert_eq!(
+            parse_request(&replacement.requests.recv().await.unwrap()),
+            ("1".into(), "".into())
+        );
+        let (old, old_done) = next_changed(&mut watcher).await;
+        assert!(old.is_ok(), "committed delivery was lost on disconnect");
+        replacement
+            .responses
+            .send(Ok(Some(response("2", "n2", &["res-0"]))))
+            .unwrap();
+        let (updated, new_done) = next_changed(&mut watcher).await;
+        assert!(updated.is_ok(), "old token blocked replacement stream");
+
+        replacement
+            .responses
+            .send(Ok(Some(response("3", "n3", &["res-0"]))))
+            .unwrap();
+        drop(old_done);
+        assert_no_event(&mut watcher, "old token resumed replacement stream").await;
+        drop(new_done);
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn undecodable_response_retires_session_without_committing_later_data() {
+        let (builder, mut servers) = mock_transport();
+        let recorder = Arc::new(CapturingRecorder::default());
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(None);
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime)
+            .with_metrics_recorder(recorder.clone())
+            .build();
+        let mut watcher = client.watch::<TestResource>("res-0");
+        let mut old = servers.recv().await.unwrap();
+        old.requests.recv().await.unwrap();
+        old.responses
+            .send(Ok(Some(Bytes::from_static(&[0xff]))))
+            .unwrap();
+        old.responses
+            .send(Ok(Some(response(
+                "stale-version",
+                "stale-nonce",
+                &["res-0"],
+            ))))
+            .unwrap();
+
+        let mut replacement = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("undecodable response did not close the stream")
+            .unwrap();
+        assert_eq!(
+            parse_request(&replacement.requests.recv().await.unwrap()),
+            ("".into(), "".into())
+        );
+        assert_no_event(&mut watcher, "retired session committed stale data").await;
+        let events = recorder.take();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.instrument == "grpc.xds_client.server_failure")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.instrument == "grpc.xds_client.connected"
+                    && e.kind == Measurement::Gauge(1))
+                .count(),
+            1
+        );
+
+        replacement
+            .responses
+            .send(Ok(Some(response("1", "new-nonce", &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        assert!(recorder.take().iter().any(
+            |e| e.instrument == "grpc.xds_client.connected" && e.kind == Measurement::Gauge(1)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_starts_on_first_watch_and_keeps_reconnecting() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(None);
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), servers.recv())
+                .await
+                .is_err(),
+            "connected without a subscription"
+        );
+        let watcher = client.watch::<TestResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        server.requests.recv().await.unwrap();
+        drop(watcher);
+        server.responses.send(Ok(None)).unwrap();
+        let mut replacement = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("lifecycle stopped after the last unwatch")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), replacement.requests.recv())
+                .await
+                .is_err(),
+            "sent a request without subscriptions"
+        );
+        let _watcher = client.watch::<TestResource>("res-2");
+        let request = replacement.requests.recv().await.unwrap();
+        assert!(
+            String::from_utf8(request.to_vec())
+                .unwrap()
+                .ends_with("res-2")
+        );
+    }
+
+    /// Backoff resets only after a stream delivers a decoded response, so an
+    /// undecodable response keeps growing the delay (100ms -> 200ms) while a
+    /// decoded one restarts it at the initial backoff (100ms).
+    #[tokio::test(start_paused = true)]
+    async fn transport_resets_backoff_only_after_a_decoded_response() {
+        for valid_response in [false, true] {
+            let (builder, mut servers) = mock_transport();
+            let policy = crate::RetryPolicy::default()
+                .with_initial_backoff(Duration::from_millis(100))
+                .unwrap()
+                .with_jitter(0.0)
+                .unwrap();
+            let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+                .with_resource_initial_timeout(None)
+                .with_retry_policy(policy);
+            let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+            let mut watcher = client.watch::<TestResource>("res-0");
+            let mut first = servers.recv().await.unwrap();
+            first.requests.recv().await.unwrap();
+            // First failure without a response: wait the initial 100ms.
+            first.responses.send(Ok(None)).unwrap();
+            let mut second = servers.recv().await.unwrap();
+            second.requests.recv().await.unwrap();
+            if valid_response {
+                second
+                    .responses
+                    .send(Ok(Some(response("1", "n1", &["res-0"]))))
+                    .unwrap();
+                let (resource, done) = next_changed(&mut watcher).await;
+                assert!(resource.is_ok());
+                drop(done);
+                second.requests.recv().await.unwrap();
+                second.responses.send(Ok(None)).unwrap();
+            } else {
+                second
+                    .responses
+                    .send(Ok(Some(Bytes::from_static(&[0xff]))))
+                    .unwrap();
+            }
+            let failed_at = tokio::time::Instant::now();
+            let mut third = tokio::time::timeout(Duration::from_secs(1), servers.recv())
+                .await
+                .expect("transport stopped reconnecting")
+                .unwrap();
+            let delay = failed_at.elapsed();
+            if valid_response {
+                assert!(
+                    delay < Duration::from_millis(200),
+                    "decoded response did not reset backoff: {delay:?}"
+                );
+            } else {
+                assert!(
+                    delay >= Duration::from_millis(200),
+                    "undecodable response reset backoff: {delay:?}"
+                );
+            }
+            third.requests.recv().await.unwrap();
+        }
+    }
+
+    /// The transport never gives up: it keeps reconnecting through a long run
+    /// of consecutive failures, well past the point where an uncapped
+    /// exponential delay would overflow `Duration`.
+    #[tokio::test(start_paused = true)]
+    async fn transport_keeps_retrying_after_many_failures() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(None);
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+        let _watcher = client.watch::<TestResource>("res-0");
+        for attempt in 0..200 {
+            let mut server = tokio::time::timeout(Duration::from_secs(60), servers.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no reconnect for attempt {attempt}"))
+                .expect("transport stopped reconnecting");
+            server.requests.recv().await.unwrap();
+            server.responses.send(Ok(None)).unwrap();
+        }
+    }
+
     /// Watch `name` and wait for the resulting subscription request, so the
     /// watcher is registered before the test sends a response.
     async fn watch_synced(
@@ -1781,7 +2913,7 @@ mod flow_control_tests {
         server: &mut MockServer,
         name: &str,
     ) -> ResourceWatcher<TestResource> {
-        let watcher = client.watch::<TestResource>(name).await;
+        let watcher = client.watch::<TestResource>(name);
         let _request = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
             .await
             .expect("timed out waiting for subscription request")
@@ -1789,20 +2921,32 @@ mod flow_control_tests {
         watcher
     }
 
+    /// Next event, failing the test if none arrives within 5s.
+    async fn next_event<T: Resource>(watcher: &mut ResourceWatcher<T>) -> ResourceEvent<T> {
+        tokio::time::timeout(Duration::from_secs(5), watcher.next())
+            .await
+            .expect("timed out waiting for event")
+            .expect("watcher closed")
+    }
+
     /// Next event, unwrapped to its result and `ProcessingDone` token.
     async fn next_changed<T: Resource>(
         watcher: &mut ResourceWatcher<T>,
-    ) -> (
-        Result<std::sync::Arc<T>>,
-        crate::client::watch::ProcessingDone,
-    ) {
-        let event = tokio::time::timeout(Duration::from_secs(5), watcher.next())
-            .await
-            .expect("timed out waiting for event")
-            .expect("watcher closed");
-        match event {
+    ) -> (Result<Arc<T>>, ProcessingDone) {
+        match next_event(watcher).await {
             ResourceEvent::ResourceChanged { result, done } => (result, done),
             ResourceEvent::AmbientError { .. } => panic!("unexpected ambient error"),
+        }
+    }
+
+    /// Next event, which must be an ambient error, unwrapped to the error and
+    /// its `ProcessingDone` token.
+    async fn next_ambient<T: Resource>(
+        watcher: &mut ResourceWatcher<T>,
+    ) -> (Error, ProcessingDone) {
+        match next_event(watcher).await {
+            ResourceEvent::AmbientError { error, done } => (error, done),
+            ResourceEvent::ResourceChanged { .. } => panic!("unexpected resource change"),
         }
     }
 
@@ -1816,12 +2960,165 @@ mod flow_control_tests {
         );
     }
 
-    /// A watcher that issues more commands than the command channel buffers
-    /// while holding its `ProcessingDone` token must not deadlock the worker.
-    ///
-    /// Before the flow-control fix the worker awaited the token inside
-    /// `handle_response`, so it stopped draining commands; once the channel
-    /// filled, watcher and worker waited on each other forever.
+    #[tokio::test]
+    async fn connected_metric_lifecycle() {
+        let recorder = Arc::new(CapturingRecorder::default());
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime)
+            .with_metrics_recorder(recorder.clone())
+            .build();
+
+        // Initial state: connected = 1 is recorded for the server URI
+        let mut watcher = client.watch::<TestResource>("res-0");
+        let mut server1 = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("timed out waiting for stream 1")
+            .expect("transport dropped");
+        let _ = tokio::time::timeout(Duration::from_secs(5), server1.requests.recv())
+            .await
+            .expect("timed out waiting for initial request")
+            .expect("stream closed");
+
+        let events = recorder.take();
+        let connected = events
+            .iter()
+            .find(|e| e.instrument == "grpc.xds_client.connected");
+        assert_eq!(connected.map(|e| &e.kind), Some(&Measurement::Gauge(1)));
+        assert_eq!(
+            attr(connected.unwrap(), "grpc.xds.server"),
+            Some("mock:///xds")
+        );
+
+        // Stream closes without seeing a response: transitions to connected = 0 and increments
+        // server_failure
+        server1.responses.send(Ok(None)).unwrap();
+
+        // Wait for worker to reconnect with stream 2
+        let mut server2 = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("timed out waiting for stream 2")
+            .expect("transport dropped");
+        let _ = tokio::time::timeout(Duration::from_secs(5), server2.requests.recv())
+            .await
+            .expect("timed out waiting for request on stream 2")
+            .expect("stream closed");
+
+        let events = recorder.take();
+        assert_eq!(
+            events
+                .iter()
+                .find(|e| e.instrument == "grpc.xds_client.connected")
+                .map(|e| &e.kind),
+            Some(&Measurement::Gauge(0))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .find(|e| e.instrument == "grpc.xds_client.server_failure")
+                .map(|e| &e.kind),
+            Some(&Measurement::CounterU64(1))
+        );
+
+        // First response arrives on reconnected stream: resets connected = 1
+        server2
+            .responses
+            .send(Ok(Some(response("1", "n1", &["res-0"]))))
+            .unwrap();
+        let (result, done) = next_changed(&mut watcher).await;
+        assert!(result.is_ok());
+        drop(done);
+
+        let events = recorder.take();
+        assert_eq!(
+            events
+                .iter()
+                .find(|e| e.instrument == "grpc.xds_client.connected")
+                .map(|e| &e.kind),
+            Some(&Measurement::Gauge(1))
+        );
+
+        // Stream closes after seeing a response: does NOT count as server failure
+        server2.responses.send(Ok(None)).unwrap();
+
+        let mut server3 = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("timed out waiting for stream 3")
+            .expect("transport dropped");
+        let _ = tokio::time::timeout(Duration::from_secs(5), server3.requests.recv())
+            .await
+            .expect("timed out waiting for request on stream 3")
+            .expect("stream closed");
+
+        let events = recorder.take();
+        assert!(!events.iter().any(|e| {
+            e.instrument == "grpc.xds_client.connected"
+                || e.instrument == "grpc.xds_client.server_failure"
+        }));
+
+        // Worker shuts down when client is dropped: connected resets to 0
+        drop(client);
+        drop(watcher);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), servers.recv())
+                .await
+                .expect("timed out waiting for worker shutdown")
+                .is_none()
+        );
+
+        let events = recorder.take();
+        assert!(events.iter().any(
+            |e| e.instrument == "grpc.xds_client.connected" && e.kind == Measurement::Gauge(0)
+        ));
+    }
+
+    struct FailingTransportBuilder {
+        attempt_tx: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl TransportBuilder for FailingTransportBuilder {
+        type Transport = MockTransport;
+
+        async fn build(&self, _server: &ServerConfig) -> Result<Self::Transport> {
+            let _ = self.attempt_tx.lock().unwrap().take();
+            Err(Error::StreamClosed)
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_connection_failure_records_server_failure() {
+        let (attempt_tx, attempt_rx) = oneshot::channel();
+        let builder = FailingTransportBuilder {
+            attempt_tx: Mutex::new(Some(attempt_tx)),
+        };
+        let recorder = Arc::new(CapturingRecorder::default());
+
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime)
+            .with_metrics_recorder(recorder.clone())
+            .build();
+
+        let _watcher = client.watch::<TestResource>("res-0");
+
+        tokio::time::timeout(Duration::from_secs(5), attempt_rx)
+            .await
+            .expect("timed out waiting for initial connection failure")
+            .unwrap_err();
+
+        let events = recorder.take();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.instrument == "grpc.xds_client.server_failure")
+        );
+        assert!(events.iter().any(
+            |e| e.instrument == "grpc.xds_client.connected" && e.kind == Measurement::Gauge(0)
+        ));
+    }
+
+    /// Watch commands must be processed while a watcher holds `ProcessingDone`,
+    /// and response delivery must resume after the token is dropped.
     #[tokio::test]
     async fn commands_drain_while_processing_done_is_held() {
         let (client, mut watcher, server) = connected_client().await;
@@ -1842,15 +3139,16 @@ mod flow_control_tests {
             panic!("expected ResourceChanged(Ok)");
         };
 
-        // Well past COMMAND_CHANNEL_BUFFER_SIZE (64).
+        // Register a batch of cascading watches while response delivery is paused.
         let mut extra = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for i in 1..=100 {
-                extra.push(client.watch::<TestResource>(format!("res-{i}")).await);
-            }
-        })
-        .await
-        .expect("deadlock: commands not drained while ProcessingDone was held");
+        for i in 1..=100 {
+            extra.push(client.watch::<TestResource>(format!("res-{i}")));
+        }
+
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), client.resource_snapshot())
+            .await
+            .expect("watch commands stalled while ProcessingDone was held");
+        assert_eq!(snapshot.len(), 101);
 
         // The worker is still healthy end-to-end: it reads the next response
         // and delivers it.
@@ -1954,11 +3252,11 @@ mod flow_control_tests {
         assert!(next_changed(&mut w2).await.0.is_ok());
     }
 
-    /// Validation-error events do not gate flow control (gRFC A46/A88):
-    /// the response is NACKed, valid resources are still delivered, and a
-    /// held error token must not delay the next response.
+    /// Validation-error events gate flow control like regular updates:
+    /// the response is NACKed, valid resources are still delivered, and
+    /// holding the error token delays the next response.
     #[tokio::test]
-    async fn error_events_do_not_gate_next_response() {
+    async fn error_events_gate_next_response() {
         let (client, mut w_ok, mut server) = connected_client().await;
         let mut w_bad = watch_synced(&client, &mut server, "bad-0").await;
 
@@ -1968,7 +3266,7 @@ mod flow_control_tests {
             .unwrap();
         let (result, done_ok) = next_changed(&mut w_ok).await;
         assert!(result.is_ok());
-        let (result, _err_done) = next_changed(&mut w_bad).await;
+        let (result, err_done) = next_changed(&mut w_bad).await;
         assert!(matches!(result, Err(Error::Validation(_))));
 
         // NACK keeps the old (empty) version.
@@ -1983,12 +3281,18 @@ mod flow_control_tests {
             .responses
             .send(Ok(Some(response("2", "n2", &["res-0"]))))
             .unwrap();
-        // `_err_done` is still held; it must not gate this delivery.
+        assert_no_event(
+            &mut w_ok,
+            "response delivered while the error token was held",
+        )
+        .await;
+
+        drop(err_done);
         assert!(next_changed(&mut w_ok).await.0.is_ok());
     }
 
-    /// Deletion events (SotW resource missing from a response, gRFC A53)
-    /// gate the next response like regular updates.
+    /// Deletion events (SotW resource missing from a response) gate the next
+    /// response like regular updates.
     #[tokio::test]
     async fn deletion_events_gate_next_response() {
         let (_client, mut watcher, server) = connected_client_for::<SotwResource>().await;
@@ -2006,8 +3310,8 @@ mod flow_control_tests {
             .responses
             .send(Ok(Some(sotw_response("2", "n2", &[]))))
             .unwrap();
-        let (result, deletion_done) = next_changed(&mut watcher).await;
-        assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+        let (error, deletion_done) = next_ambient(&mut watcher).await;
+        assert!(matches!(error, Error::ResourceDoesNotExist));
 
         server
             .responses
@@ -2021,6 +3325,95 @@ mod flow_control_tests {
 
         drop(deletion_done);
         assert!(next_changed(&mut watcher).await.0.is_ok());
+    }
+
+    /// Per gRFC A88, data errors on a cached resource are ambient: the
+    /// resource stays cached, and a later valid version clears the error.
+    #[tokio::test]
+    async fn data_errors_on_cached_resource_are_ambient() {
+        let recorder = Arc::new(CapturingRecorder::default());
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime)
+            .with_metrics_recorder(recorder.clone())
+            .build();
+        let mut watcher = client.watch::<SotwResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        let _initial = server.requests.recv().await.unwrap();
+
+        server
+            .responses
+            .send(Ok(Some(sotw_response("1", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        let _ack = server.requests.recv().await.unwrap();
+
+        server
+            .responses
+            .send(Ok(Some(sotw_response("2", &next_nonce(), &["res-0#bad"]))))
+            .unwrap();
+        let (error, _) = next_ambient(&mut watcher).await;
+        assert!(matches!(error, Error::Validation(_)));
+        let _nack = server.requests.recv().await.unwrap();
+        assert_eq!(gauge_for(&recorder.take(), "nacked_but_cached"), Some(1));
+        // Rejected, but present in the response, so not deleted.
+        let snapshot = take_snapshot(&client).await;
+        assert_eq!(snapshot[0].status, ResourceStatus::Nacked);
+
+        server
+            .responses
+            .send(Ok(Some(sotw_response("3", &next_nonce(), &[]))))
+            .unwrap();
+        let (error, _) = next_ambient(&mut watcher).await;
+        assert!(matches!(error, Error::ResourceDoesNotExist));
+        let _ack = server.requests.recv().await.unwrap();
+        assert_eq!(
+            gauge_for(&recorder.take(), "does_not_exist_but_cached"),
+            Some(1)
+        );
+
+        // The deletion is reported once, so the next event is the valid version.
+        server
+            .responses
+            .send(Ok(Some(sotw_response("4", &next_nonce(), &[]))))
+            .unwrap();
+        server
+            .responses
+            .send(Ok(Some(sotw_response("5", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+    }
+
+    /// A new watcher of a resource with a data error receives the cached
+    /// resource, then the error, in that order (gRFC A88).
+    #[tokio::test]
+    async fn new_watcher_replays_cached_resource_then_ambient_error() {
+        let (client, mut watcher, server) = connected_client_for::<SotwResource>().await;
+        server
+            .responses
+            .send(Ok(Some(sotw_response("1", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+
+        server
+            .responses
+            .send(Ok(Some(sotw_response("2", &next_nonce(), &["res-0#bad"]))))
+            .unwrap();
+        let _ = next_ambient(&mut watcher).await;
+        let mut nacked = client.watch::<SotwResource>("res-0");
+        assert!(next_changed(&mut nacked).await.0.is_ok());
+        let (error, _) = next_ambient(&mut nacked).await;
+        assert!(matches!(error, Error::Validation(_)));
+
+        server
+            .responses
+            .send(Ok(Some(sotw_response("3", &next_nonce(), &[]))))
+            .unwrap();
+        let _ = next_ambient(&mut watcher).await;
+        let mut deleted = client.watch::<SotwResource>("res-0");
+        assert!(next_changed(&mut deleted).await.0.is_ok());
+        let (error, _) = next_ambient(&mut deleted).await;
+        assert!(matches!(error, Error::ResourceDoesNotExist));
     }
 
     /// Events staged for a watcher that was dropped must not wedge flow
@@ -2043,5 +3436,440 @@ mod flow_control_tests {
             .send(Ok(Some(response("2", "n2", &["res-0", "res-1"]))))
             .unwrap();
         assert!(next_changed(&mut w1).await.0.is_ok());
+    }
+
+    /// An unread wildcard response must not prevent new watches or cached
+    /// replay. The next response remains gated until all delivered tokens drop.
+    #[tokio::test]
+    async fn wildcard_watcher_many_resources_does_not_deadlock() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+
+        let mut watcher = client.watch::<TestResource>("");
+        let mut server = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("timed out waiting for stream")
+            .expect("transport dropped");
+        let _initial = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
+            .await
+            .expect("timed out waiting for initial request")
+            .expect("stream closed");
+
+        let names: Vec<String> = (0..50).map(|i| format!("res-{i}")).collect();
+        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        server
+            .responses
+            .send(Ok(Some(response("1", "n1", &name_refs))))
+            .unwrap();
+
+        // Wait for ACK to confirm worker processed the response.
+        let ack = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
+            .await
+            .expect("ACK not sent")
+            .expect("stream closed");
+        assert_eq!(parse_request(&ack), ("1".to_string(), "n1".to_string()));
+
+        // Worker is not deadlocked even though 50 events were produced and none
+        // have been read from `watcher` yet: issuing a command succeeds.
+        let mut extra = client.watch::<TestResource>("extra");
+
+        // The wildcard watcher has consumed nothing. A second watcher must
+        // still reach the actor and receive the cached resource.
+        let mut cached = client.watch::<TestResource>("res-0");
+        assert!(next_changed(&mut cached).await.0.is_ok());
+
+        let mut dones = Vec::new();
+        for _ in 0..50 {
+            let (res, done) = next_changed(&mut watcher).await;
+            assert!(res.is_ok());
+            dones.push(done);
+        }
+
+        // Send a second response for `extra`. It should be gated until all 50 tokens drop.
+        server
+            .responses
+            .send(Ok(Some(response("2", "n2", &["extra"]))))
+            .unwrap();
+        assert_no_event(
+            &mut extra,
+            "second response delivered before all tokens dropped",
+        )
+        .await;
+
+        drop(dones);
+        assert!(next_changed(&mut extra).await.0.is_ok());
+    }
+
+    /// When the stream closes, the worker reconnects with a new stream and
+    /// re-subscribes active watchers.
+    #[tokio::test]
+    async fn stream_closed_triggers_reconnect() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+
+        let mut watcher = client.watch::<TestResource>("res-0");
+        let mut server1 = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("timed out waiting for stream")
+            .expect("transport dropped");
+        let _initial1 = tokio::time::timeout(Duration::from_secs(5), server1.requests.recv())
+            .await
+            .expect("timed out waiting for initial request")
+            .expect("stream closed");
+
+        // Close the first stream.
+        server1.responses.send(Ok(None)).unwrap();
+
+        // Worker should reconnect on a new stream.
+        let mut server2 = tokio::time::timeout(Duration::from_secs(5), servers.recv())
+            .await
+            .expect("timed out waiting for reconnected stream")
+            .expect("transport dropped");
+
+        // Reconnected stream should send initial requests for active watchers.
+        let initial2 = tokio::time::timeout(Duration::from_secs(5), server2.requests.recv())
+            .await
+            .expect("timed out waiting for initial request on new stream")
+            .expect("stream closed");
+        let (version, _nonce) = parse_request(&initial2);
+        assert_eq!(version, "");
+
+        // Sending a response on the new stream delivers to the watcher.
+        server2
+            .responses
+            .send(Ok(Some(response("1", "n1", &["res-0"]))))
+            .unwrap();
+        let (result, _done) = next_changed(&mut watcher).await;
+        assert!(result.is_ok());
+    }
+
+    /// Multiple watcher commands can be enqueued and sent over the unbounded
+    /// write channel even while flow control is gating the next response.
+    #[tokio::test]
+    async fn unbounded_writes_sent_while_flow_control_is_held() {
+        let (client, mut w0, mut server) = connected_client().await;
+
+        server
+            .responses
+            .send(Ok(Some(response("1", "n1", &["res-0"]))))
+            .unwrap();
+        let (_result, done) = next_changed(&mut w0).await;
+
+        // Drain ACK for res-0.
+        let ack = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
+            .await
+            .expect("ACK not sent")
+            .expect("stream closed");
+        assert_eq!(parse_request(&ack), ("1".to_string(), "n1".to_string()));
+
+        // While `done` is held, add two more watches.
+        let _w1 = client.watch::<TestResource>("res-1");
+        let _w2 = client.watch::<TestResource>("res-2");
+
+        // Both requests should arrive on the stream in order.
+        let req1 = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
+            .await
+            .expect("req1 timed out")
+            .expect("stream closed");
+        let text1 = String::from_utf8(req1.to_vec()).unwrap();
+        assert!(text1.contains("res-1"));
+
+        let req2 = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
+            .await
+            .expect("req2 timed out")
+            .expect("stream closed");
+        let text2 = String::from_utf8(req2.to_vec()).unwrap();
+        assert!(text2.contains("res-2"));
+
+        drop(done);
+    }
+
+    async fn take_snapshot(client: &XdsClient) -> Vec<ResourceSnapshot> {
+        tokio::time::timeout(Duration::from_secs(5), client.resource_snapshot())
+            .await
+            .expect("timed out waiting for snapshot")
+    }
+
+    async fn snapshot_names(client: &XdsClient) -> Vec<String> {
+        take_snapshot(client)
+            .await
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    fn versioned_response(version: &str, nonce: &str, names: &[&str]) -> Bytes {
+        response_for(VERSIONED_TYPE_URL, version, nonce, names)
+    }
+
+    /// A distinct nonce for each response. These tests only check versions.
+    fn next_nonce() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed).to_string()
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_requested_resource() {
+        let (client, _watcher, _server) = connected_client().await;
+
+        let snapshot = take_snapshot(&client).await;
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].type_url, TEST_TYPE_URL);
+        assert_eq!(snapshot[0].name, "res-0");
+        assert_eq!(snapshot[0].status, ResourceStatus::Requested);
+        assert!(snapshot[0].accepted.is_none());
+        assert!(snapshot[0].rejected.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_accepted_resource() {
+        let (client, mut watcher, server) = connected_client().await;
+        let before = SystemTime::now();
+        server
+            .responses
+            .send(Ok(Some(response("1", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        let (result, done) = next_changed(&mut watcher).await;
+        assert!(result.is_ok());
+
+        // Answered while the response's flow-control token is still held.
+        let snapshot = take_snapshot(&client).await;
+        drop(done);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].status, ResourceStatus::Acked);
+        let accepted = snapshot[0].accepted.as_ref().unwrap();
+        assert_eq!(accepted.version_info, "1");
+        assert_eq!(accepted.resource.type_url, TEST_TYPE_URL);
+        assert_eq!(accepted.resource.value, Bytes::from("res-0"));
+        assert!(accepted.last_updated >= before);
+        assert!(snapshot[0].rejected.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_accepted_version_of_rejected_resource() {
+        let (client, mut watcher, mut server) = connected_client_for::<VersionedResource>().await;
+        server
+            .responses
+            .send(Ok(Some(versioned_response("1", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        let _ack = server.requests.recv().await.unwrap();
+
+        let nack_nonce = next_nonce();
+        server
+            .responses
+            .send(Ok(Some(versioned_response(
+                "2",
+                &nack_nonce,
+                &["res-0#bad"],
+            ))))
+            .unwrap();
+        let (error, _) = next_ambient(&mut watcher).await;
+        assert!(matches!(error, Error::Validation(_)));
+        let nack = server.requests.recv().await.unwrap();
+        assert_eq!(parse_request(&nack), ("1".to_string(), nack_nonce));
+
+        let snapshot = take_snapshot(&client).await;
+        assert_eq!(snapshot[0].status, ResourceStatus::Nacked);
+        let accepted = snapshot[0].accepted.as_ref().unwrap();
+        assert_eq!(accepted.version_info, "1");
+        assert_eq!(accepted.resource.value, Bytes::from("res-0"));
+        let rejected = snapshot[0].rejected.as_ref().unwrap();
+        assert_eq!(rejected.version_info, "2");
+        assert_eq!(rejected.details, "resource validation failed: res-0 is bad");
+        assert!(rejected.last_update_attempt >= accepted.last_updated);
+
+        // A later accepted version clears the rejection.
+        server
+            .responses
+            .send(Ok(Some(versioned_response("3", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        let snapshot = take_snapshot(&client).await;
+        assert_eq!(snapshot[0].status, ResourceStatus::Acked);
+        assert_eq!(snapshot[0].accepted.as_ref().unwrap().version_info, "3");
+        assert!(snapshot[0].rejected.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_of_partially_rejected_response() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+        let mut watchers = Vec::new();
+        for name in ["res-0", "res-1", "res-2"] {
+            watchers.push(client.watch::<VersionedResource>(name));
+        }
+        let server = servers.recv().await.unwrap();
+
+        server
+            .responses
+            .send(Ok(Some(versioned_response(
+                "1",
+                &next_nonce(),
+                &["res-0", "res-1#bad", "res-2#bad"],
+            ))))
+            .unwrap();
+        for watcher in &mut watchers {
+            let _ = next_changed(watcher).await;
+        }
+
+        let snapshot = take_snapshot(&client).await;
+        let names: Vec<&str> = snapshot.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["res-0", "res-1", "res-2"]);
+
+        // A valid resource is accepted even though the response was NACKed.
+        assert_eq!(snapshot[0].status, ResourceStatus::Acked);
+        assert_eq!(snapshot[0].accepted.as_ref().unwrap().version_info, "1");
+
+        // Each invalid resource reports only its own error, not the whole
+        // NACK error.
+        for rejected in &snapshot[1..] {
+            assert_eq!(rejected.status, ResourceStatus::Nacked);
+            assert!(rejected.accepted.is_none());
+            let update = rejected.rejected.as_ref().unwrap();
+            assert_eq!(update.version_info, "1");
+            assert_eq!(
+                update.details,
+                format!("resource validation failed: {} is bad", rejected.name)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_accepted_version_of_deleted_resource() {
+        let (client, mut watcher, server) = connected_client_for::<SotwResource>().await;
+        server
+            .responses
+            .send(Ok(Some(sotw_response("1", &next_nonce(), &["res-0"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+
+        server
+            .responses
+            .send(Ok(Some(sotw_response("2", &next_nonce(), &[]))))
+            .unwrap();
+        let (error, _) = next_ambient(&mut watcher).await;
+        assert!(matches!(error, Error::ResourceDoesNotExist));
+
+        let snapshot = take_snapshot(&client).await;
+        assert_eq!(snapshot[0].status, ResourceStatus::DoesNotExist);
+        assert_eq!(snapshot[0].accepted.as_ref().unwrap().version_info, "1");
+        assert!(snapshot[0].rejected.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_timed_out_resource_as_does_not_exist() {
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds")
+            .with_resource_initial_timeout(Some(Duration::from_millis(10)));
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime).build();
+        let mut watcher = client.watch::<TestResource>("res-0");
+        let _server = servers.recv().await.unwrap();
+
+        let (result, _done) = next_changed(&mut watcher).await;
+        assert!(matches!(result, Err(Error::ResourceDoesNotExist)));
+
+        let snapshot = take_snapshot(&client).await;
+        assert_eq!(snapshot[0].status, ResourceStatus::DoesNotExist);
+        assert!(snapshot[0].accepted.is_none());
+    }
+
+    /// Like gRPC core, the client forgets a resource once no watcher subscribes
+    /// to it. Responses sent before the server saw the unsubscription cannot
+    /// re-create it, and a new watch waits for the server to resend it.
+    #[tokio::test]
+    async fn dropping_last_watcher_evicts_resource() {
+        let recorder = Arc::new(CapturingRecorder::default());
+        let (builder, mut servers) = mock_transport();
+        let config = ClientConfig::new(Node::new("test", "0"), "mock:///xds");
+        let client = XdsClient::builder(config, builder, FakeCodec, TokioRuntime)
+            .with_metrics_recorder(recorder.clone())
+            .build();
+        let mut watcher = client.watch::<VersionedResource>("res-0");
+        let mut server = servers.recv().await.unwrap();
+        let _initial = server.requests.recv().await.unwrap();
+        let other = client.watch::<VersionedResource>("res-1");
+        let _subscribe = server.requests.recv().await.unwrap();
+        server
+            .responses
+            .send(Ok(Some(versioned_response(
+                "1",
+                &next_nonce(),
+                &["res-0", "res-1"],
+            ))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        let _ack = server.requests.recv().await.unwrap();
+        let _ = recorder.take();
+
+        drop(other);
+        let _unsubscribe = server.requests.recv().await.unwrap();
+        assert_eq!(gauge_for(&recorder.take(), "acked"), Some(1));
+        assert_eq!(snapshot_names(&client).await, ["res-0"]);
+
+        for (version, names) in [("2", ["res-0", "res-1"]), ("3", ["res-0", "res-1#bad"])] {
+            server
+                .responses
+                .send(Ok(Some(versioned_response(version, &next_nonce(), &names))))
+                .unwrap();
+            assert!(next_changed(&mut watcher).await.0.is_ok());
+            let _ack_or_nack = server.requests.recv().await.unwrap();
+        }
+        assert_eq!(snapshot_names(&client).await, ["res-0"]);
+
+        let mut rewatched = client.watch::<VersionedResource>("res-1");
+        let _resubscribe = server.requests.recv().await.unwrap();
+        assert_no_event(&mut rewatched, "evicted resource was replayed").await;
+        server
+            .responses
+            .send(Ok(Some(versioned_response("4", &next_nonce(), &["res-1"]))))
+            .unwrap();
+        assert!(next_changed(&mut rewatched).await.0.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dropping_wildcard_watcher_evicts_unwatched_resources() {
+        let (client, mut watcher, mut server) = connected_client().await;
+        let wildcard = watch_synced(&client, &mut server, "").await;
+        server
+            .responses
+            .send(Ok(Some(response("1", &next_nonce(), &["res-0", "res-9"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        let _ack = server.requests.recv().await.unwrap();
+
+        // The wildcard watcher still subscribes to res-9.
+        drop(client.watch::<TestResource>("res-9"));
+        assert_eq!(snapshot_names(&client).await, ["res-0", "res-9"]);
+
+        drop(wildcard);
+        let _unsubscribe = server.requests.recv().await.unwrap();
+        assert_eq!(snapshot_names(&client).await, ["res-0"]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_includes_resources_of_wildcard_subscription() {
+        let (client, mut watcher, mut server) = connected_client().await;
+        let mut wildcard = watch_synced(&client, &mut server, "").await;
+        server
+            .responses
+            .send(Ok(Some(response("1", &next_nonce(), &["res-0", "res-9"]))))
+            .unwrap();
+        assert!(next_changed(&mut watcher).await.0.is_ok());
+        assert!(next_changed(&mut wildcard).await.0.is_ok());
+        assert!(next_changed(&mut wildcard).await.0.is_ok());
+
+        assert_eq!(snapshot_names(&client).await, ["res-0", "res-9"]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_of_stopped_worker_is_empty() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        drop(command_rx);
+        let client = XdsClient { command_tx };
+        assert!(take_snapshot(&client).await.is_empty());
     }
 }

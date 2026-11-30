@@ -32,7 +32,6 @@ use std::task::Context;
 use std::task::Poll;
 
 use bytes::Buf;
-use bytes::BufMut as _;
 use bytes::Bytes;
 use http::Request as HttpRequest;
 use http::Response as HttpResponse;
@@ -52,18 +51,7 @@ use tonic::Streaming;
 use tonic::body::Body;
 use tonic::client::Grpc;
 use tonic::client::GrpcService;
-use tonic::codec::Codec;
-use tonic::codec::Decoder;
-use tonic::codec::EncodeBuf;
-use tonic::codec::Encoder;
 use tonic::metadata::MetadataMap as TonicMeta;
-use tower::ServiceBuilder;
-use tower::buffer::Buffer;
-use tower::buffer::future::ResponseFuture as BufferResponseFuture;
-use tower::limit::ConcurrencyLimitLayer;
-use tower::limit::RateLimitLayer;
-use tower::util::BoxService;
-use tower_service::Service as TowerService;
 
 use crate::StatusCodeError;
 use crate::StatusError;
@@ -84,10 +72,12 @@ use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport;
 use crate::client::transport::TransportOptions;
 use crate::client::transport::registry::GLOBAL_TRANSPORT_REGISTRY;
+use crate::codec::BufCodec;
 use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
+use crate::core::StreamEnded;
 use crate::private;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::GrpcRuntime;
@@ -99,8 +89,6 @@ use crate::rt::hyper_wrapper::HyperStream;
 
 #[cfg(test)]
 mod test;
-
-const DEFAULT_BUFFER_SIZE: usize = 1024;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -175,6 +163,19 @@ impl Invoke for TonicTransport {
             ));
         }
 
+        // Compute the timeout as late as possible.  The stream may still block
+        // on quota beyond here, but there is currently no way to avoid this.
+        if let Some(deadline) = options.deadline() {
+            let timeout = deadline.saturating_duration_since(self.runtime.now());
+            if timeout.is_zero() {
+                return self.local_err_streams(StatusError::new(
+                    StatusCodeError::DeadlineExceeded,
+                    "deadline exceeded",
+                ));
+            }
+            request.set_timeout(timeout);
+        }
+
         // Note that Tonic's streaming call blocks until the server's headers
         // are received.  The client needs a SendStream to provide the request
         // message(s), which the server may be awaiting before sending its
@@ -217,7 +218,11 @@ struct TonicSendStream {
 }
 
 impl SendStream for TonicSendStream {
-    async fn send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()> {
+    async fn send(
+        &mut self,
+        msg: &dyn SendMessage,
+        options: SendOptions,
+    ) -> Result<(), StreamEnded> {
         if let Ok(tx) = &self.sender
             && let Ok(buf) = msg.encode()
             && tx.send(buf).await.is_ok()
@@ -227,7 +232,7 @@ impl SendStream for TonicSendStream {
             }
             return Ok(());
         }
-        Err(())
+        Err(StreamEnded)
     }
 }
 
@@ -367,10 +372,9 @@ impl RecvStream for TonicRecvStream {
                         None,
                     ),
                 },
-                Err(status) => {
+                Err(mut status) => {
                     // Stay closed after sending trailers (do not set self.state).
-                    let trailers = stream.trailers().await;
-                    let md = trailers.unwrap_or_default().unwrap_or_default();
+                    let md = std::mem::take(status.metadata_mut());
                     self.trailers_from_tonic_status(&status, md)
                 }
                 Ok(None) => {
@@ -459,7 +463,7 @@ impl Transport for TransportBuilder {
                 transport,
                 &security_info.handshake_info,
                 &runtime,
-                private::Internal,
+                private::UnstableToken,
             )
             .await?;
 
@@ -489,21 +493,10 @@ impl Transport for TransportBuilder {
                 let _ = tx.send(Ok(()));
             }
         }));
-        let sender = SendRequestWrapper::from(sender);
-
-        let service = ServiceBuilder::new()
-            .option_layer(opts.concurrency_limit.map(ConcurrencyLimitLayer::new))
-            .option_layer(opts.rate_limit.map(|(l, d)| RateLimitLayer::new(l, d)))
-            .map_err(Into::<BoxError>::into)
-            .service(sender);
-
-        let service = BoxService::new(service);
-        let (service, worker) = Buffer::pair(service, DEFAULT_BUFFER_SIZE);
-        runtime.spawn(Box::pin(worker));
         let authority = &security_info.authority.host_port_string();
         let uri = Uri::from_maybe_shared(format!("http://{}", authority))
             .map_err(|e| format!("failed to create URL with authority {}: {}", authority, e))?;
-        let grpc = Grpc::with_origin(TonicService { inner: service }, uri);
+        let grpc = Grpc::with_origin(TonicService { inner: sender }, uri);
 
         let connection_info = ConnectionInfo::new(
             local_address,
@@ -521,107 +514,27 @@ impl Transport for TransportBuilder {
     }
 }
 
-struct SendRequestWrapper {
-    inner: SendRequest<Body>,
-}
-
-impl From<SendRequest<Body>> for SendRequestWrapper {
-    fn from(inner: SendRequest<Body>) -> Self {
-        Self { inner }
-    }
-}
-
-impl TowerService<HttpRequest<Body>> for SendRequestWrapper {
-    type Response = HttpResponse<Body>;
-    type Error = BoxError;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(Into::into)
-    }
-
-    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
-        let fut = self.inner.send_request(req);
-        Box::pin(async move { fut.await.map_err(Into::into).map(|res| res.map(Body::new)) })
-    }
-}
-
+/// Adapts hyper's HTTP/2 [`SendRequest`] to tonic's [`GrpcService`].
+///
+/// `SendRequest` is cheaply cloneable, and HTTP/2 multiplexes requests over the
+/// connection, so no additional buffering or concurrency limiting is needed:
+/// hyper/h2 queue streams that exceed the peer's `MAX_CONCURRENT_STREAMS`.
 #[derive(Clone)]
 struct TonicService {
-    inner: Buffer<http::Request<Body>, BoxFuture<'static, Result<http::Response<Body>, BoxError>>>,
+    inner: SendRequest<Body>,
 }
 
 impl GrpcService<Body> for TonicService {
     type ResponseBody = Body;
     type Error = BoxError;
-    type Future = ResponseFuture;
+    type Future = BoxFuture<'static, Result<HttpResponse<Body>, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        tower::Service::poll_ready(&mut self.inner, cx)
+        self.inner.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        ResponseFuture {
-            inner: tower::Service::call(&mut self.inner, request),
-        }
-    }
-}
-
-/// A future that resolves to an HTTP response.
-///
-/// This is returned by the `Service::call` on [`Channel`].
-pub(crate) struct ResponseFuture {
-    inner: BufferResponseFuture<BoxFuture<'static, Result<HttpResponse<Body>, BoxError>>>,
-}
-
-impl Future for ResponseFuture {
-    type Output = Result<http::Response<Body>, BoxError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.inner).poll(cx)
-    }
-}
-
-pub(crate) struct BufCodec {}
-
-impl Codec for BufCodec {
-    type Encode = BoxBuf;
-    type Decode = Bytes;
-    type Encoder = BufEncoder;
-    type Decoder = BytesDecoder;
-
-    fn encoder(&mut self) -> Self::Encoder {
-        BufEncoder {}
-    }
-
-    fn decoder(&mut self) -> Self::Decoder {
-        BytesDecoder {}
-    }
-}
-
-pub struct BufEncoder {}
-
-impl Encoder for BufEncoder {
-    type Item = BoxBuf;
-    type Error = TonicStatus;
-
-    fn encode(&mut self, mut item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-        dst.put(&mut *item);
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct BytesDecoder {}
-
-impl Decoder for BytesDecoder {
-    type Item = Bytes;
-    type Error = TonicStatus;
-
-    fn decode(
-        &mut self,
-        src: &mut tonic::codec::DecodeBuf<'_>,
-    ) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(Some(src.copy_to_bytes(src.remaining())))
+    fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
+        let fut = self.inner.send_request(request);
+        Box::pin(async move { fut.await.map_err(Into::into).map(|res| res.map(Body::new)) })
     }
 }

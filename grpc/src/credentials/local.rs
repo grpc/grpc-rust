@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use tonic::async_trait;
+use crate::async_trait;
 
 use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use crate::client::name_resolution::UNIX_NETWORK_TYPE;
@@ -91,6 +91,7 @@ fn security_level_for_endpoint(
         && SocketAddr::from_str(peer_addr)
             .map_err(|e| e.to_string())?
             .ip()
+            .to_canonical()
             .is_loopback()
     {
         return Ok(SecurityLevel::NoSecurity);
@@ -120,7 +121,7 @@ impl ChannelCredentials for LocalChannelCredentials {
         source: BoxEndpoint,
         _info: &ClientHandshakeInfo,
         _runtime: &GrpcRuntime,
-        _token: private::Internal,
+        _token: private::UnstableToken,
     ) -> Result<HandshakeOutput, String> {
         let security_level =
             security_level_for_endpoint(source.get_peer_address(), source.get_network_type())?;
@@ -136,7 +137,7 @@ impl ChannelCredentials for LocalChannelCredentials {
         &INFO
     }
 
-    fn get_call_credentials(&self, _: private::Internal) -> Option<&Arc<dyn CallCredentials>> {
+    fn get_call_credentials(&self, _: private::UnstableToken) -> Option<&Arc<dyn CallCredentials>> {
         None
     }
 }
@@ -161,7 +162,7 @@ impl ServerCredentials for LocalServerCredentials {
         &self,
         source: BoxEndpoint,
         _runtime: GrpcRuntime,
-        _token: private::Internal,
+        _token: private::UnstableToken,
     ) -> Result<server::HandshakeOutput, String> {
         let security_level =
             security_level_for_endpoint(source.get_peer_address(), source.get_network_type())?;
@@ -206,6 +207,13 @@ mod test {
             security_level_for_endpoint("[::1]:8080", TCP_IP_NETWORK_TYPE),
             Ok(SecurityLevel::NoSecurity)
         );
+        // Local TCP credentials assign NoSecurity to loopback connections,
+        // including IPv4-mapped IPv6 loopback addresses observed on dual-stack
+        // (`[::]`) listeners.
+        assert_eq!(
+            security_level_for_endpoint("[::ffff:127.0.0.1]:8080", TCP_IP_NETWORK_TYPE),
+            Ok(SecurityLevel::NoSecurity)
+        );
         assert_eq!(
             security_level_for_endpoint("/file/path/name.sock", UNIX_NETWORK_TYPE),
             Ok(SecurityLevel::PrivacyAndIntegrity)
@@ -219,6 +227,9 @@ mod test {
     #[test]
     fn test_security_level_for_endpoint_failure() {
         assert!(security_level_for_endpoint("192.168.1.1:8080", TCP_IP_NETWORK_TYPE).is_err());
+        assert!(
+            security_level_for_endpoint("[::ffff:192.168.1.1]:8080", TCP_IP_NETWORK_TYPE).is_err()
+        );
         assert!(security_level_for_endpoint("invalid", TCP_IP_NETWORK_TYPE).is_err());
     }
 
@@ -234,7 +245,7 @@ mod test {
         let server_addr = listener.local_addr().unwrap();
         let authority = Authority::new("localhost".to_string(), Some(server_addr.port()));
 
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let endpoint = runtime
             .tcp_stream(server_addr, TcpOptions::default())
             .await
@@ -247,7 +258,7 @@ mod test {
                 endpoint,
                 &handshake_info,
                 &runtime,
-                private::Internal,
+                private::UnstableToken,
             )
             .await
             .unwrap();
@@ -288,7 +299,7 @@ mod test {
         assert_eq!(info.security_protocol, "local");
 
         let addr = "127.0.0.1:0";
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 
@@ -306,7 +317,7 @@ mod test {
         let server_stream = StreamEndpoint::new_from_tcp(stream).unwrap();
 
         let output = creds
-            .accept(Box::new(server_stream), runtime, private::Internal)
+            .accept(Box::new(server_stream), runtime, private::UnstableToken)
             .await
             .unwrap();
         let endpoint = output.endpoint;
@@ -334,7 +345,7 @@ mod test {
         assert_eq!(info.security_protocol, "local");
 
         let addr = "127.0.0.1:0";
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 
@@ -355,7 +366,7 @@ mod test {
             .accept(
                 Box::new(server_stream) as BoxEndpoint,
                 runtime,
-                private::Internal,
+                private::UnstableToken,
             )
             .await;
 

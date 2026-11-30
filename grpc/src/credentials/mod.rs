@@ -38,16 +38,14 @@
 pub mod call;
 pub(crate) mod client;
 mod local;
-#[cfg(feature = "tls-rustls")]
-pub mod rustls;
 pub(crate) mod server;
 
 use std::sync::Arc;
 
+use crate::async_trait;
 pub use client::CompositeChannelCredentials;
 pub use local::LocalChannelCredentials;
 pub use local::LocalServerCredentials;
-use tonic::async_trait;
 
 use crate::attributes::Attributes;
 use crate::credentials::call::CallCredentials;
@@ -70,7 +68,10 @@ pub trait ChannelCredentials: Send + Sync + 'static {
 
     /// Returns call credentials to be used for all RPCs made on a connection.
     #[doc(hidden)]
-    fn get_call_credentials(&self, token: private::Internal) -> Option<&Arc<dyn CallCredentials>>;
+    fn get_call_credentials(
+        &self,
+        token: private::UnstableToken,
+    ) -> Option<&Arc<dyn CallCredentials>>;
 
     /// Performs the client-side authentication handshake on a raw endpoint.
     ///
@@ -93,7 +94,7 @@ pub trait ChannelCredentials: Send + Sync + 'static {
         source: BoxEndpoint,
         info: &ClientHandshakeInfo,
         runtime: &GrpcRuntime,
-        token: private::Internal,
+        token: private::UnstableToken,
     ) -> Result<HandshakeOutput, String>;
 }
 
@@ -113,7 +114,7 @@ pub trait ServerCredentials: Send + Sync + 'static {
         &self,
         source: BoxEndpoint,
         runtime: GrpcRuntime,
-        token: private::Internal,
+        token: private::UnstableToken,
     ) -> Result<server::HandshakeOutput, String>;
 }
 
@@ -248,6 +249,7 @@ pub(crate) mod common {
 
 /// Contains information about a [`ChannelCredentials`] or
 /// [`ServerCredentials`].
+#[derive(Debug)]
 pub struct ProtocolInfo {
     security_protocol: &'static str,
 }

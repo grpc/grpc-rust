@@ -22,17 +22,22 @@
  *
  */
 
+use crate::client::cluster::ClusterRef;
+use crate::client::deadline::DeadlinePolicy;
 use crate::client::retry::{RetryClassifierFactory, RetrySharedConfig};
 use crate::common::async_util::BoxFuture;
+use crate::xds::cache::{ClusterError, ClusterSnapshot, XdsConfig};
+use crate::xds::resource::ClusterResource;
 use crate::xds::resource::route_config::{
-    RouteConfigMetadata, RouteConfigResource, RouteRetryConfig,
+    RouteConfigMetadata, RouteConfigResource, VirtualHostConfig,
 };
 use crate::xds::routing::RoutingError;
-use http::Request;
+use http::{Request, Response};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tower::{BoxError, Layer, Service};
 
 /// Represents the input for routing decisions.
@@ -62,6 +67,20 @@ pub(crate) struct RouteDecision {
     /// this decision was made on, so the retry layer applies the config for exactly
     /// the route the request took.
     pub retry_config: Option<Arc<RetrySharedConfig>>,
+    /// The matched route's xDS max stream duration (gRFC A31), with the
+    /// listener's default already applied. `None` when there is no limit.
+    pub max_stream_duration: Option<Duration>,
+    /// The client for `cluster`, shared with the [`RoutingSnapshot`] this
+    /// decision was made on, or why it has none: its CDS or EDS resource failed.
+    /// The request and its retries use this client even if the cluster leaves
+    /// the route config while they are in flight. `XdsLbService` fails each
+    /// attempt with the error, as gRPC's cds LB policy fails picks for a failed
+    /// cluster (gRFC A74). `None` when the router provisions no cluster clients.
+    pub cluster_ref: Option<Result<ClusterRef, ClusterError>>,
+    /// The accepted CDS resource of `cluster`, from the same [`RoutingSnapshot`]
+    /// as `cluster_ref`, for the pre-LB interceptor. `None` when the cluster's
+    /// CDS resource failed or the router tracks no clusters.
+    pub cluster_cds: Option<Arc<ClusterResource>>,
 }
 
 /// A hook that runs before xDS route selection.
@@ -76,51 +95,128 @@ pub trait PreRouteInterceptor: Send + Sync + 'static {
     fn on_request(&self, headers: &mut http::HeaderMap, metadata: &RouteConfigMetadata);
 }
 
-/// The validated [`RouteConfigResource`] bundled with the retry configs
-/// compiled from it, one per RDS update.
+/// The validated [`RouteConfigResource`], bundled with the retry configs
+/// compiled from it (one per RDS update) and the clients of the clusters it
+/// references.
 ///
-/// Bundling both behind one `Arc` lets routing resolve a route and its retry
-/// config from a single consistent RDS version, and keeps the request path to a
-/// map lookup plus a pointer clone. Compiling here, rather than in the xDS
-/// resource layer, keeps the resource types free of client-side retry types.
+/// Bundling them behind one `Arc` lets routing resolve a route, its retry config
+/// and its cluster client from a single consistent RDS version. It also keeps
+/// the request path to map lookups plus pointer clones. Compiling here, rather
+/// than in the xDS resource layer, keeps the resource types free of client-side
+/// types.
 #[derive(Debug, Default)]
 pub(crate) struct RoutingSnapshot {
     resource: Arc<RouteConfigResource>,
-    /// Compiled retry config, keyed by the identity (`Arc` address) of the
-    /// route's [`RouteRetryConfig`]. Routes that inherit a vhost policy share one
-    /// entry; a route whose `retry_on` the factory maps to no classifier has none.
-    retry: HashMap<usize, Arc<RetrySharedConfig>>,
+    /// Index of the matched [`VirtualHostConfig`] for this channel's authority,
+    /// pre-selected when [`XdsConfig`] was assembled.
+    virtual_host_index: usize,
+    /// Pre-compiled retry policy for each route in the matched virtual host,
+    /// indexed by route position (`O(1)` lookup on the hot path). Routes that
+    /// inherit a virtual-host policy share one `Arc<RetrySharedConfig>`.
+    retry_policies: Vec<Option<Arc<RetrySharedConfig>>>,
+    /// Each cluster the matched virtual host references, keyed by cluster name.
+    /// Empty when the router provisions no cluster clients.
+    clusters: HashMap<String, ClusterEntry>,
+}
+
+/// A cluster in a [`RoutingSnapshot`].
+#[derive(Debug)]
+pub(crate) struct ClusterEntry {
+    /// A provisioned [`ClusterRef`] when CDS + EDS resolved, or else the
+    /// [`ClusterError`] that requests routed to the cluster fail with.
+    pub(crate) outcome: Result<ClusterRef, ClusterError>,
+    /// The cluster's accepted CDS resource, or `None` when its CDS failed.
+    pub(crate) cds: Option<Arc<ClusterResource>>,
 }
 
 impl RoutingSnapshot {
-    /// Compiles each distinct route retry config once, using `factory` to build
-    /// the transport classifier for each route's `retry_on`.
+    /// Compiles each distinct route retry config in the matched virtual host
+    /// once, using `factory` to build the transport classifier for `retry_on`.
     pub(crate) fn new(
         resource: Arc<RouteConfigResource>,
+        virtual_host_index: usize,
         factory: &dyn RetryClassifierFactory,
+        clusters: HashMap<String, ClusterEntry>,
     ) -> Self {
-        let mut retry: HashMap<usize, Arc<RetrySharedConfig>> = HashMap::new();
-        for vhost in &resource.virtual_hosts {
-            for route in &vhost.routes {
-                if let Some(config) = &route.retry_config {
-                    let key = Arc::as_ptr(config) as usize;
-                    if let std::collections::hash_map::Entry::Vacant(entry) = retry.entry(key)
-                        && let Some(shared) = RetrySharedConfig::from_route_retry(config, factory)
-                    {
-                        entry.insert(Arc::new(shared));
-                    }
-                }
-            }
+        let mut compiled: HashMap<usize, Option<Arc<RetrySharedConfig>>> = HashMap::new();
+        let retry_policies = resource
+            .virtual_hosts
+            .get(virtual_host_index)
+            .map(|vhost| {
+                vhost
+                    .routes
+                    .iter()
+                    .map(|route| {
+                        let config = route.retry_config.as_ref()?;
+                        let key = Arc::as_ptr(config) as usize;
+                        compiled
+                            .entry(key)
+                            .or_insert_with(|| {
+                                RetrySharedConfig::from_route_retry(config, factory).map(Arc::new)
+                            })
+                            .clone()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            resource,
+            virtual_host_index,
+            retry_policies,
+            clusters,
         }
-        Self { resource, retry }
     }
 
-    /// The compiled retry config for a route's [`RouteRetryConfig`], if any.
-    pub(crate) fn retry_for(
-        &self,
-        config: Option<&Arc<RouteRetryConfig>>,
-    ) -> Option<Arc<RetrySharedConfig>> {
-        config.and_then(|config| self.retry.get(&(Arc::as_ptr(config) as usize)).cloned())
+    /// The pre-selected [`VirtualHostConfig`] for this channel's authority.
+    pub(crate) fn virtual_host(&self) -> Option<&VirtualHostConfig> {
+        self.resource.virtual_hosts.get(self.virtual_host_index)
+    }
+
+    /// The compiled retry config for `route_idx` within [`Self::virtual_host`].
+    pub(crate) fn retry_policy(&self, route_idx: usize) -> Option<Arc<RetrySharedConfig>> {
+        self.retry_policies.get(route_idx).and_then(Clone::clone)
+    }
+
+    /// The entry for `cluster_name`, if the snapshot tracks clusters.
+    pub(crate) fn cluster_entry(&self, cluster_name: &str) -> Option<&ClusterEntry> {
+        self.clusters.get(cluster_name)
+    }
+
+    /// The healthy client of `cluster_name`, if one is attached.
+    #[cfg(test)]
+    pub(crate) fn cluster(&self, cluster_name: &str) -> Option<&ClusterRef> {
+        self.clusters.get(cluster_name)?.outcome.as_ref().ok()
+    }
+
+    /// Returns `true` when `self` already reflects `config`'s route resource,
+    /// matched virtual host, per-cluster CDS resources, and per-cluster errors
+    /// (including those of clusters without endpoints, assuming healthy
+    /// `ClusterRef` handles did not change).
+    pub(crate) fn matches_config(&self, config: &XdsConfig) -> bool {
+        Arc::ptr_eq(&self.resource, &config.route_config)
+            && self.virtual_host_index == config.virtual_host_index
+            && self.clusters.len() == config.clusters.len()
+            && config.clusters.iter().all(|(name, res)| {
+                let Some(entry) = self.clusters.get(name) else {
+                    return false;
+                };
+                let same_cds = |snap: &ClusterSnapshot| {
+                    entry
+                        .cds
+                        .as_ref()
+                        .is_some_and(|cds| Arc::ptr_eq(cds, &snap.cluster))
+                };
+                match (&entry.outcome, res) {
+                    (Ok(_), Ok(snap)) => same_cds(snap),
+                    (Err(a), Err(b)) => a == b,
+                    (Err(a), Ok(snap)) => {
+                        same_cds(snap)
+                            && snap.endpoints.is_none()
+                            && *a == snap.no_endpoints_error(name)
+                    }
+                    _ => false,
+                }
+            })
     }
 }
 
@@ -133,12 +229,14 @@ impl Deref for RoutingSnapshot {
 
 /// A route config obtained in one step, to serve a single request with.
 ///
-/// Two cases so the common one -- a config is already in effect -- costs
-/// neither an allocation nor an await, while a request racing startup can still
-/// wait for the first config.
+/// Steady-state resolutions ([`Self::Ready`] and [`Self::Failed`]) cost neither
+/// an allocation nor an await, while a request racing startup can still wait
+/// for the first resolution.
 pub(crate) enum AcquiredConfig {
     /// A config is already in effect.
     Ready(Arc<RoutingSnapshot>),
+    /// Top-level xDS configuration failed (LDS or RDS resource error).
+    Failed(RoutingError),
     /// None has arrived yet; await this for the first one, bounded by an
     /// implementation-defined timeout.
     Pending(BoxFuture<Result<Arc<RoutingSnapshot>, RoutingError>>),
@@ -149,6 +247,7 @@ impl AcquiredConfig {
     pub(crate) async fn get(self) -> Result<Arc<RoutingSnapshot>, RoutingError> {
         match self {
             Self::Ready(config) => Ok(config),
+            Self::Failed(err) => Err(err),
             Self::Pending(wait) => wait.await,
         }
     }
@@ -175,8 +274,11 @@ pub(crate) trait Router: Send + Sync + 'static {
 /// Attaches routing decision as [`RouteDecision`] to the request extensions.
 /// The [`RouteDecision`] will be used by the `XdsLbService` to identify the
 /// cluster to which the request should be routed.
-#[derive(Clone)]
-pub(crate) struct XdsRoutingService<S> {
+///
+/// It also enforces the call deadline (gRFC A31) from the moment the call
+/// enters, through the wait for a route config and everything below it; see
+/// [`crate::client::deadline`].
+pub(crate) struct XdsRoutingService<S, ResBody> {
     /// The inner Tower service to which the request will be forwarded after routing decision is made.
     inner: S,
     /// The router used to make routing decisions based on the request.
@@ -185,15 +287,34 @@ pub(crate) struct XdsRoutingService<S> {
     interceptor: Option<Arc<dyn PreRouteInterceptor>>,
     /// Channel-level authority used as the routing key.
     authority: Arc<str>,
+    /// How the call deadline is enforced.
+    deadline: DeadlinePolicy<ResBody>,
 }
 
-impl<S, B> Service<Request<B>> for XdsRoutingService<S>
+// Not derived: that would needlessly require `ResBody: Clone`.
+impl<S: Clone, ResBody> Clone for XdsRoutingService<S, ResBody> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            router: self.router.clone(),
+            interceptor: self.interceptor.clone(),
+            authority: self.authority.clone(),
+            deadline: self.deadline,
+        }
+    }
+}
+
+impl<S, B, ResBody> Service<Request<B>> for XdsRoutingService<S, ResBody>
 where
-    S: Service<Request<B>, Error: Into<BoxError>> + Clone + Send + 'static,
-    B: Send + 'static,
+    S: Service<Request<B>, Response = Response<ResBody>, Error: Into<BoxError>>
+        + Clone
+        + Send
+        + 'static,
     S::Future: Send + 'static,
+    B: Send + 'static,
+    ResBody: Send + 'static,
 {
-    type Response = S::Response;
+    type Response = Response<ResBody>;
     type Error = BoxError;
     type Future = BoxFuture<Result<Self::Response, Self::Error>>;
 
@@ -206,11 +327,12 @@ where
         let interceptor = self.interceptor.clone();
         let authority = self.authority.clone();
         let mut inner_service = self.inner.clone();
+        let mut deadline = self.deadline.start(&request);
         Box::pin(async move {
             // Scoped so the config `Arc` is dropped before the inner call:
             // to avoid holding that config version for the life of a long-running stream.
             let route_decision = {
-                let config = router.acquire().get().await?;
+                let config = deadline.bound(router.acquire().get()).await?;
                 if let Some(interceptor) = interceptor.as_ref() {
                     interceptor.on_request(request.headers_mut(), &config.metadata);
                 }
@@ -221,24 +343,37 @@ where
                 };
                 router.route(&route_input, &config)?
             };
+            deadline.apply_route(&mut request, route_decision.max_stream_duration)?;
             request.extensions_mut().insert(route_decision);
-            inner_service.call(request).await.map_err(Into::into)
+            deadline.run(inner_service.call(request)).await
         })
     }
 }
 
 /// Tower layer for routing requests to the appropriate cluster.
-#[derive(Clone)]
 #[allow(dead_code)]
-pub(crate) struct XdsRoutingLayer {
+pub(crate) struct XdsRoutingLayer<ResBody> {
     router: Arc<dyn Router>,
     interceptor: Option<Arc<dyn PreRouteInterceptor>>,
     authority: Arc<str>,
+    deadline: DeadlinePolicy<ResBody>,
 }
 
-impl XdsRoutingLayer {
+// Not derived: that would needlessly require `ResBody: Clone`.
+impl<ResBody> Clone for XdsRoutingLayer<ResBody> {
+    fn clone(&self) -> Self {
+        Self {
+            router: self.router.clone(),
+            interceptor: self.interceptor.clone(),
+            authority: self.authority.clone(),
+            deadline: self.deadline,
+        }
+    }
+}
+
+impl<ResBody> XdsRoutingLayer<ResBody> {
     /// Creates a new `XdsRoutingLayer` with the given [`Router`], optional
-    /// pre-route interceptor, and authority.
+    /// pre-route interceptor, authority, and call deadline policy.
     ///
     /// `authority` is the routing key matched against `VirtualHost.domains`
     /// in RDS. It should be the endpoint portion of the xDS target.
@@ -247,17 +382,19 @@ impl XdsRoutingLayer {
         router: Arc<dyn Router>,
         interceptor: Option<Arc<dyn PreRouteInterceptor>>,
         authority: Arc<str>,
+        deadline: DeadlinePolicy<ResBody>,
     ) -> Self {
         Self {
             router,
             interceptor,
             authority,
+            deadline,
         }
     }
 }
 
-impl<S> Layer<S> for XdsRoutingLayer {
-    type Service = XdsRoutingService<S>;
+impl<S, ResBody> Layer<S> for XdsRoutingLayer<ResBody> {
+    type Service = XdsRoutingService<S, ResBody>;
 
     fn layer(&self, service: S) -> Self::Service {
         XdsRoutingService {
@@ -265,6 +402,7 @@ impl<S> Layer<S> for XdsRoutingLayer {
             router: self.router.clone(),
             interceptor: self.interceptor.clone(),
             authority: self.authority.clone(),
+            deadline: self.deadline,
         }
     }
 }
@@ -296,6 +434,9 @@ mod tests {
                 cluster: "test-cluster".to_string(),
                 request_hash: None,
                 retry_config: None,
+                max_stream_duration: None,
+                cluster_ref: None,
+                cluster_cds: None,
             })
         }
     }
@@ -319,11 +460,12 @@ mod tests {
                 },
                 action: RouteConfigAction::Cluster(cluster.into()),
                 retry_config: None,
+                max_stream_duration: None,
             }
         }
 
-        let cache = XdsCache::new();
-        cache.update_route_config(Arc::new(RouteConfigResource {
+        let cache = Arc::new(XdsCache::new());
+        cache.publish_route_config_for_test(Arc::new(RouteConfigResource {
             name: "rc".into(),
             virtual_hosts: vec![VirtualHostConfig {
                 name: "vh".into(),
@@ -337,7 +479,7 @@ mod tests {
             }],
             metadata: Default::default(),
         }));
-        let xds_router = XdsRouter::new(&cache);
+        let xds_router = XdsRouter::for_test(&cache);
         while xds_router.snapshot().is_none() {
             tokio::task::yield_now().await;
         }
@@ -355,7 +497,13 @@ mod tests {
                 Ok::<_, BoxError>(http::Response::new(()))
             }
         });
-        let svc = XdsRoutingLayer::new(router, None, Arc::from("greeter.svc:50051")).layer(inner);
+        let svc = XdsRoutingLayer::new(
+            router,
+            None,
+            Arc::from("greeter.svc:50051"),
+            DeadlinePolicy::headers_only(),
+        )
+        .layer(inner);
 
         // The URI a tonic-generated client produces.
         let req = Request::builder()
@@ -394,8 +542,8 @@ mod tests {
         }
 
         // Start with no route config at all.
-        let cache = XdsCache::new();
-        let xds_router = XdsRouter::new(&cache);
+        let cache = Arc::new(XdsCache::new());
+        let xds_router = XdsRouter::for_test(&cache);
         assert!(
             xds_router.snapshot().is_none(),
             "precondition: no config yet"
@@ -415,8 +563,13 @@ mod tests {
                 Ok::<_, BoxError>(http::Response::new(()))
             }
         });
-        let svc = XdsRoutingLayer::new(router, Some(Arc::new(MarkPartition)), Arc::from("svc"))
-            .layer(inner);
+        let svc = XdsRoutingLayer::new(
+            router,
+            Some(Arc::new(MarkPartition)),
+            Arc::from("svc"),
+            DeadlinePolicy::headers_only(),
+        )
+        .layer(inner);
 
         let call = tokio::spawn(svc.oneshot(Request::builder().uri("/pkg.S/M").body(()).unwrap()));
 
@@ -428,7 +581,7 @@ mod tests {
 
         let mut filter_metadata = std::collections::HashMap::new();
         filter_metadata.insert("partition".to_string(), bytes::Bytes::from_static(b"7"));
-        cache.update_route_config(Arc::new(RouteConfigResource {
+        cache.publish_route_config_for_test(Arc::new(RouteConfigResource {
             name: "rc".into(),
             virtual_hosts: vec![VirtualHostConfig {
                 name: "vh".into(),
@@ -442,6 +595,7 @@ mod tests {
                     },
                     action: RouteConfigAction::Cluster("c".into()),
                     retry_config: None,
+                    max_stream_duration: None,
                 }],
             }],
             metadata: RouteConfigMetadata::from_encoded(
@@ -480,6 +634,9 @@ mod tests {
                     cluster: "c".to_string(),
                     request_hash: None,
                     retry_config: None,
+                    max_stream_duration: None,
+                    cluster_ref: None,
+                    cluster_cds: None,
                 })
             }
         }
@@ -502,7 +659,13 @@ mod tests {
                 Ok::<_, BoxError>(http::Response::new(()))
             }
         });
-        let svc = XdsRoutingLayer::new(router, None, Arc::from("svc")).layer(inner);
+        let svc = XdsRoutingLayer::new(
+            router,
+            None,
+            Arc::from("svc"),
+            DeadlinePolicy::headers_only(),
+        )
+        .layer(inner);
 
         svc.oneshot(Request::builder().uri("/pkg.S/M").body(()).unwrap())
             .await
@@ -521,7 +684,12 @@ mod tests {
         let router: Arc<dyn Router> = Arc::new(CaptureAuthorityRouter {
             captured: captured.clone(),
         });
-        let layer = XdsRoutingLayer::new(router, None, Arc::from("greeter.svc:50051"));
+        let layer = XdsRoutingLayer::new(
+            router,
+            None,
+            Arc::from("greeter.svc:50051"),
+            DeadlinePolicy::headers_only(),
+        );
 
         let inner =
             service_fn(
@@ -585,6 +753,7 @@ mod tests {
                 },
                 action: RouteConfigAction::Cluster(cluster.into()),
                 retry_config: None,
+                max_stream_duration: None,
             }
         }
 
@@ -604,8 +773,8 @@ mod tests {
             typed_filter_metadata,
         });
 
-        let cache = XdsCache::new();
-        cache.update_route_config(Arc::new(RouteConfigResource {
+        let cache = Arc::new(XdsCache::new());
+        cache.publish_route_config_for_test(Arc::new(RouteConfigResource {
             name: "rc".into(),
             virtual_hosts: vec![VirtualHostConfig {
                 name: "vh".into(),
@@ -617,7 +786,7 @@ mod tests {
             }],
             metadata,
         }));
-        let router: Arc<dyn Router> = Arc::new(XdsRouter::new(&cache));
+        let router: Arc<dyn Router> = Arc::new(XdsRouter::for_test(&cache));
         tokio::task::yield_now().await;
 
         /// Reads the `hint` header, verifies metadata delivery, and injects the
@@ -659,7 +828,13 @@ mod tests {
         };
 
         let interceptor: Arc<dyn PreRouteInterceptor> = Arc::new(PartitionInterceptor);
-        let svc = XdsRoutingLayer::new(router, Some(interceptor), Arc::from("svc")).layer(terminal);
+        let svc = XdsRoutingLayer::new(
+            router,
+            Some(interceptor),
+            Arc::from("svc"),
+            DeadlinePolicy::headers_only(),
+        )
+        .layer(terminal);
 
         // hint "a" -> partition 1 -> cluster-p1
         let req = Request::builder().header("hint", "a").body(()).unwrap();

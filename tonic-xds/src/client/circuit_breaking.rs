@@ -22,14 +22,28 @@
  *
  */
 
-#![cfg_attr(not(test), allow(dead_code))]
+//! [gRFC A32] circuit breaking for xDS clusters.
+//!
+//! Every endpoint attempt reserves a slot from an in-flight counter shared
+//! process-wide by `{cluster, EDS service name}` and sized by the cluster's
+//! CDS `max_requests`. When no slot is free the attempt fails locally with
+//! `UNAVAILABLE` without reaching the endpoint; such drops are neither retried
+//! nor counted by outlier detection. The slot is held until the response body
+//! finishes, errors, or is dropped.
+//!
+//! [`CircuitBreakingMakeConnector`] applies this to gRPC channels at the
+//! per-cluster connector, so both load-balancer backends enforce it.
+//!
+//! [gRFC A32]: https://github.com/grpc/proposal/blob/master/A32-xds-circuit-breaking.md
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
@@ -38,11 +52,12 @@ use http::{Request, Response};
 use http_body::{Body, Frame};
 use pin_project_lite::pin_project;
 use tonic::body::Body as TonicBody;
-use tower::{BoxError, Layer, Service};
+use tower::load::Load;
+use tower::{BoxError, Service};
 
-use crate::client::route::RouteDecision;
+use crate::client::endpoint::{ClusterConfig, Connector, MakeConnector, XdsEndpoint};
 use crate::common::async_util::BoxFuture;
-use crate::xds::resource::circuit_breaking::CircuitBreakingConfig;
+use crate::xds::resource::circuit_breaking::{CircuitBreakingConfig, DEFAULT_MAX_REQUESTS};
 
 static GLOBAL_COUNTERS: OnceLock<Arc<ClusterRequestCounterState>> = OnceLock::new();
 
@@ -56,6 +71,7 @@ pub(crate) struct ClusterCircuitBreakerRegistry {
 struct ClusterCircuitBreakerRegistryInner {
     configs: DashMap<String, Arc<ClusterCircuitBreakerState>>,
     counters: ClusterRequestCounters,
+    default_max_requests: Option<u32>,
 }
 
 impl Drop for ClusterCircuitBreakerRegistryInner {
@@ -73,33 +89,37 @@ impl Drop for ClusterCircuitBreakerRegistryInner {
 
 impl ClusterCircuitBreakerRegistry {
     pub(crate) fn new() -> Self {
-        Self::with_counters(ClusterRequestCounters::global())
+        Self::with_default_max_requests(Some(DEFAULT_MAX_REQUESTS))
     }
 
-    fn with_counters(counters: ClusterRequestCounters) -> Self {
+    pub(crate) fn with_default_max_requests(default_max_requests: Option<u32>) -> Self {
+        Self::with_counters(ClusterRequestCounters::global(), default_max_requests)
+    }
+
+    fn with_counters(counters: ClusterRequestCounters, default_max_requests: Option<u32>) -> Self {
         Self {
             inner: Arc::new(ClusterCircuitBreakerRegistryInner {
                 configs: DashMap::new(),
                 counters,
+                default_max_requests,
             }),
         }
     }
 
     pub(crate) fn set_cluster_config(
         &self,
-        cluster: impl Into<String>,
-        eds_service_name: impl Into<String>,
+        cluster: &str,
+        eds_service_name: &str,
         config: CircuitBreakingConfig,
     ) {
-        let cluster = cluster.into();
-        let eds_service_name = eds_service_name.into();
-        let counter_key = CounterKey::new(cluster.as_str(), eds_service_name.as_str());
+        let max_requests = config.max_requests.or(self.inner.default_max_requests);
+        let counter_key = CounterKey::new(cluster, eds_service_name);
         let counter = self.inner.counters.counter(&counter_key);
-        let state = self.ensure_state(&cluster);
+        let state = self.ensure_state(cluster);
         self.update_state_config(
             &state,
             CircuitBreakerRuntimeConfig {
-                max_requests: config.max_requests,
+                max_requests,
                 counter_key,
                 counter,
             },
@@ -155,6 +175,7 @@ impl ClusterCircuitBreakerRegistry {
         }
     }
 
+    #[cfg(test)]
     fn clear_state(&self, state: &ClusterCircuitBreakerState) {
         let _update_guard = state
             .update_lock
@@ -172,12 +193,13 @@ impl ClusterCircuitBreakerRegistry {
         self.inner.counters.cleanup_if_unused(&counter_key);
     }
 
+    #[cfg(test)]
     fn acquire(&self, cluster: &str) -> Result<Option<CircuitBreakerPermit>, CircuitBreakerLimit> {
         self.cluster_breaker(cluster).acquire()
     }
 
     #[cfg(test)]
-    fn in_flight(&self, cluster: &str) -> u32 {
+    fn in_flight(&self, cluster: &str) -> u64 {
         let breaker = self.cluster_breaker(cluster);
         breaker
             .state
@@ -206,7 +228,12 @@ impl ClusterCircuitBreakerRegistry {
 
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Self {
-        Self::with_counters(ClusterRequestCounters::isolated())
+        Self::new_for_test_with_default(Some(DEFAULT_MAX_REQUESTS))
+    }
+
+    #[cfg(test)]
+    fn new_for_test_with_default(default_max_requests: Option<u32>) -> Self {
+        Self::with_counters(ClusterRequestCounters::isolated(), default_max_requests)
     }
 }
 
@@ -223,7 +250,7 @@ struct CircuitBreakerLimit {
 
 #[derive(Clone, Debug)]
 struct CircuitBreakerRuntimeConfig {
-    max_requests: u32,
+    max_requests: Option<u32>,
     counter_key: CounterKey,
     counter: Arc<InFlightCounter>,
 }
@@ -305,28 +332,21 @@ impl ClusterCircuitBreaker {
             return Ok(None);
         };
 
-        self.acquire_with_config(
-            config.counter_key.clone(),
-            config.counter.clone(),
-            config.max_requests,
-        )
-        .map(Some)
-    }
-
-    fn acquire_with_config(
-        &self,
-        counter_key: CounterKey,
-        counter: Arc<InFlightCounter>,
-        max_requests: u32,
-    ) -> Result<CircuitBreakerPermit, CircuitBreakerLimit> {
-        let limit = CircuitBreakerLimit { max_requests };
-        match self.counters.acquire(counter_key, counter, max_requests) {
-            Some(permit) => Ok(permit),
-            None => {
+        if let Some(max_requests) = config.max_requests {
+            if !config.counter.try_acquire(max_requests) {
+                let limit = CircuitBreakerLimit { max_requests };
+                self.counters.drop_config(config);
                 self.state.record_drop();
-                Err(limit)
+                return Err(limit);
             }
+        } else {
+            config.counter.acquire_unbounded();
         }
+
+        Ok(Some(CircuitBreakerPermit {
+            config: Some(config),
+            counters: self.counters.clone(),
+        }))
     }
 }
 
@@ -356,25 +376,21 @@ impl ClusterRequestCounters {
         }
     }
 
-    fn acquire(
-        &self,
-        counter_key: CounterKey,
-        counter: Arc<InFlightCounter>,
-        limit: u32,
-    ) -> Option<CircuitBreakerPermit> {
-        if counter.try_acquire(limit) {
-            Some(CircuitBreakerPermit {
-                counter: Some(counter),
-                counter_key,
-                counters: self.clone(),
-            })
-        } else {
-            let should_cleanup = counter.is_unused();
-            drop(counter);
-            if should_cleanup {
-                self.cleanup_if_unused(&counter_key);
-            }
-            None
+    /// Drops a reference to `config`. Dropping the last one also removes its
+    /// counter if no request or other config still uses it.
+    fn drop_config(&self, config: Arc<CircuitBreakerRuntimeConfig>) {
+        let Some(CircuitBreakerRuntimeConfig {
+            counter_key,
+            counter,
+            ..
+        }) = Arc::into_inner(config)
+        else {
+            return;
+        };
+        let should_cleanup = counter.is_unused();
+        drop(counter);
+        if should_cleanup {
+            self.cleanup_if_unused(&counter_key);
         }
     }
 
@@ -393,7 +409,7 @@ impl ClusterRequestCounters {
     }
 
     #[cfg(test)]
-    fn in_flight(&self, counter_key: &CounterKey) -> u32 {
+    fn in_flight(&self, counter_key: &CounterKey) -> u64 {
         self.inner
             .counters
             .get(counter_key)
@@ -409,7 +425,7 @@ impl ClusterRequestCounters {
 
 #[derive(Debug, Default)]
 struct InFlightCounter {
-    in_flight: AtomicU32,
+    in_flight: AtomicU64,
     active_refs: AtomicUsize,
 }
 
@@ -419,6 +435,8 @@ impl InFlightCounter {
     }
 
     fn deactivate(&self) {
+        // TODO: Switch to `try_update` and remove this allow once MSRV >= 1.95.
+        #[allow(deprecated)]
         let result = self
             .active_refs
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -430,7 +448,12 @@ impl InFlightCounter {
         );
     }
 
+    fn acquire_unbounded(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn try_acquire(&self, limit: u32) -> bool {
+        let limit = u64::from(limit);
         loop {
             let current = self.in_flight.load(Ordering::Acquire);
             if current >= limit {
@@ -447,7 +470,7 @@ impl InFlightCounter {
         }
     }
 
-    fn in_flight(&self) -> u32 {
+    fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::Acquire)
     }
 
@@ -466,152 +489,185 @@ impl InFlightCounter {
 
 #[derive(Debug)]
 struct CircuitBreakerPermit {
-    counter: Option<Arc<InFlightCounter>>,
-    counter_key: CounterKey,
+    /// The config the slot was taken under. Holding it keeps the counter and
+    /// its key without cloning them on every call.
+    config: Option<Arc<CircuitBreakerRuntimeConfig>>,
     counters: ClusterRequestCounters,
 }
 
 impl Drop for CircuitBreakerPermit {
     fn drop(&mut self) {
-        if let Some(counter) = self.counter.take() {
-            counter.release();
-            let should_cleanup = counter.is_unused();
-            drop(counter);
-            if should_cleanup {
-                self.counters.cleanup_if_unused(&self.counter_key);
-            }
+        if let Some(config) = self.config.take() {
+            config.counter.release();
+            self.counters.drop_config(config);
         }
     }
 }
 
-/// Tower layer that enforces A32 max in-flight requests per xDS cluster.
+/// A [`MakeConnector`] whose endpoints enforce their cluster's A32 limit.
 ///
-/// This layer must wrap the ready per-cluster dispatch service inside retries so
-/// each admitted call represents one upstream attempt rather than queued work.
-#[derive(Clone)]
-pub(crate) struct CircuitBreakingLayer {
+/// Every connector built for a cluster wraps its endpoints in a
+/// [`CircuitBreakingEndpointService`] bound to the cluster's shared breaker.
+/// An accepted CDS update refreshes the limit before its connector is
+/// published, so endpoints connected under an earlier update pick up the new
+/// limit too; a rejected update changes neither.
+///
+/// gRPC-only: the permit is held by the [`TonicBody`] response body, which a
+/// transport-generic response type cannot carry.
+pub(crate) struct CircuitBreakingMakeConnector<MC> {
+    inner: MC,
     circuit_breakers: ClusterCircuitBreakerRegistry,
-    breaker_cache: Arc<DashMap<String, Arc<ClusterCircuitBreaker>>>,
 }
 
-impl CircuitBreakingLayer {
-    pub(crate) fn new(circuit_breakers: ClusterCircuitBreakerRegistry) -> Self {
+impl<MC> CircuitBreakingMakeConnector<MC> {
+    pub(crate) fn new(inner: MC, circuit_breakers: ClusterCircuitBreakerRegistry) -> Self {
         Self {
+            inner,
             circuit_breakers,
-            breaker_cache: Arc::new(DashMap::new()),
         }
     }
 }
 
-impl fmt::Debug for CircuitBreakingLayer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CircuitBreakingLayer")
-            .field("circuit_breakers", &self.circuit_breakers)
-            .field("cached_clusters", &self.breaker_cache.len())
-            .finish()
+impl<MC: MakeConnector> MakeConnector for CircuitBreakingMakeConnector<MC> {
+    type Service = CircuitBreakingEndpointService<MC::Service>;
+
+    fn make_connector(
+        &self,
+        cluster: ClusterConfig<'_>,
+    ) -> Result<Arc<dyn Connector<Service = Self::Service> + Send + Sync>, BoxError> {
+        let cluster_name = cluster.name();
+        let eds_service_name = cluster.eds_service_name;
+        let config = cluster.circuit_breaking;
+        let inner = self.inner.make_connector(cluster)?;
+        self.circuit_breakers
+            .set_cluster_config(cluster_name, eds_service_name, config);
+        Ok(Arc::new(CircuitBreakingConnector {
+            inner,
+            breaker: self.circuit_breakers.cluster_breaker(cluster_name),
+        }))
     }
 }
 
-impl<S> Layer<S> for CircuitBreakingLayer {
-    type Service = CircuitBreakingService<S>;
+struct CircuitBreakingConnector<S> {
+    inner: Arc<dyn Connector<Service = S> + Send + Sync>,
+    breaker: Arc<ClusterCircuitBreaker>,
+}
 
-    fn layer(&self, service: S) -> Self::Service {
-        CircuitBreakingService {
-            inner: service,
-            circuit_breakers: self.circuit_breakers.clone(),
-            breaker_cache: self.breaker_cache.clone(),
-        }
+impl<S: Send + 'static> Connector for CircuitBreakingConnector<S> {
+    type Service = CircuitBreakingEndpointService<S>;
+
+    fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
+        let connecting = self.inner.connect(endpoint);
+        let breaker = self.breaker.clone();
+        Box::pin(async move { CircuitBreakingEndpointService::new(connecting.await, breaker) })
     }
 }
 
+/// An endpoint service that reserves a slot from its cluster's breaker for
+/// every call.
+///
+/// The slot is taken when the call starts, after the load balancer has picked
+/// this endpoint and found it ready, so it covers one endpoint attempt rather
+/// than time spent queued or backed off between retries.
 #[derive(Clone)]
-pub(crate) struct CircuitBreakingService<S> {
+pub(crate) struct CircuitBreakingEndpointService<S> {
     inner: S,
-    circuit_breakers: ClusterCircuitBreakerRegistry,
-    breaker_cache: Arc<DashMap<String, Arc<ClusterCircuitBreaker>>>,
+    breaker: Arc<ClusterCircuitBreaker>,
 }
 
-impl<S: fmt::Debug> fmt::Debug for CircuitBreakingService<S> {
+impl<S> CircuitBreakingEndpointService<S> {
+    fn new(inner: S, breaker: Arc<ClusterCircuitBreaker>) -> Self {
+        Self { inner, breaker }
+    }
+}
+
+impl<S: fmt::Debug> fmt::Debug for CircuitBreakingEndpointService<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CircuitBreakingService")
+        f.debug_struct("CircuitBreakingEndpointService")
             .field("inner", &self.inner)
-            .field("circuit_breakers", &self.circuit_breakers)
-            .field("cached_clusters", &self.breaker_cache.len())
+            .field("breaker", &self.breaker)
             .finish()
     }
 }
 
-impl<S> CircuitBreakingService<S> {
-    fn breaker_for_cluster(&self, cluster: &str) -> Arc<ClusterCircuitBreaker> {
-        if let Some(breaker) = self.breaker_cache.get(cluster) {
-            return breaker.clone();
-        }
-
-        self.breaker_cache
-            .entry(cluster.to_string())
-            .or_insert_with(|| self.circuit_breakers.cluster_breaker(cluster))
-            .clone()
-    }
-}
-
-impl<S, B> Service<Request<B>> for CircuitBreakingService<S>
+impl<S, B> Service<Request<B>> for CircuitBreakingEndpointService<S>
 where
-    S: Service<Request<B>, Response = Response<TonicBody>, Error: Into<BoxError>>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
-    B: Send + 'static,
+    S: Service<Request<B>, Response = Response<TonicBody>, Error: Into<BoxError>>,
 {
     type Response = Response<TonicBody>;
     type Error = BoxError;
-    type Future = BoxFuture<Result<Self::Response, Self::Error>>;
+    type Future = ResponseFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
-        let Some(cluster) = request
-            .extensions()
-            .get::<RouteDecision>()
-            .map(|route_decision| route_decision.cluster.as_str())
-        else {
-            return Box::pin(async {
-                Ok(status_response(tonic::Status::internal(
-                    CircuitBreakingError::NoRoutingDecision.to_string(),
-                )))
-            });
-        };
-
-        let breaker = self.breaker_for_cluster(cluster);
-        let permit = match breaker.acquire() {
-            Ok(permit) => permit,
-            Err(limit) => {
-                return Box::pin(std::future::ready(Ok(limit_exceeded_response(
-                    &breaker.cluster,
-                    limit,
-                ))));
-            }
-        };
-        let clone = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, clone);
-        Box::pin(async move {
-            let response = inner.call(request).await.map_err(Into::into)?;
-            match permit {
-                Some(permit) => {
-                    Ok(response.map(|body| TonicBody::new(PermitBody::new(body, permit))))
-                }
-                None => Ok(response),
-            }
-        })
+        match self.breaker.acquire() {
+            Ok(permit) => ResponseFuture::Called {
+                response: self.inner.call(request),
+                permit,
+            },
+            Err(limit) => ResponseFuture::Dropped {
+                response: Some(limit_exceeded_response(&self.breaker.cluster, limit)),
+            },
+        }
     }
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
-enum CircuitBreakingError {
-    #[error("No routing decision extension from the routing layer available")]
-    NoRoutingDecision,
+pin_project! {
+    /// The response future of a [`CircuitBreakingEndpointService`].
+    #[project = ResponseFutureProj]
+    pub(crate) enum ResponseFuture<F> {
+        /// The call reached the endpoint, holding a slot if its cluster has an
+        /// active counter.
+        Called {
+            #[pin]
+            response: F,
+            permit: Option<CircuitBreakerPermit>,
+        },
+        /// The call was dropped by the circuit breaker.
+        Dropped {
+            response: Option<Response<TonicBody>>,
+        },
+    }
+}
+
+impl<F, E> Future for ResponseFuture<F>
+where
+    F: Future<Output = Result<Response<TonicBody>, E>>,
+    E: Into<BoxError>,
+{
+    type Output = Result<Response<TonicBody>, BoxError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            ResponseFutureProj::Called { response, permit } => {
+                let result = ready!(response.poll(cx));
+                // Taken before the error check, so a failed call frees its slot
+                // as soon as it completes.
+                let permit = permit.take();
+                let response = result.map_err(Into::into)?;
+                Poll::Ready(Ok(match permit {
+                    Some(permit) => {
+                        response.map(|body| TonicBody::new(PermitBody::new(body, permit)))
+                    }
+                    None => response,
+                }))
+            }
+            ResponseFutureProj::Dropped { response } => Poll::Ready(Ok(response
+                .take()
+                .expect("ResponseFuture polled after completion"))),
+        }
+    }
+}
+
+impl<S: Load> Load for CircuitBreakingEndpointService<S> {
+    type Metric = S::Metric;
+
+    fn load(&self) -> Self::Metric {
+        self.inner.load()
+    }
 }
 
 /// Marks responses rejected by the local circuit breaker before reaching an endpoint.
@@ -619,7 +675,7 @@ enum CircuitBreakingError {
 /// The retry layer uses this extension to distinguish local `UNAVAILABLE` drops
 /// from retryable responses returned by an upstream service.
 #[derive(Clone, Copy, Debug)]
-struct LocalCircuitBreakerDrop;
+pub(crate) struct LocalCircuitBreakerDrop;
 
 pub(crate) fn is_local_circuit_breaker_drop<B>(response: &Response<B>) -> bool {
     response
@@ -713,10 +769,10 @@ mod tests {
     use http::{HeaderMap, Request, Response};
     use http_body::{Body, Frame};
     use tonic::Code;
-    use tower::Layer;
     use tower::ServiceExt;
     use tower::service_fn;
 
+    use crate::client::endpoint::EndpointAddress;
     use crate::client::retry::{
         GrpcRetryClassifier, RetryBackoffConfig, RetryConfig, RetryLayer, RetryPolicy,
     };
@@ -727,13 +783,14 @@ mod tests {
     const EDS_SERVICE_NAME: &str = "eds-service-a";
 
     fn request() -> Request<TonicBody> {
-        let mut request = Request::new(TonicBody::empty());
-        request.extensions_mut().insert(RouteDecision {
-            cluster: CLUSTER.to_string(),
-            request_hash: None,
-            retry_config: None,
-        });
-        request
+        Request::new(TonicBody::empty())
+    }
+
+    fn endpoint<S>(
+        breakers: &ClusterCircuitBreakerRegistry,
+        service: S,
+    ) -> CircuitBreakingEndpointService<S> {
+        CircuitBreakingEndpointService::new(service, breakers.cluster_breaker(CLUSTER))
     }
 
     fn configured_breakers(max_requests: u32) -> ClusterCircuitBreakerRegistry {
@@ -741,7 +798,9 @@ mod tests {
         breakers.set_cluster_config(
             CLUSTER,
             EDS_SERVICE_NAME,
-            CircuitBreakingConfig { max_requests },
+            CircuitBreakingConfig {
+                max_requests: Some(max_requests),
+            },
         );
         breakers
     }
@@ -755,7 +814,7 @@ mod tests {
             call_counter.fetch_add(1, Ordering::SeqCst);
             async { Ok::<_, BoxError>(Response::new(TonicBody::new(PendingBody))) }
         });
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
         let first = service
             .ready()
@@ -801,7 +860,7 @@ mod tests {
             call_counter.fetch_add(1, Ordering::SeqCst);
             async { Ok::<_, BoxError>(Response::new(TonicBody::new(PendingBody))) }
         });
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
         let first = service
             .ready()
@@ -822,7 +881,9 @@ mod tests {
         breakers.set_cluster_config(
             CLUSTER,
             EDS_SERVICE_NAME,
-            CircuitBreakingConfig { max_requests: 1 },
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
         );
 
         let third = service
@@ -876,7 +937,7 @@ mod tests {
                 state: BodyState::Data,
             })))
         });
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
         let response = service
             .ready()
@@ -903,7 +964,7 @@ mod tests {
         let service = service_fn(|_request: Request<TonicBody>| async {
             Ok::<_, BoxError>(Response::new(TonicBody::new(ErrorBody { emitted: false })))
         });
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
         let response = service
             .ready()
@@ -926,10 +987,10 @@ mod tests {
         let service = service_fn(|_request: Request<TonicBody>| async {
             std::future::pending::<Result<Response<TonicBody>, BoxError>>().await
         });
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
-        let mut future = service.ready().await.unwrap().call(request());
-        std::future::poll_fn(|cx| match Future::poll(Pin::new(&mut future), cx) {
+        let mut future = Box::pin(service.ready().await.unwrap().call(request()));
+        std::future::poll_fn(|cx| match Future::poll(future.as_mut(), cx) {
             Poll::Pending => Poll::Ready(()),
             Poll::Ready(_) => panic!("inner service should remain pending"),
         })
@@ -941,26 +1002,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_missing_route_decision_as_grpc_status() {
-        let service = service_fn(|_request: Request<TonicBody>| async {
-            Ok::<_, BoxError>(Response::new(TonicBody::empty()))
-        });
-        let mut service =
-            CircuitBreakingLayer::new(ClusterCircuitBreakerRegistry::new_for_test()).layer(service);
-
-        let response = service
-            .ready()
-            .await
-            .unwrap()
-            .call(Request::new(TonicBody::empty()))
-            .await
-            .unwrap();
-        let status = tonic::Status::from_header_map(response.headers()).unwrap();
-        assert_eq!(status.code(), Code::Internal);
-        assert!(status.message().contains("No routing decision"));
-    }
-
-    #[tokio::test]
     async fn oneshot_honors_config_after_consuming_service() {
         let calls = Arc::new(AtomicU32::new(0));
         let call_counter = calls.clone();
@@ -968,7 +1009,8 @@ mod tests {
             call_counter.fetch_add(1, Ordering::SeqCst);
             async { Ok::<_, BoxError>(Response::new(TonicBody::empty())) }
         });
-        let service = CircuitBreakingLayer::new(configured_breakers(0)).layer(service);
+        let breakers = configured_breakers(0);
+        let service = endpoint(&breakers, service);
 
         let response = service.oneshot(request()).await.unwrap();
         let status = tonic::Status::from_header_map(response.headers()).unwrap();
@@ -998,8 +1040,7 @@ mod tests {
         );
         let mut service = tower::ServiceBuilder::new()
             .layer(RetryLayer::new(policy.into_shared()))
-            .layer(CircuitBreakingLayer::new(breakers.clone()))
-            .service(service);
+            .service(endpoint(&breakers, service));
 
         let response = service
             .ready()
@@ -1018,17 +1059,27 @@ mod tests {
     #[test]
     fn shared_counters_enforce_process_limit_with_per_channel_drop_counts() {
         let counters = ClusterRequestCounters::isolated();
-        let first_breakers = ClusterCircuitBreakerRegistry::with_counters(counters.clone());
-        let second_breakers = ClusterCircuitBreakerRegistry::with_counters(counters.clone());
+        let first_breakers = ClusterCircuitBreakerRegistry::with_counters(
+            counters.clone(),
+            Some(DEFAULT_MAX_REQUESTS),
+        );
+        let second_breakers = ClusterCircuitBreakerRegistry::with_counters(
+            counters.clone(),
+            Some(DEFAULT_MAX_REQUESTS),
+        );
         first_breakers.set_cluster_config(
             CLUSTER,
             EDS_SERVICE_NAME,
-            CircuitBreakingConfig { max_requests: 1 },
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
         );
         second_breakers.set_cluster_config(
             CLUSTER,
             EDS_SERVICE_NAME,
-            CircuitBreakingConfig { max_requests: 1 },
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
         );
 
         let first = first_breakers.acquire(CLUSTER).unwrap().unwrap();
@@ -1060,11 +1111,23 @@ mod tests {
     #[test]
     fn eds_service_name_change_uses_independent_counter() {
         let breakers = ClusterCircuitBreakerRegistry::new_for_test();
-        breakers.set_cluster_config(CLUSTER, "eds-a", CircuitBreakingConfig { max_requests: 1 });
+        breakers.set_cluster_config(
+            CLUSTER,
+            "eds-a",
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
+        );
         let first = breakers.acquire(CLUSTER).unwrap().unwrap();
         assert_eq!(breakers.in_flight(CLUSTER), 1);
 
-        breakers.set_cluster_config(CLUSTER, "eds-b", CircuitBreakingConfig { max_requests: 1 });
+        breakers.set_cluster_config(
+            CLUSTER,
+            "eds-b",
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
+        );
         assert_eq!(breakers.in_flight(CLUSTER), 0);
         let second = breakers.acquire(CLUSTER).unwrap().unwrap();
         assert_eq!(breakers.in_flight(CLUSTER), 1);
@@ -1079,11 +1142,26 @@ mod tests {
     #[test]
     fn idle_eds_service_name_change_cleans_up_previous_counter() {
         let counters = ClusterRequestCounters::isolated();
-        let breakers = ClusterCircuitBreakerRegistry::with_counters(counters.clone());
-        breakers.set_cluster_config(CLUSTER, "eds-a", CircuitBreakingConfig { max_requests: 1 });
+        let breakers = ClusterCircuitBreakerRegistry::with_counters(
+            counters.clone(),
+            Some(DEFAULT_MAX_REQUESTS),
+        );
+        breakers.set_cluster_config(
+            CLUSTER,
+            "eds-a",
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
+        );
         assert_eq!(counters.counter_count(), 1);
 
-        breakers.set_cluster_config(CLUSTER, "eds-b", CircuitBreakingConfig { max_requests: 1 });
+        breakers.set_cluster_config(
+            CLUSTER,
+            "eds-b",
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
+        );
         assert_eq!(counters.counter_count(), 1);
 
         drop(breakers);
@@ -1112,7 +1190,7 @@ mod tests {
             call_counter.fetch_add(1, Ordering::SeqCst);
             async { Ok::<_, BoxError>(Response::new(TonicBody::empty())) }
         });
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
         let first = service
             .ready()
@@ -1137,7 +1215,9 @@ mod tests {
         breakers.set_cluster_config(
             CLUSTER,
             EDS_SERVICE_NAME,
-            CircuitBreakingConfig { max_requests: 0 },
+            CircuitBreakingConfig {
+                max_requests: Some(0),
+            },
         );
         let third = service
             .ready()
@@ -1154,11 +1234,16 @@ mod tests {
     #[test]
     fn dropping_breakers_releases_config_counter_ref() {
         let counters = ClusterRequestCounters::isolated();
-        let breakers = ClusterCircuitBreakerRegistry::with_counters(counters.clone());
+        let breakers = ClusterCircuitBreakerRegistry::with_counters(
+            counters.clone(),
+            Some(DEFAULT_MAX_REQUESTS),
+        );
         breakers.set_cluster_config(
             CLUSTER,
             EDS_SERVICE_NAME,
-            CircuitBreakingConfig { max_requests: 1 },
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
         );
         let permit = breakers.acquire(CLUSTER).unwrap().unwrap();
         drop(permit);
@@ -1166,6 +1251,99 @@ mod tests {
 
         drop(breakers);
 
+        assert_eq!(counters.counter_count(), 0);
+    }
+
+    #[test]
+    fn default_max_requests_applies_when_cds_omits_circuit_breakers() {
+        let counters = ClusterRequestCounters::isolated();
+        let breakers = ClusterCircuitBreakerRegistry::with_counters(counters.clone(), Some(1));
+        breakers.set_cluster_config(CLUSTER, EDS_SERVICE_NAME, CircuitBreakingConfig::default());
+
+        let permit = breakers.acquire(CLUSTER).unwrap().unwrap();
+        assert_eq!(breakers.acquire(CLUSTER).unwrap_err().max_requests, 1);
+        drop(permit);
+        assert!(breakers.acquire(CLUSTER).unwrap().is_some());
+    }
+
+    #[test]
+    fn disabling_default_max_requests_counts_in_flight_until_cds_sets_limit() {
+        let counters = ClusterRequestCounters::isolated();
+        let breakers = ClusterCircuitBreakerRegistry::with_counters(counters.clone(), None);
+        breakers.set_cluster_config(CLUSTER, EDS_SERVICE_NAME, CircuitBreakingConfig::default());
+
+        let first = breakers.acquire(CLUSTER).unwrap().unwrap();
+        let second = breakers.acquire(CLUSTER).unwrap().unwrap();
+        assert_eq!(breakers.in_flight(CLUSTER), 2);
+        assert_eq!(counters.counter_count(), 1);
+
+        // Live CDS update adding max_requests observes requests that started while unlimited.
+        breakers.set_cluster_config(
+            CLUSTER,
+            EDS_SERVICE_NAME,
+            CircuitBreakingConfig {
+                max_requests: Some(1),
+            },
+        );
+        assert_eq!(breakers.acquire(CLUSTER).unwrap_err().max_requests, 1);
+
+        drop(first);
+        assert_eq!(breakers.in_flight(CLUSTER), 1);
+        assert_eq!(breakers.acquire(CLUSTER).unwrap_err().max_requests, 1);
+
+        // Subsequent CDS update omitting circuit_breakers lifts the cap without losing count.
+        breakers.set_cluster_config(CLUSTER, EDS_SERVICE_NAME, CircuitBreakingConfig::default());
+        let third = breakers.acquire(CLUSTER).unwrap().unwrap();
+        assert_eq!(breakers.in_flight(CLUSTER), 2);
+
+        drop(second);
+        drop(third);
+        assert_eq!(breakers.in_flight(CLUSTER), 0);
+        drop(breakers);
+        assert_eq!(counters.counter_count(), 0);
+    }
+
+    #[test]
+    fn disabled_default_max_requests_counts_toward_shared_process_counter() {
+        let counters = ClusterRequestCounters::isolated();
+        let unlimited_breakers =
+            ClusterCircuitBreakerRegistry::with_counters(counters.clone(), None);
+        let fallback_breakers =
+            ClusterCircuitBreakerRegistry::with_counters(counters.clone(), Some(1));
+        unlimited_breakers.set_cluster_config(
+            CLUSTER,
+            EDS_SERVICE_NAME,
+            CircuitBreakingConfig::default(),
+        );
+        fallback_breakers.set_cluster_config(
+            CLUSTER,
+            EDS_SERVICE_NAME,
+            CircuitBreakingConfig::default(),
+        );
+
+        let first = unlimited_breakers.acquire(CLUSTER).unwrap().unwrap();
+        let second = unlimited_breakers.acquire(CLUSTER).unwrap().unwrap();
+        assert_eq!(fallback_breakers.in_flight(CLUSTER), 2);
+        assert_eq!(
+            fallback_breakers.acquire(CLUSTER).unwrap_err().max_requests,
+            1
+        );
+        assert_eq!(unlimited_breakers.dropped_requests(CLUSTER), 0);
+        assert_eq!(fallback_breakers.dropped_requests(CLUSTER), 1);
+
+        drop(first);
+        assert_eq!(
+            fallback_breakers.acquire(CLUSTER).unwrap_err().max_requests,
+            1
+        );
+
+        drop(second);
+        let third = fallback_breakers.acquire(CLUSTER).unwrap().unwrap();
+        assert_eq!(unlimited_breakers.in_flight(CLUSTER), 1);
+
+        drop(third);
+        drop(unlimited_breakers);
+        drop(fallback_breakers);
         assert_eq!(counters.counter_count(), 0);
     }
 
@@ -1204,7 +1382,7 @@ mod tests {
             ready_budget: Arc::new(AtomicU32::new(0)),
             calls: calls.clone(),
         };
-        let mut service = CircuitBreakingLayer::new(breakers.clone()).layer(service);
+        let mut service = endpoint(&breakers, service);
 
         let mut ready = Box::pin(service.ready());
         std::future::poll_fn(|cx| match ready.as_mut().poll(cx) {
@@ -1215,6 +1393,123 @@ mod tests {
 
         assert_eq!(breakers.in_flight(CLUSTER), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Every CDS update that yields a connector refreshes the cluster's limit,
+    /// including for endpoints connected before it; a rejected one does not.
+    #[tokio::test]
+    async fn accepted_cds_updates_set_the_limit_for_connected_endpoints() {
+        let make = CircuitBreakingMakeConnector::new(
+            TestMakeConnector::default(),
+            ClusterCircuitBreakerRegistry::new_for_test(),
+        );
+        let connector = make_connector(&make, 1).unwrap();
+        let mut endpoint = connector
+            .connect(&EndpointAddress::new("10.0.0.1", 8080).into())
+            .await;
+        let mut call = async || {
+            endpoint
+                .ready()
+                .await
+                .unwrap()
+                .call(request())
+                .await
+                .unwrap()
+        };
+
+        let first = call().await;
+        assert!(tonic::Status::from_header_map(first.headers()).is_none());
+        assert!(is_local_circuit_breaker_drop(&call().await));
+
+        make.inner.reject.store(true, Ordering::SeqCst);
+        assert!(make_connector(&make, 2).is_err());
+        assert!(is_local_circuit_breaker_drop(&call().await));
+
+        make.inner.reject.store(false, Ordering::SeqCst);
+        make_connector(&make, 2).unwrap();
+        let second = call().await;
+        assert!(tonic::Status::from_header_map(second.headers()).is_none());
+    }
+
+    fn make_connector(
+        make: &CircuitBreakingMakeConnector<TestMakeConnector>,
+        max_requests: u32,
+    ) -> Result<
+        Arc<dyn Connector<Service = CircuitBreakingEndpointService<PendingEndpoint>> + Send + Sync>,
+        BoxError,
+    > {
+        use crate::xds::resource::cluster::{ClusterResource, LbPolicy};
+
+        let cluster = ClusterResource {
+            name: CLUSTER.to_string(),
+            eds_service_name: None,
+            lb_policy: LbPolicy::RoundRobin,
+            security: None,
+            circuit_breaking: CircuitBreakingConfig {
+                max_requests: Some(max_requests),
+            },
+            outlier_detection: Default::default(),
+        };
+        #[cfg(feature = "_tls-any")]
+        let registry = crate::xds::cert_provider::CertProviderRegistry::from_bootstrap(
+            &Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        make.make_connector(ClusterConfig::from_resource(
+            &cluster,
+            #[cfg(feature = "_tls-any")]
+            &registry,
+        ))
+    }
+
+    /// Builds connectors to [`PendingEndpoint`]s, or rejects the update while
+    /// `reject` is set.
+    #[derive(Default)]
+    struct TestMakeConnector {
+        reject: std::sync::atomic::AtomicBool,
+    }
+
+    impl MakeConnector for TestMakeConnector {
+        type Service = PendingEndpoint;
+
+        fn make_connector(
+            &self,
+            _cluster: ClusterConfig<'_>,
+        ) -> Result<Arc<dyn Connector<Service = PendingEndpoint> + Send + Sync>, BoxError> {
+            if self.reject.load(Ordering::SeqCst) {
+                return Err("rejected".into());
+            }
+            Ok(Arc::new(PendingConnector))
+        }
+    }
+
+    struct PendingConnector;
+
+    impl Connector for PendingConnector {
+        type Service = PendingEndpoint;
+
+        fn connect(&self, _endpoint: &XdsEndpoint) -> BoxFuture<PendingEndpoint> {
+            Box::pin(async { PendingEndpoint })
+        }
+    }
+
+    /// An endpoint whose responses stay in flight until dropped.
+    #[derive(Clone)]
+    struct PendingEndpoint;
+
+    impl Service<Request<TonicBody>> for PendingEndpoint {
+        type Response = Response<TonicBody>;
+        type Error = BoxError;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: Request<TonicBody>) -> Self::Future {
+            std::future::ready(Ok(Response::new(TonicBody::new(PendingBody))))
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -1228,6 +1523,8 @@ mod tests {
         type Error = BoxError;
         type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
 
+        // TODO: Switch to `try_update` and remove this allow once MSRV >= 1.95.
+        #[allow(deprecated)]
         fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             if self
                 .ready_budget

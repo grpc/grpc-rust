@@ -826,7 +826,7 @@ mod test {
     use crate::client::load_balancing::test_utils::TestChannelController;
     use crate::client::load_balancing::test_utils::TestEnv;
     use crate::client::load_balancing::test_utils::TestEvent;
-    use crate::rt::default_runtime;
+    use crate::rt::test_runtime;
 
     // A ChannelController wrapper that delegates to TestChannelController,
     // overriding the initial SubchannelState returned by new_subchannel for
@@ -886,7 +886,7 @@ mod test {
         let mut env = TestEnv::new(|work_scheduler| {
             PickFirstBuilder {}.build(LbPolicyOptions {
                 work_scheduler,
-                runtime: default_runtime(),
+                runtime: test_runtime(),
             })
         });
 

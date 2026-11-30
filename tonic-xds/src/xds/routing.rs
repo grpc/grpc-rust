@@ -81,10 +81,10 @@ enum RouterState {
 ///
 /// The watch task also owns a client and CDS/EDS watch senders for each healthy
 /// cluster the route config references (see [`ClusterSet`]). Each
-/// [`RouteDecision`] carries its cluster's client, or the [`ClusterError`] for
-/// the LB stage to fail the attempt with, along with, for a pre-LB interceptor,
-/// the cluster's CDS resource when that resolved. Requests arriving while
-/// top-level LDS/RDS has failed fail immediately with `UNAVAILABLE`.
+/// [`RouteDecision`] carries its cluster's client (or [`ClusterError`] for the
+/// LB stage to fail the attempt with) and its resolved CDS resource. Requests
+/// arriving while top-level LDS/RDS has failed fail immediately with
+/// `UNAVAILABLE`.
 ///
 /// The first RPC blocks (up to `ready_timeout`, defaulting to
 /// [`DEFAULT_READY_TIMEOUT`], or without an internal timeout when `None`) until
@@ -104,18 +104,15 @@ impl XdsRouter {
     /// [`ClusterWatches`] to build a client for each healthy cluster the route
     /// config references. `retry_factory` compiles per-route retry policies,
     /// letting a non-gRPC transport interpret `retry_on` for that transport.
-    /// `carry_cds` has each [`RouteDecision`] carry its cluster's CDS resource,
-    /// for a pre-LB interceptor.
     ///
     /// Spawns a background task that reconciles cluster feeds on every snapshot
-    /// and rebuilds the local [`RoutingSnapshot`] whenever the route config or
-    /// cluster outcomes change, or, with `carry_cds`, a cluster's CDS resource
-    /// does. The task is aborted when this router is dropped.
+    /// and rebuilds the local [`RoutingSnapshot`] whenever the route config,
+    /// cluster outcomes, or cluster CDS resources change. The task is aborted
+    /// when this router is dropped.
     pub(crate) fn new<F>(
         cache: &XdsCache,
         retry_factory: Arc<dyn RetryClassifierFactory>,
         ready_timeout: Option<Duration>,
-        carry_cds: bool,
         provision: F,
     ) -> Self
     where
@@ -136,13 +133,13 @@ impl XdsRouter {
                         let reuse = !clusters_changed
                             && last_snapshot
                                 .as_ref()
-                                .is_some_and(|prev| prev.matches_config(&config, carry_cds));
+                                .is_some_and(|prev| prev.matches_config(&config));
                         if !reuse {
                             let snapshot = Arc::new(RoutingSnapshot::new(
                                 Arc::clone(&config.route_config),
                                 config.virtual_host_index,
                                 retry_factory.as_ref(),
-                                clusters.entries(&config.clusters, carry_cds),
+                                clusters.entries(&config.clusters),
                             ));
                             state_slot
                                 .store(Some(Arc::new(RouterState::Ready(Arc::clone(&snapshot)))));
@@ -277,11 +274,10 @@ where
     }
 
     /// The [`ClusterEntry`] of each cluster in `clusters`, which the set was
-    /// last reconciled against, with its CDS resource if `carry_cds`.
+    /// last reconciled against.
     fn entries(
         &self,
         clusters: &HashMap<String, Result<ClusterSnapshot, ClusterError>>,
-        carry_cds: bool,
     ) -> HashMap<String, ClusterEntry> {
         clusters
             .iter()
@@ -293,10 +289,7 @@ where
                     },
                     Err(err) => Err(err.clone()),
                 };
-                let cds = match res {
-                    Ok(snap) if carry_cds => Some(Arc::clone(&snap.cluster)),
-                    _ => None,
-                };
+                let cds = res.as_ref().ok().map(|snap| Arc::clone(&snap.cluster));
                 (name.clone(), ClusterEntry { outcome, cds })
             })
             .collect()
@@ -1464,7 +1457,6 @@ mod tests {
             cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            false,
             provision,
         );
         (router, provisioned)
@@ -1478,7 +1470,6 @@ mod tests {
                 cache,
                 Arc::new(GrpcRetryClassifierFactory),
                 Some(DEFAULT_READY_TIMEOUT),
-                false,
                 noop_cluster_client,
             )
         }
@@ -1591,7 +1582,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            false,
             move |name, watches| {
                 let _ = watches_tx.send(watches);
                 noop_cluster_client(name, ClusterWatches::closed())
@@ -1631,18 +1621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xds_router_forwards_cds_and_eds_without_rebuilding_routing_snapshot() {
-        check_cds_and_eds_forwarding(false).await;
-    }
-
-    #[tokio::test]
-    async fn xds_router_carrying_cds_rebuilds_routing_snapshot_only_for_cds() {
-        check_cds_and_eds_forwarding(true).await;
-    }
-
-    /// Checks that CDS and EDS updates forward to `ClusterWatches`, and that
-    /// only a CDS update to a router carrying CDS rebuilds `RoutingSnapshot`.
-    async fn check_cds_and_eds_forwarding(carry_cds: bool) {
+    async fn xds_router_forwards_cds_and_eds_rebuilding_snapshot_only_for_cds() {
         use crate::xds::resource::circuit_breaking::CircuitBreakingConfig;
         use crate::xds::resource::cluster::LbPolicy;
 
@@ -1691,7 +1670,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            carry_cds,
             move |name, watches| {
                 let _ = watches_tx.send((name.to_string(), watches));
                 noop_cluster_client(name, ClusterWatches::closed())
@@ -1704,17 +1682,17 @@ mod tests {
         assert_eq!(name, "cluster-a");
         assert!(Arc::ptr_eq(&watches.cluster.next().await.unwrap(), &c0));
         assert!(Arc::ptr_eq(&watches.endpoints.next().await.unwrap(), &ep0));
-        assert_eq!(routed_cds(&router), carry_cds.then_some(Arc::as_ptr(&c0)));
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&c0)));
 
-        // A CDS update, even an identical one, forwards to ClusterWatches. Only
-        // a router carrying CDS rebuilds RoutingSnapshot, to carry the update.
+        // A CDS update forwards to ClusterWatches and rebuilds RoutingSnapshot
+        // so routes carry the updated resource.
         let c1 = make_cluster();
         publish(&cache, &c1, &ep0, None);
         tokio::task::yield_now().await;
         assert!(Arc::ptr_eq(&watches.cluster.next().await.unwrap(), &c1));
         let snapshot = router.snapshot().unwrap();
-        assert_eq!(Arc::ptr_eq(&snapshot, &initial_snapshot), !carry_cds);
-        assert_eq!(routed_cds(&router), carry_cds.then_some(Arc::as_ptr(&c1)));
+        assert!(!Arc::ptr_eq(&snapshot, &initial_snapshot));
+        assert_eq!(routed_cds(&router), Some(Arc::as_ptr(&c1)));
 
         // An EDS update forwards to ClusterWatches without rebuilding it.
         let ep1 = make_endpoints();
@@ -1755,7 +1733,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            false,
             move |name, watches| {
                 let _ = watches_tx.send(watches);
                 noop_cluster_client(name, ClusterWatches::closed())
@@ -1841,7 +1818,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            true,
             move |name, watches| {
                 let _ = watches_tx.send((name.to_string(), watches));
                 noop_cluster_client(name, ClusterWatches::closed())
@@ -1911,32 +1887,6 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(healthy_watches.cluster.next().await.is_none());
         assert!(healthy_watches.endpoints.next().await.is_none());
-
-        // Once its CDS recovers, routes carry its resource again.
-        cache.publish(Arc::new(XdsConfig {
-            route_config: Arc::clone(&rc),
-            virtual_host_index: 0,
-            clusters: HashMap::from([
-                ("healthy".to_string(), Ok(healthy_snap())),
-                (
-                    "broken".to_string(),
-                    Err(ClusterError("CDS resource 'broken': does not exist".into())),
-                ),
-            ]),
-        }));
-        watches_rx.recv().await.expect("healthy provisioned again");
-        let recovered = router
-            .route(
-                &RouteInput {
-                    authority: "svc",
-                    path: "/ok",
-                    headers: &headers,
-                },
-                &router.snapshot().expect("snapshot available"),
-            )
-            .expect("healthy route succeeds");
-        let cds = recovered.cluster_cds.expect("decision carries CDS");
-        assert!(Arc::ptr_eq(&cds, &healthy));
     }
 
     #[tokio::test]
@@ -1982,7 +1932,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            true,
             move |name, watches| {
                 let _ = watches_tx.send(watches);
                 noop_cluster_client(name, ClusterWatches::closed())
@@ -2160,7 +2109,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(custom_timeout),
-            false,
             noop_cluster_client,
         );
 
@@ -2181,7 +2129,6 @@ mod tests {
             &cache,
             Arc::new(GrpcRetryClassifierFactory),
             None,
-            false,
             noop_cluster_client,
         );
 

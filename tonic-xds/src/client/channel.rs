@@ -494,51 +494,10 @@ impl XdsChannelBuilder {
     /// after routing and the retry layer, just before the routed cluster's
     /// load balancer.
     ///
-    /// The interceptor gets the attempt's request and its
-    /// [`RoutedCluster`](crate::RoutedCluster), whose CDS config comes from
-    /// the routing snapshot that selected the route.
-    /// [`Continue`](crate::PreLbAction::Continue) sends the request, possibly
-    /// modified, on to the cluster's load balancer.
-    /// [`Override`](crate::PreLbAction::Override) completes the attempt with
-    /// the interceptor's own future instead, bypassing the cluster's load
-    /// balancer and with it outlier detection, gRFC A32 circuit breaking, and
-    /// per-endpoint load tracking. The retry layer treats both results alike,
-    /// so a retried call runs the interceptor again.
-    ///
-    /// The interceptor runs inline, so it should not block. The call's
-    /// deadline drops an overriding future when it expires, so that future
-    /// must be cancel-safe.
-    ///
-    /// The interceptor does not run when routing fails or the routed cluster's
-    /// CDS resource failed; the call fails as it would without it. It does run
-    /// when only the cluster's endpoints (EDS) failed: `Continue` then fails the
-    /// attempt with `UNAVAILABLE` and the cluster's resolution note, while
-    /// `Override` can still complete it.
-    ///
-    /// Only gRPC channels support it;
+    /// See [`PreLbInterceptor`] and [`PreLbAction`](crate::PreLbAction) for
+    /// lifecycle and failure semantics. Only gRPC channels support this hook;
     /// [`build_transport_channel`](Self::build_transport_channel) fails with
     /// [`BuildError::PreLbInterceptorRequiresGrpc`] when one is set.
-    ///
-    /// Annotate a closure's `&RoutedCluster` argument:
-    ///
-    /// ```rust,no_run
-    /// # fn example(builder: tonic_xds::XdsChannelBuilder, dev_host: tonic::transport::Channel) {
-    /// use std::sync::Arc;
-    /// use tonic_xds::{PreLbAction, RoutedCluster};
-    /// use tower::ServiceExt;
-    ///
-    /// // Sends attempts that carry `x-dev-host` to `dev_host` instead.
-    /// let builder = builder.with_pre_lb_interceptor(Arc::new(
-    ///     move |request: http::Request<_>, _: &RoutedCluster| {
-    ///         if !request.headers().contains_key("x-dev-host") {
-    ///             return PreLbAction::Continue(request);
-    ///         }
-    ///         let response = dev_host.clone().oneshot(request);
-    ///         PreLbAction::Override(Box::pin(async move { Ok(response.await?) }))
-    ///     },
-    /// ));
-    /// # }
-    /// ```
     #[must_use]
     pub fn with_pre_lb_interceptor(mut self, interceptor: Arc<dyn PreLbInterceptor>) -> Self {
         self.pre_lb = Some(interceptor);
@@ -809,7 +768,6 @@ impl XdsChannelBuilder {
             &parts.cache,
             retry_factory,
             self.config.route_ready_timeout,
-            pre_lb.is_some(),
             {
                 let connect = connect.clone();
                 move |name, watches| {
@@ -1716,21 +1674,6 @@ mod tests {
         })
     }
 
-    /// Helper: [`make_test_route_config`] with a policy that retries
-    /// `UNAVAILABLE` once.
-    fn make_retrying_route_config(cluster_name: &str) -> Arc<RouteConfigResource> {
-        use crate::xds::resource::route_config::RouteRetryConfig;
-
-        let mut route_config = Arc::unwrap_or_clone(make_test_route_config(cluster_name));
-        route_config.virtual_hosts[0].routes[0].retry_config = Some(Arc::new(RouteRetryConfig {
-            retry_on: "unavailable".to_string(),
-            num_retries: Some(1),
-            base_interval: None,
-            max_interval: None,
-        }));
-        Arc::new(route_config)
-    }
-
     /// Helper: creates an `EndpointsResource` from test server addresses.
     fn make_test_endpoints(cluster_name: &str, servers: &[TestServer]) -> Arc<EndpointsResource> {
         use crate::xds::resource::endpoints::{HealthStatus, LocalityEndpoints, ResolvedEndpoint};
@@ -1795,7 +1738,6 @@ mod tests {
             cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            false,
             {
                 let connect = connect.clone();
                 move |name, watches| {
@@ -2796,96 +2738,29 @@ mod tests {
         shutdown(servers).await;
     }
 
-    /// The builder's pre-LB interceptor runs on every attempt, and the retry
-    /// layer treats an override's result like the cluster's: the interceptor
-    /// overrides the first attempt to a server that fails it with UNAVAILABLE,
-    /// and the retry continues to the cluster.
+    /// End-to-end check of `with_pre_lb_interceptor`: runs on every attempt
+    /// (with `Override` failures retried like cluster failures) and pins a
+    /// call's retries to the CDS resource it was routed with even after a
+    /// mid-flight CDS update reaches new calls.
     #[tokio::test]
-    async fn pre_lb_interceptor_runs_on_each_attempt() {
-        use crate::testutil::grpc::{spawn_fail_first_n_server, spawn_greeter_server};
-        use crate::{PreLbAction, RoutedCluster};
-        use tower::ServiceExt;
-
-        let cluster_name = "test-cluster";
-        let prod = spawn_greeter_server("prod", None, None).await.unwrap();
-        let dev = spawn_fail_first_n_server("dev", 1).await.unwrap();
-
-        let cache = Arc::new(XdsCache::new());
-        cache.publish(Arc::new(XdsConfig {
-            route_config: make_retrying_route_config(cluster_name),
-            virtual_host_index: 0,
-            clusters: HashMap::from([(
-                cluster_name.to_string(),
-                Ok(ClusterSnapshot {
-                    cluster: make_test_cluster(cluster_name),
-                    endpoints: Some(make_test_endpoints(
-                        cluster_name,
-                        std::slice::from_ref(&prod),
-                    )),
-                    resolution_note: None,
-                }),
-            )]),
-        }));
-
-        // Each attempt's cluster and `grpc-previous-rpc-attempts`.
-        let attempts = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
-        let interceptor = {
-            let attempts = Arc::clone(&attempts);
-            let dev = dev.channel.clone();
-            move |request: http::Request<TonicBody>, cluster: &RoutedCluster| {
-                let previous = request
-                    .headers()
-                    .get("grpc-previous-rpc-attempts")
-                    .map(|value| value.to_str().unwrap().to_owned());
-                let retry = previous.is_some();
-                let name = cluster.config().name().to_owned();
-                attempts.lock().unwrap().push((name, previous));
-                if retry {
-                    return PreLbAction::Continue(request);
-                }
-                let response = dev.clone().oneshot(request);
-                PreLbAction::Override(Box::pin(async move { Ok(response.await?) }))
-            }
-        };
-        let channel = XdsChannelBuilder::new(test_config())
-            .with_pre_lb_interceptor(Arc::new(interceptor))
-            .build_grpc_channel_from_runtime(test_runtime_parts(&cache));
-
-        let reply = GreeterClient::new(channel)
-            .say_hello(HelloRequest {
-                name: "qd".to_string(),
-            })
-            .await
-            .expect("the retry should succeed on the cluster");
-        assert_eq!(reply.into_inner().message, "prod: qd");
-
-        assert_eq!(
-            *attempts.lock().unwrap(),
-            [
-                (cluster_name.to_owned(), None),
-                (cluster_name.to_owned(), Some("1".to_owned())),
-            ],
-            "an attempt and one retry"
-        );
-
-        shutdown(vec![prod, dev]).await;
-    }
-
-    /// A call's attempts keep the CDS resource the call was routed with: once
-    /// a CDS update reaches the router, new calls see it, but the retry of an
-    /// earlier call does not.
-    #[tokio::test]
-    async fn pre_lb_interceptor_retry_keeps_the_routed_cds() {
+    async fn pre_lb_interceptor_runs_on_each_attempt_and_keeps_routed_cds() {
         use crate::testutil::grpc::spawn_greeter_server;
+        use crate::xds::resource::route_config::RouteRetryConfig;
         use crate::{PreLbAction, RoutedCluster};
         use tokio::sync::{Notify, oneshot};
 
         let cluster_name = "test-cluster";
         let prod = spawn_greeter_server("prod", None, None).await.unwrap();
-        let route_config = make_retrying_route_config(cluster_name);
+        let mut route_config = Arc::unwrap_or_clone(make_test_route_config(cluster_name));
+        route_config.virtual_hosts[0].routes[0].retry_config = Some(Arc::new(RouteRetryConfig {
+            retry_on: "unavailable".to_string(),
+            num_retries: Some(1),
+            base_interval: None,
+            max_interval: None,
+        }));
+        let route_config = Arc::new(route_config);
         let endpoints = make_test_endpoints(cluster_name, std::slice::from_ref(&prod));
         let cache = Arc::new(XdsCache::new());
-        // Publishes a CDS update, told apart by its request limit.
         let publish = |max_requests| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&route_config),
@@ -2905,18 +2780,26 @@ mod tests {
         };
         publish(None);
 
-        // Each attempt's request limit. The first attempt waits for `release`,
-        // then fails with UNAVAILABLE so that its call retries.
-        let limits = Arc::new(Mutex::new(Vec::new()));
+        // Records (cluster, grpc-previous-rpc-attempts, max_requests).
+        // The first attempt pauses until `release`, then fails with UNAVAILABLE
+        // so the retry layer retries it.
+        let attempts = Arc::new(Mutex::new(Vec::new()));
         let first_attempt = Arc::new(Notify::new());
         let (release, released) = oneshot::channel::<()>();
         let interceptor = {
-            let limits = Arc::clone(&limits);
+            let attempts = Arc::clone(&attempts);
             let first_attempt = Arc::clone(&first_attempt);
             let released = Mutex::new(Some(released));
             move |request: http::Request<TonicBody>, cluster: &RoutedCluster| {
-                let max_requests = cluster.config().circuit_breaking.max_requests;
-                limits.lock().unwrap().push(max_requests);
+                let previous = request
+                    .headers()
+                    .get("grpc-previous-rpc-attempts")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                attempts.lock().unwrap().push((
+                    cluster.config().name().to_owned(),
+                    previous,
+                    cluster.config().circuit_breaking.max_requests,
+                ));
                 let Some(released) = released.lock().unwrap().take() else {
                     return PreLbAction::Continue(request);
                 };
@@ -2947,9 +2830,8 @@ mod tests {
             first_attempt.notified(),
         )
         .await
-        .expect("the first attempt should reach the interceptor");
+        .expect("first attempt reaches interceptor");
 
-        // Let the router publish a CDS update, which a new call sees.
         publish(Some(100));
         tokio::task::yield_now().await;
         client
@@ -2957,18 +2839,21 @@ mod tests {
                 name: "updated".to_string(),
             })
             .await
-            .expect("the new call should succeed");
+            .expect("new call sees updated CDS and succeeds");
 
         release.send(()).unwrap();
         let reply = routed
             .await
             .unwrap()
-            .expect("the retry should succeed on the cluster");
+            .expect("retry continues to cluster and succeeds");
         assert_eq!(reply.into_inner().message, "prod: routed");
         assert_eq!(
-            *limits.lock().unwrap(),
-            [None, Some(100), None],
-            "the new call sees the update, and the retry the routed CDS"
+            *attempts.lock().unwrap(),
+            [
+                (cluster_name.to_owned(), None, None),
+                (cluster_name.to_owned(), None, Some(100)),
+                (cluster_name.to_owned(), Some("1".to_owned()), None),
+            ],
         );
 
         shutdown(vec![prod]).await;

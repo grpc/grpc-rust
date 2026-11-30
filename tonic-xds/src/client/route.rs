@@ -79,8 +79,7 @@ pub(crate) struct RouteDecision {
     pub cluster_ref: Option<Result<ClusterRef, ClusterError>>,
     /// The accepted CDS resource of `cluster`, from the same [`RoutingSnapshot`]
     /// as `cluster_ref`, for the pre-LB interceptor. `None` when the cluster's
-    /// CDS resource failed, the router tracks no clusters, or no interceptor is
-    /// installed to read it.
+    /// CDS resource failed or the router tracks no clusters.
     pub cluster_cds: Option<Arc<ClusterResource>>,
 }
 
@@ -126,8 +125,7 @@ pub(crate) struct ClusterEntry {
     /// A provisioned [`ClusterRef`] when CDS + EDS resolved, or else the
     /// [`ClusterError`] that requests routed to the cluster fail with.
     pub(crate) outcome: Result<ClusterRef, ClusterError>,
-    /// The cluster's accepted CDS resource, or `None` when it failed or the
-    /// router does not carry CDS resources.
+    /// The cluster's accepted CDS resource, or `None` when its CDS failed.
     pub(crate) cds: Option<Arc<ClusterResource>>,
 }
 
@@ -191,11 +189,10 @@ impl RoutingSnapshot {
     }
 
     /// Returns `true` when `self` already reflects `config`'s route resource,
-    /// matched virtual host, and per-cluster errors, including those of
-    /// clusters without endpoints (assuming healthy `ClusterRef` handles did
-    /// not change). With `carry_cds`, each cluster's CDS resource must match
-    /// too.
-    pub(crate) fn matches_config(&self, config: &XdsConfig, carry_cds: bool) -> bool {
+    /// matched virtual host, per-cluster CDS resources, and per-cluster errors
+    /// (including those of clusters without endpoints, assuming healthy
+    /// `ClusterRef` handles did not change).
+    pub(crate) fn matches_config(&self, config: &XdsConfig) -> bool {
         Arc::ptr_eq(&self.resource, &config.route_config)
             && self.virtual_host_index == config.virtual_host_index
             && self.clusters.len() == config.clusters.len()
@@ -203,14 +200,11 @@ impl RoutingSnapshot {
                 let Some(entry) = self.clusters.get(name) else {
                     return false;
                 };
-                // The pre-LB interceptor reads the CDS resource from here, so a
-                // new one must be republished even if nothing else changed.
                 let same_cds = |snap: &ClusterSnapshot| {
-                    !carry_cds
-                        || entry
-                            .cds
-                            .as_ref()
-                            .is_some_and(|cds| Arc::ptr_eq(cds, &snap.cluster))
+                    entry
+                        .cds
+                        .as_ref()
+                        .is_some_and(|cds| Arc::ptr_eq(cds, &snap.cluster))
                 };
                 match (&entry.outcome, res) {
                     (Ok(_), Ok(snap)) => same_cds(snap),

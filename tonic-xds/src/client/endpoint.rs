@@ -460,12 +460,10 @@ impl<'a> ClusterConfig<'a> {
 /// cert-provider registry or matcher types. The cert-provider registry is
 /// resolved internally, so callers never handle it directly.
 ///
-/// Views from one channel compare equal when their TLS settings do: the CA and
-/// identity instance names and the SAN matchers. Each channel resolves instance
-/// names against its own certificate providers, so views from different
-/// channels never compare equal. Views of the same CDS resource compare by
-/// pointer, so the comparison is cheap enough to run on every attempt, as
-/// described on [`RoutedCluster`](crate::RoutedCluster).
+/// Views from the same channel compare equal when their TLS settings match
+/// (CA/identity instance names and SAN matchers); views from different
+/// channels never compare equal. Identical CDS resources short-circuit via
+/// pointer equality.
 #[cfg(feature = "_tls-any")]
 pub struct ClusterTlsConfig<'a> {
     security: &'a ClusterSecurityConfig,

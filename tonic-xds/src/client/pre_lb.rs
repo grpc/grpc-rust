@@ -38,13 +38,14 @@ use crate::common::async_util::BoxFuture;
 use crate::xds::cert_provider::CertProviderRegistry;
 use crate::xds::resource::ClusterResource;
 
-/// Decides, for each attempt of a call, whether the attempt goes to its routed
-/// cluster's load balancer or is completed by the interceptor.
+/// Per-attempt hook invoked after routing and retry, before the routed
+/// cluster's load balancer.
 ///
-/// Installed with [`XdsChannelBuilder::with_pre_lb_interceptor`], which
-/// describes when it runs. Closures with the signature of
-/// [`on_attempt`](Self::on_attempt) implement it; annotate their
-/// `&RoutedCluster` argument.
+/// Installed via [`XdsChannelBuilder::with_pre_lb_interceptor`]. Runs inline
+/// (do not block) whenever routing and the cluster's CDS resource resolved,
+/// including when only EDS failed; skipped on routing or CDS failure.
+/// Closures matching [`on_attempt`](Self::on_attempt) implement this trait
+/// (annotate the `&RoutedCluster` argument).
 ///
 /// [`XdsChannelBuilder::with_pre_lb_interceptor`]: crate::XdsChannelBuilder::with_pre_lb_interceptor
 pub trait PreLbInterceptor<ReqBody = TonicBody, ResBody = TonicBody>:
@@ -74,16 +75,19 @@ where
     }
 }
 
-/// What a [`PreLbInterceptor`] does with an attempt.
+/// Action returned by a [`PreLbInterceptor`] for an attempt.
 // Boxing the request would allocate on every attempt.
 #[allow(clippy::large_enum_variant)]
 #[non_exhaustive]
 pub enum PreLbAction<ReqBody = TonicBody, ResBody = TonicBody> {
-    /// Send the request, possibly modified, to the routed cluster's load
+    /// Forward the (possibly modified) request to the routed cluster's load
     /// balancer.
     Continue(Request<ReqBody>),
-    /// Complete the attempt with this future instead. The retry layer handles
-    /// its result like that of a load-balanced attempt.
+    /// Complete the attempt with this future, bypassing the cluster's load
+    /// balancer, outlier detection, circuit breaking, and load tracking.
+    ///
+    /// Must be cancel-safe (dropped if the call deadline expires); the retry
+    /// layer treats its result like a load-balanced attempt.
     Override(BoxFuture<Result<Response<ResBody>, BoxError>>),
 }
 
@@ -96,15 +100,12 @@ impl<ReqBody, ResBody> std::fmt::Debug for PreLbAction<ReqBody, ResBody> {
     }
 }
 
-/// The cluster an attempt was routed to, with its CDS config from the routing
+/// Cluster an attempt was routed to, with the CDS config from the routing
 /// snapshot that selected the route.
 ///
-/// Cloning is cheap and keeps that config. An interceptor that reuses a
-/// connection across attempts can keep the clone it dialed the connection for,
-/// and compare its `config().tls()` with each later attempt's to tell whether
-/// the cluster's TLS settings changed. When they match, swapping in the
-/// attempt's clone keeps later comparisons a pointer check until the next CDS
-/// update.
+/// Cloning is cheap and keeps that snapshot's config, so callers reusing
+/// connections across attempts can retain a clone and compare `config().tls()`
+/// to detect TLS changes via a fast pointer check until the next CDS update.
 #[derive(Clone)]
 pub struct RoutedCluster {
     resource: Arc<ClusterResource>,

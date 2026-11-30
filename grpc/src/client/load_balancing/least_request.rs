@@ -131,7 +131,12 @@ impl LbPolicyBuilder for LeastRequestBuilder {
         let json: LeastRequestConfigJson = config
             .convert_to()
             .map_err(|e| format!("{POLICY_NAME}: invalid config: {e}"))?;
-        LeastRequestConfig::new(json.choice_count.unwrap_or(DEFAULT_CHOICE_COUNT))
+        let choice_count = json.choice_count.unwrap_or(DEFAULT_CHOICE_COUNT);
+        LeastRequestConfig::new(if choice_count == 0 {
+            DEFAULT_CHOICE_COUNT
+        } else {
+            choice_count
+        })
     }
 }
 
@@ -187,7 +192,6 @@ impl LeastRequestPolicy {
             connectivity_state: ConnectivityState::TransientFailure,
             picker: Arc::new(FailingPicker { error }),
         });
-        channel_controller.request_resolution();
     }
 
     // Sends an aggregate picker based on states of children.

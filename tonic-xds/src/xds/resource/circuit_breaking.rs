@@ -1,3 +1,27 @@
+/*
+ *
+ * Copyright 2025 gRPC authors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ */
+
 //! Validated configuration types for [gRFC A32] circuit breaking.
 //!
 //! gRPC supports only the `max_requests` threshold from Envoy's CDS
@@ -5,9 +29,7 @@
 //! because they are connection-pool or retry specific and do not apply to gRPC's
 //! A32 request limiter.
 //!
-//! This parser intentionally stays detached from `ClusterResource` until
-//! enforcement lands; otherwise cluster validation would advertise support before
-//! requests are actually limited.
+//! `ClusterResource` carries this config to the client-side limiter.
 //!
 //! [gRFC A32]: https://github.com/grpc/proposal/blob/master/A32-xds-circuit-breaking.md
 
@@ -18,38 +40,32 @@ use envoy_types::pb::envoy::config::core::v3::RoutingPriority;
 pub(crate) const DEFAULT_MAX_REQUESTS: u32 = 1024;
 
 /// Validated A32 circuit-breaking configuration for a cluster.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct CircuitBreakingConfig {
-    /// Maximum number of in-flight requests allowed for the upstream cluster.
+    /// Maximum number of in-flight requests allowed for the upstream cluster,
+    /// when explicitly set on the CDS `DEFAULT`-priority threshold.
     ///
-    /// This scaffolds the parsed CDS value only; enforcement is wired in a
-    /// follow-up change so request-lifetime accounting can be handled correctly
-    /// for streaming RPCs.
-    pub(crate) max_requests: u32,
+    /// When `None`, the channel's configured fallback limit applies (1024 per
+    /// gRFC A32 unless overridden via
+    /// [`XdsChannelConfig::with_default_max_requests`](crate::XdsChannelConfig::with_default_max_requests)).
+    /// The client-side limiter holds requests against this threshold for the
+    /// full response-body lifetime.
+    pub(crate) max_requests: Option<u32>,
 }
 
 impl CircuitBreakingConfig {
     /// Build circuit-breaking config from a CDS `CircuitBreakers` message.
     ///
     /// A32 uses the first threshold for `RoutingPriority::Default`. If no
-    /// applicable threshold or `max_requests` value is present, the gRPC default
-    /// of 1024 is used.
+    /// applicable threshold or `max_requests` value is present, `max_requests`
+    /// is `None` so the channel's configured fallback limit applies.
     pub(crate) fn from_proto(circuit_breakers: Option<&CircuitBreakers>) -> Self {
         let max_requests = circuit_breakers
             .and_then(first_default_threshold)
             .and_then(|threshold| threshold.max_requests.as_ref())
-            .map(|value| value.value)
-            .unwrap_or(DEFAULT_MAX_REQUESTS);
+            .map(|value| value.value);
 
         Self { max_requests }
-    }
-}
-
-impl Default for CircuitBreakingConfig {
-    fn default() -> Self {
-        Self {
-            max_requests: DEFAULT_MAX_REQUESTS,
-        }
     }
 }
 
@@ -73,17 +89,15 @@ mod tests {
     }
 
     #[test]
-    fn defaults_when_circuit_breakers_absent() {
+    fn none_when_circuit_breakers_absent() {
         assert_eq!(
             CircuitBreakingConfig::from_proto(None),
-            CircuitBreakingConfig {
-                max_requests: DEFAULT_MAX_REQUESTS,
-            }
+            CircuitBreakingConfig { max_requests: None }
         );
     }
 
     #[test]
-    fn defaults_when_default_threshold_absent() {
+    fn none_when_default_threshold_absent() {
         let circuit_breakers = CircuitBreakers {
             thresholds: vec![threshold(RoutingPriority::High, Some(7))],
             ..Default::default()
@@ -91,12 +105,12 @@ mod tests {
 
         assert_eq!(
             CircuitBreakingConfig::from_proto(Some(&circuit_breakers)).max_requests,
-            DEFAULT_MAX_REQUESTS
+            None
         );
     }
 
     #[test]
-    fn defaults_when_default_threshold_has_no_max_requests() {
+    fn none_when_default_threshold_has_no_max_requests() {
         let circuit_breakers = CircuitBreakers {
             thresholds: vec![threshold(RoutingPriority::Default, None)],
             ..Default::default()
@@ -104,7 +118,7 @@ mod tests {
 
         assert_eq!(
             CircuitBreakingConfig::from_proto(Some(&circuit_breakers)).max_requests,
-            DEFAULT_MAX_REQUESTS
+            None
         );
     }
 
@@ -121,7 +135,7 @@ mod tests {
 
         assert_eq!(
             CircuitBreakingConfig::from_proto(Some(&circuit_breakers)).max_requests,
-            11
+            Some(11)
         );
     }
 }

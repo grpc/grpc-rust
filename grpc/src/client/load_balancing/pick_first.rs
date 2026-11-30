@@ -28,18 +28,20 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use rand::seq::SliceRandom;
 
 use crate::client::ConnectivityState;
 use crate::client::load_balancing::ChannelController;
 use crate::client::load_balancing::FailingPicker;
+use crate::client::load_balancing::LbConfigJson;
 use crate::client::load_balancing::LbPolicy;
 use crate::client::load_balancing::LbPolicyBuilder;
 use crate::client::load_balancing::LbPolicyOptions;
 use crate::client::load_balancing::LbState;
-use crate::client::load_balancing::ParsedJsonLbConfig;
 use crate::client::load_balancing::Pick;
+use crate::client::load_balancing::PickOptions;
 use crate::client::load_balancing::PickResult;
 use crate::client::load_balancing::Picker;
 use crate::client::load_balancing::QueuingPicker;
@@ -47,26 +49,30 @@ use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::WorkScheduler;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
-use crate::client::name_resolution::Address;
+use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::core::RequestHeaders;
+use crate::core::Address;
 use crate::metadata::MetadataMap;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::GrpcRuntime;
 
-pub(crate) static POLICY_NAME: &str = "pick_first";
+pub static POLICY_NAME: &str = "pick_first";
+
+// The Connection Attempt Delay (gRFC A61): how long to wait for a connection
+// attempt before also starting one on the next address.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 type ShufflerFn = dyn Fn(&mut [Endpoint]) + Send + Sync + 'static;
 
-#[derive(Debug, serde::Deserialize, Clone)]
+#[derive(Debug, serde::Deserialize, Clone, Default)]
 pub(crate) struct PickFirstConfig {
-    #[serde(rename = "shuffleAddressList")]
-    pub shuffle_address_list: bool,
+    #[serde(default, rename = "shuffleAddressList")]
+    shuffle_address_list: bool,
 }
 
 #[derive(Debug)]
-struct PickFirstBuilder {}
+pub(crate) struct PickFirstBuilder {}
 
 impl LbPolicyBuilder for PickFirstBuilder {
     type LbPolicy = PickFirstPolicy;
@@ -81,6 +87,7 @@ impl LbPolicyBuilder for PickFirstBuilder {
             selected: None,
             frontier_index: 0,
             last_connection_error: None,
+            resolution_note: None,
             shuffler: build_shuffler(),
             timer: None,
             steady_state: None,
@@ -91,14 +98,14 @@ impl LbPolicyBuilder for PickFirstBuilder {
         POLICY_NAME
     }
 
-    fn parse_config(&self, config: &ParsedJsonLbConfig) -> Result<Option<PickFirstConfig>, String> {
+    fn parse_config(&self, config: &LbConfigJson) -> Result<PickFirstConfig, String> {
         let config: PickFirstConfig = config.convert_to().map_err(|e| e.to_string())?;
-        Ok(Some(config))
+        Ok(config)
     }
 }
 
 pub(crate) fn reg() {
-    super::GLOBAL_LB_REGISTRY.add_builder(PickFirstBuilder {})
+    super::GLOBAL_LB_REGISTRY.add_builder(PickFirstBuilder {});
 }
 
 pub(crate) struct PickFirstPolicy {
@@ -114,6 +121,10 @@ pub(crate) struct PickFirstPolicy {
 
     // Detailed error tracking.
     last_connection_error: Option<String>,
+
+    // The resolution note from the latest resolver update. It is added to the
+    // status of every TRANSIENT_FAILURE this policy reports.
+    resolution_note: Option<String>,
 
     // Injectable shuffler for deterministic testing.
     shuffler: Arc<ShufflerFn>,
@@ -138,6 +149,7 @@ impl Debug for PickFirstPolicy {
             .field("frontier_index", &self.frontier_index)
             .field("connectivity_state", &self.connectivity_state)
             .field("last_connection_error", &self.last_connection_error)
+            .field("resolution_note", &self.resolution_note)
             .finish()
     }
 }
@@ -165,8 +177,9 @@ impl PickFirstPolicy {
                 (sc, state)
             } else {
                 // Get a new subchannel handle from the controller if we don't
-                // have an existing one.
-                channel_controller.new_subchannel(&addr)
+                // have an existing one.  Updates for it are delivered to our
+                // work method via our work scheduler.
+                channel_controller.new_subchannel(&addr, self.work_scheduler.clone())
             };
 
             // Track the best candidate for immediate activation:
@@ -399,11 +412,11 @@ impl PickFirstPolicy {
     fn compile_address(
         &mut self,
         mut endpoints: Vec<Endpoint>,
-        config: Option<&PickFirstConfig>,
+        config: &PickFirstConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Vec<Address> {
         // Shuffle endpoints if enabled.
-        if config.is_some_and(|c| c.shuffle_address_list) {
+        if config.shuffle_address_list {
             (self.shuffler)(&mut endpoints);
         }
 
@@ -472,6 +485,12 @@ impl PickFirstPolicy {
             .last_connection_error
             .clone()
             .expect("no last connection error set");
+        // Include the resolver's note, which may explain the failure (e.g. why
+        // the address list is empty).
+        let err = match self.resolution_note.as_deref() {
+            Some(note) if !note.is_empty() => format!("{err} ({note})"),
+            _ => err,
+        };
         self.update_picker(
             ConnectivityState::TransientFailure,
             Arc::new(FailingPicker { error: err.clone() }),
@@ -480,55 +499,6 @@ impl PickFirstPolicy {
         channel_controller.request_resolution();
         Err(err.clone())
     }
-}
-
-impl LbPolicy for PickFirstPolicy {
-    type LbConfig = PickFirstConfig;
-
-    fn resolver_update(
-        &mut self,
-        update: ResolverUpdate,
-        config: Option<&Self::LbConfig>,
-        channel_controller: &mut dyn ChannelController,
-    ) -> Result<(), String> {
-        self.timer = None;
-
-        // Reset steady state on new update
-        self.steady_state = None;
-
-        match update.endpoints {
-            Ok(endpoints) => {
-                let new_addresses = self.compile_address(endpoints, config, channel_controller);
-                // If we have no addresses, clear subchannels and set TRANSIENT_FAILURE.
-                if new_addresses.is_empty() {
-                    self.subchannels.clear();
-                    self.selected = None;
-                    self.set_transient_failure(
-                        channel_controller,
-                        Some("empty address list".to_string()),
-                    )?;
-                }
-
-                if let Some(ready_subchannel) =
-                    self.rebuild_subchannels(new_addresses, channel_controller)
-                {
-                    self.subchannel_activate(ready_subchannel, channel_controller);
-                } else {
-                    self.start_connection_pass(channel_controller);
-                }
-            }
-            Err(e) => {
-                let error = e.to_string();
-                if self.subchannels.is_empty()
-                    || self.connectivity_state == ConnectivityState::TransientFailure
-                {
-                    self.set_transient_failure(channel_controller, Some(error))?;
-                }
-            }
-        }
-
-        Ok(())
-    }
 
     fn subchannel_update(
         &mut self,
@@ -536,11 +506,7 @@ impl LbPolicy for PickFirstPolicy {
         state: &SubchannelState,
         channel_controller: &mut dyn ChannelController,
     ) {
-        if !self
-            .subchannels
-            .iter()
-            .any(|sc| sc.address() == subchannel.address())
-        {
+        if !self.subchannel_is_current(&subchannel) {
             // This update is from an outdated subchannel that is no longer in
             // the address list. Ignore it.
             return;
@@ -585,9 +551,72 @@ impl LbPolicy for PickFirstPolicy {
             }
         }
     }
+}
+
+impl LbPolicy for PickFirstPolicy {
+    type LbConfig = PickFirstConfig;
+
+    fn resolver_update(
+        &mut self,
+        update: ResolverUpdate,
+        config: &Self::LbConfig,
+        channel_controller: &mut dyn ChannelController,
+    ) -> Result<(), String> {
+        self.timer = None;
+
+        // Reset steady state on new update
+        self.steady_state = None;
+
+        self.resolution_note = update.resolution_note;
+
+        match update.endpoints {
+            Ok(endpoints) => {
+                let new_addresses = self.compile_address(endpoints, config, channel_controller);
+                // If we have no addresses, clear subchannels and set TRANSIENT_FAILURE.
+                if new_addresses.is_empty() {
+                    self.subchannels.clear();
+                    self.selected = None;
+                    self.set_transient_failure(
+                        channel_controller,
+                        Some("empty address list".to_string()),
+                    )?;
+                }
+
+                if let Some(ready_subchannel) =
+                    self.rebuild_subchannels(new_addresses, channel_controller)
+                {
+                    self.subchannel_activate(ready_subchannel, channel_controller);
+                } else {
+                    self.start_connection_pass(channel_controller);
+                }
+            }
+            Err(e) => {
+                let error = e.to_string();
+                if self.subchannels.is_empty()
+                    || self.connectivity_state == ConnectivityState::TransientFailure
+                {
+                    self.set_transient_failure(channel_controller, Some(error))?;
+                }
+            }
+        }
+
+        Ok(())
+    }
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
-        debug_assert!(data.is_none(), "expected no data but got {data:?}");
+        if let Some(data) = data {
+            // If data is set, it should be a subchannel update.
+            match data.downcast::<SubchannelUpdate>() {
+                Ok(update) => {
+                    self.subchannel_update(update.subchannel, &update.state, channel_controller);
+                }
+                Err(data) => debug_assert!(
+                    false,
+                    "work called with {data:?}; expected a SubchannelUpdate"
+                ),
+            }
+            return;
+        }
         if self.connectivity_state == ConnectivityState::Idle {
             // TODO: is it safe to assume any call to work() while idle means we
             // should connect?
@@ -601,7 +630,13 @@ impl LbPolicy for PickFirstPolicy {
     }
 
     fn exit_idle(&mut self, channel_controller: &mut dyn ChannelController) {
-        self.start_connection_pass(channel_controller);
+        // Only start a connection pass when in Idle and have already
+        // received a non-empty resolver update (`subchannels` is non-empty).
+        // Before the first resolver update, `connectivity_state` is Idle while
+        // `subchannels` is empty.
+        if self.connectivity_state == ConnectivityState::Idle && !self.subchannels.is_empty() {
+            self.start_connection_pass(channel_controller);
+        }
     }
 }
 
@@ -618,7 +653,7 @@ impl Timer {
         let expired = Arc::new(AtomicBool::new(false));
         let expired_clone = expired.clone();
         let handle = runtime.clone().spawn(Box::pin(async move {
-            runtime.sleep(std::time::Duration::from_millis(250)).await;
+            runtime.sleep(CONNECTION_ATTEMPT_DELAY).await;
             expired_clone.store(true, Ordering::SeqCst);
             work_scheduler.schedule_work(None);
         }));
@@ -643,7 +678,7 @@ struct OneSubchannelPicker {
 }
 
 impl Picker for OneSubchannelPicker {
-    fn pick(&self, _: &RequestHeaders) -> PickResult {
+    fn pick(&self, _: PickOptions<'_>) -> PickResult {
         PickResult::Pick(Pick {
             subchannel: self.sc.clone(),
             metadata: MetadataMap::new(),
@@ -668,7 +703,7 @@ impl IdlePicker {
 }
 
 impl Picker for IdlePicker {
-    fn pick(&self, _: &RequestHeaders) -> PickResult {
+    fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
             self.work_scheduler.schedule_work(None);
         }
@@ -734,301 +769,174 @@ impl SteadyState {
 
 #[cfg(test)]
 mod test {
-    use std::sync::mpsc;
     use std::time::Duration;
 
     use super::*;
-    use crate::client::load_balancing::test_utils::{
-        TestChannelController, TestEvent, TestWorkScheduler,
-    };
+    use crate::client::CallOptions;
+    use crate::client::load_balancing::test_utils;
+    use crate::client::load_balancing::test_utils::TestEnv;
+    use crate::rt::test_runtime;
 
-    const DEFAULT_TEST_DURATION: Duration = Duration::from_secs(10);
-
-    // Helper to create endpoints from a list of address strings.
-    // If attrs are provided, they will be added to each endpoint; otherwise,
-    // default attributes will be used.
-    fn create_endpoints(
-        addrs: Vec<&str>,
-        attrs: Option<crate::attributes::Attributes>,
-    ) -> Vec<Endpoint> {
-        addrs
-            .into_iter()
-            .map(|a| Endpoint {
-                addresses: vec![Address {
-                    address: crate::byte_str::ByteStr::from(a.to_string()),
+    // Creates an endpoint containing `addrs`, in order.
+    fn endpoint(addrs: &[&str]) -> Endpoint {
+        Endpoint {
+            addresses: addrs
+                .iter()
+                .map(|addr| Address {
+                    address: crate::byte_str::ByteStr::from(addr.to_string()),
                     network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
-                    attributes: attrs.clone().unwrap_or_default(),
                     ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .collect()
+                })
+                .collect(),
+            ..Default::default()
+        }
     }
 
-    // Sets up a PickFirstPolicy with a TestWorkScheduler and
-    // TestChannelController. Returns the event receiver, policy, and
-    // controller, which can be used for testing.
-    fn setup() -> (
-        mpsc::Receiver<TestEvent>,
-        PickFirstPolicy,
-        Box<TestChannelController>,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        let work_scheduler = Arc::new(TestWorkScheduler {
-            tx_events: tx.clone(),
-        });
-        let runtime = crate::rt::default_runtime();
-        let mut policy = PickFirstBuilder {}.build(LbPolicyOptions {
-            work_scheduler,
-            runtime,
+    // Creates one single-address endpoint per entry in `addrs`, as the DNS
+    // resolver does.
+    fn create_endpoints(addrs: &[&str]) -> Vec<Endpoint> {
+        addrs.iter().map(|addr| endpoint(&[addr])).collect()
+    }
+
+    // Constructs the test environment for PickFirstPolicy tests.
+    fn new_env() -> TestEnv<PickFirstPolicy> {
+        let mut env = TestEnv::new(|work_scheduler| {
+            PickFirstBuilder {}.build(LbPolicyOptions {
+                work_scheduler,
+                runtime: test_runtime(),
+            })
         });
 
         // Deterministic shuffling for tests: reverse the endpoints
-        policy.shuffler = Arc::new(|endpoints| {
+        env.policy.shuffler = Arc::new(|endpoints| {
             endpoints.reverse();
         });
 
-        let controller = Box::new(TestChannelController { tx_events: tx });
-        (rx, policy, controller)
+        env
     }
 
-    fn expect_new_subchannel(rx: &mpsc::Receiver<TestEvent>) -> Arc<dyn Subchannel> {
-        match rx.try_recv() {
-            Ok(TestEvent::NewSubchannel(sc)) => sc,
-            Ok(other) => panic!("expected NewSubchannel, got {:?}", other),
-            Err(e) => panic!("expected NewSubchannel, got error: {:?}", e),
-        }
-    }
-
-    fn expect_connect(rx: &mpsc::Receiver<TestEvent>) -> Address {
-        match rx.try_recv() {
-            Ok(TestEvent::Connect(addr)) => addr,
-            Ok(other) => panic!("expected Connect, got {:?}", other),
-            Err(e) => panic!("expected Connect, got error: {:?}", e),
-        }
-    }
-
-    fn expect_picker_update(rx: &mpsc::Receiver<TestEvent>) -> LbState {
-        match rx.try_recv() {
-            Ok(TestEvent::UpdatePicker(state)) => state,
-            Ok(other) => panic!("expected UpdatePicker, got {:?}", other),
-            Err(e) => panic!("expected UpdatePicker, got error: {:?}", e),
-        }
-    }
-
-    fn expect_request_resolution(rx: &mpsc::Receiver<TestEvent>) {
-        match rx.try_recv() {
-            Ok(TestEvent::RequestResolution) => {}
-            Ok(other) => panic!("expected RequestResolution, got {:?}", other),
-            Err(e) => panic!("expected RequestResolution, got error: {:?}", e),
-        }
-    }
-
-    fn expect_schedule_work(rx: &mpsc::Receiver<TestEvent>) {
-        match rx.try_recv() {
-            Ok(TestEvent::ScheduleWork(_)) => {}
-            Ok(other) => panic!("expected ScheduleWork, got {:?}", other),
-            Err(e) => panic!("expected ScheduleWork, got error: {:?}", e),
-        }
-    }
-
-    // Helper to simulate a basic connection against a list of
-    // addresses. Returns the event receiver for inspection. Does not imply
-    // that the connection succeeded or failed.
-    fn simulate_connection(
-        addrs: Vec<&str>,
-        attrs: Option<crate::attributes::Attributes>,
-    ) -> (
-        mpsc::Receiver<TestEvent>,
-        PickFirstPolicy,
-        Box<TestChannelController>,
-    ) {
-        let (rx, mut policy, mut controller) = setup();
-        let addrs_len = addrs.len();
-        let endpoints = create_endpoints(addrs, attrs);
-        policy
-            .resolver_update(
-                ResolverUpdate {
-                    endpoints: Ok(endpoints),
-                    ..Default::default()
-                },
-                None,
-                controller.as_mut(),
-            )
-            .unwrap();
-
-        for _ in 0..addrs_len {
-            expect_new_subchannel(&rx);
+    impl TestEnv<PickFirstPolicy> {
+        // Sends a resolver update for `addrs`, and verifies that the policy
+        // creates their subchannels, asks the first one to connect, and
+        // reports CONNECTING. Returns the subchannels, in address order.
+        fn simulate_connection(&mut self, addrs: &[&str]) -> Vec<Arc<dyn Subchannel>> {
+            self.send_resolver_update(create_endpoints(addrs)).unwrap();
+            let subchannels = self.expect_new_subchannels(addrs);
+            self.expect_connect_to(addrs[0]);
+            self.expect_queuing_picker();
+            subchannels
         }
 
-        expect_connect(&rx);
+        // Calls simulate_connection, makes the first address READY, and
+        // verifies that the policy selects it.
+        fn simulate_successful_connection(&mut self, addrs: &[&str]) -> Vec<Arc<dyn Subchannel>> {
+            let subchannels = self.simulate_connection(addrs);
+            self.send_subchannel_update(&subchannels[0], &SubchannelState::ready());
+            self.expect_ready_picker(&subchannels[0]);
+            subchannels
+        }
 
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Connecting);
+        // Calls simulate_connection and fails the first address with
+        // "connection refused". Events resulting from the failure are left for
+        // the caller to verify.
+        fn simulate_failed_connection(&mut self, addrs: &[&str]) -> Vec<Arc<dyn Subchannel>> {
+            let subchannels = self.simulate_connection(addrs);
+            self.send_subchannel_update(
+                &subchannels[0],
+                &SubchannelState::transient_failure("connection refused"),
+            );
+            subchannels
+        }
 
-        (rx, policy, controller)
-    }
+        // Advances virtual time by `duration` on the paused Tokio runtime,
+        // yielding before and after so spawned timer tasks can register on the
+        // timer wheel and schedule their completion work.
+        async fn advance_time(&mut self, duration: Duration) {
+            tokio::task::yield_now().await;
+            tokio::time::advance(duration).await;
+            tokio::task::yield_now().await;
+        }
 
-    fn simulate_successful_connection(
-        addrs: Vec<&str>,
-        attrs: Option<crate::attributes::Attributes>,
-    ) -> (
-        mpsc::Receiver<TestEvent>,
-        PickFirstPolicy,
-        Box<TestChannelController>,
-    ) {
-        let (rx, mut policy, mut controller) = simulate_connection(addrs, attrs);
+        // Advances the paused clock past the Connection Attempt Delay, letting
+        // any pending timer fire.
+        async fn advance_past_timer(&mut self) {
+            self.advance_time(CONNECTION_ATTEMPT_DELAY + Duration::from_millis(1))
+                .await;
+        }
 
-        // Simulating READY for addr1.
-        let sc1 = policy.subchannels[0].clone();
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Ready,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
-        (rx, policy, controller)
-    }
+        /// Sends a resolver update with `endpoints` and resolution note
+        /// `note`, using the default config.
+        fn send_resolver_update_with_note(
+            &mut self,
+            endpoints: Vec<Endpoint>,
+            note: &str,
+        ) -> Result<(), String> {
+            let update = ResolverUpdate {
+                endpoints: Ok(endpoints),
+                resolution_note: Some(note.to_string()),
+                ..Default::default()
+            };
+            self.policy
+                .resolver_update(update, &PickFirstConfig::default(), &mut self.tcc)
+        }
 
-    fn simulate_failed_connection(
-        addrs: Vec<&str>,
-        attrs: Option<crate::attributes::Attributes>,
-    ) -> (
-        mpsc::Receiver<TestEvent>,
-        PickFirstPolicy,
-        Box<TestChannelController>,
-    ) {
-        let (rx, mut policy, mut controller) = simulate_connection(addrs, attrs);
-
-        // Simulating TransientFailure for addr1.
-        let sc1 = policy.subchannels[0].clone();
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::TransientFailure,
-                last_connection_error: Some("connection refused".to_string()),
-            },
-            controller.as_mut(),
-        );
-        (rx, policy, controller)
-    }
-
-    // The LB can successfully connect to the first address, and updates the
-    // picker to READY with the correct subchannel.
-    #[tokio::test]
-    async fn test_pick_first_basic_connection() {
-        let addrs = vec!["addr1", "addr2"];
-        let (rx, _, _) = simulate_successful_connection(addrs, None);
-
-        // Should update picker to READY with sc1.
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
-        let res = state.picker.pick(&RequestHeaders::default());
-        match res {
-            PickResult::Pick(pick) => {
-                assert_eq!(pick.subchannel.address().address.to_string(), "addr1")
-            }
-            other => panic!("unexpected pick result {:?}", other),
+        // Lets the Connection Attempt Delay timer fire, and delivers the
+        // resulting work to the policy. Requires a paused clock. Yields before
+        // and after advancing the clock, so that the timer task can register
+        // its sleep, and then schedule its work.
+        async fn fire_timer(&mut self) {
+            self.advance_past_timer().await;
+            self.run_work();
         }
     }
 
     // If the first address fails, the LB should failover to the second address.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_failover() {
-        let (rx, mut policy, mut controller) =
-            simulate_failed_connection(vec!["addr1", "addr2"], None);
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
 
         // Should connect to addr2.
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr2");
+        env.expect_connect_to("addr2");
 
         // Simulate addr2 succeeding.
-        let sc2 = policy.subchannels[1].clone();
-        policy.subchannel_update(
-            sc2,
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Ready,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
-
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
+        env.send_subchannel_update(&scs[1], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[1]);
+        env.expect_no_events();
     }
 
     // Ensures that if a subchannel is already selected, and is still present in
     // the new resolver update, the LB will keep using it and not switch to a
     // different subchannel.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_stickiness() {
-        let (rx, mut policy, mut controller) =
-            simulate_successful_connection(vec!["addr1", "addr2"], None);
-
-        // Expect `UpdatePicker(Ready)`.
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
+        let mut env = new_env();
+        let scs = env.simulate_successful_connection(&["addr1", "addr2"]);
 
         // New resolver update including addr1.
-        let endpoints_new = create_endpoints(vec!["addr2", "addr1", "addr3"], None);
-        policy
-            .resolver_update(
-                ResolverUpdate {
-                    endpoints: Ok(endpoints_new),
-                    ..Default::default()
-                },
-                None,
-                controller.as_mut(),
-            )
-            .unwrap();
+        let endpoints_new = create_endpoints(&["addr2", "addr1", "addr3"]);
+        env.send_resolver_update(endpoints_new).unwrap();
 
-        // Should create new subchannel for addr2 (was cleared by cleanup).
-        let sc2 = expect_new_subchannel(&rx);
-        assert_eq!(sc2.address().address.to_string(), "addr2");
-        // Should create new subchannel for addr3 (was not in previous list).
-        let sc3 = expect_new_subchannel(&rx);
-        assert_eq!(sc3.address().address.to_string(), "addr3");
+        // Should create new subchannels for addr2 (was cleared by cleanup) and
+        // addr3 (was not in previous list).
+        env.expect_new_subchannels(&["addr2", "addr3"]);
 
         // Should NOT have any more events (no Connect, no UpdatePicker),
         // because it stuck to the original selected subchannel.
-        assert!(rx.try_recv().is_err(), "unexpected event");
+        env.expect_no_events();
 
-        assert_eq!(
-            policy
-                .selected
-                .as_ref()
-                .unwrap()
-                .address()
-                .address
-                .to_string(),
-            "addr1"
-        );
-    }
-
-    // If all addresses fail during a connection pass, the LB should update to
-    // TransientFailure and request re-resolution.
-    #[tokio::test]
-    async fn test_pick_first_exhaustion() {
-        let (rx, policy, controller) = simulate_failed_connection(vec!["addr1"], None);
-
-        // Should update picker to TransientFailure.
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
-
-        // Should request re-resolution.
-        expect_request_resolution(&rx);
+        // addr1 is still selected: only the selected subchannel going IDLE
+        // moves the policy to IDLE.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_picker_state(ConnectivityState::Idle);
+        env.expect_no_events();
     }
 
     // Shuffling and interleaving of addresses is deterministic and correct
     // based on the provided shuffler and config.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_shuffling_and_interleaving_deterministic() {
-        let (rx, mut policy, mut controller) = setup();
+        let mut env = new_env();
 
         // Enable shuffling in config.
         let config = PickFirstConfig {
@@ -1040,56 +948,13 @@ mod test {
         // EP2: [V6_2]
         // EP3: [V4_2]
         let endpoints = vec![
-            Endpoint {
-                addresses: vec![
-                    Address {
-                        address: crate::byte_str::ByteStr::from("::1".to_string()),
-                        network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
-                        ..Default::default()
-                    },
-                    Address {
-                        address: crate::byte_str::ByteStr::from("127.0.0.1".to_string()),
-                        network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
-            Endpoint {
-                addresses: vec![Address {
-                    address: crate::byte_str::ByteStr::from("::2".to_string()),
-                    network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            Endpoint {
-                addresses: vec![Address {
-                    address: crate::byte_str::ByteStr::from("127.0.0.2".to_string()),
-                    network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
+            endpoint(&["::1", "127.0.0.1"]),
+            endpoint(&["::2"]),
+            endpoint(&["127.0.0.2"]),
         ];
 
-        policy
-            .resolver_update(
-                ResolverUpdate {
-                    endpoints: Ok(endpoints),
-                    ..Default::default()
-                },
-                Some(&config),
-                controller.as_mut(),
-            )
+        env.send_resolver_update_with_config(endpoints, &config)
             .unwrap();
-
-        const NUM_ADDRS: usize = 4;
-        let mut resulting_addrs = Vec::with_capacity(NUM_ADDRS);
-        for _ in 0..NUM_ADDRS {
-            let sc = expect_new_subchannel(&rx);
-            resulting_addrs.push(sc.address().address.to_string());
-        }
 
         // Mock shuffler reverses endpoints: [EP3, EP2, EP1]
         // EP3: [127.0.0.2] (V4)
@@ -1101,348 +966,181 @@ mod test {
         // IPv4: [127.0.0.2, 127.0.0.1]
         //
         // Interleaved: [::2, 127.0.0.2, ::1, 127.0.0.1]
-        let expected = vec!["::2", "127.0.0.2", "::1", "127.0.0.1"];
-        assert_eq!(
-            resulting_addrs, expected,
-            "Interleaving or shuffling failed"
-        );
+        env.expect_new_subchannels(&["::2", "127.0.0.2", "::1", "127.0.0.1"]);
+        env.expect_connect_to("::2");
+        env.expect_queuing_picker();
+        env.expect_no_events();
     }
 
     // De-duplicate addresses that appear multiple times within the same
     // endpoint, and across different endpoints. One subchannel each.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_duplicate_de_duplication() {
-        let (rx, mut policy, mut controller) = setup();
+        let mut env = new_env();
 
-        // Create endpoints with duplicates.
-        let endpoints = vec![
-            Endpoint {
-                addresses: vec![
-                    Address {
-                        address: crate::byte_str::ByteStr::from("addr1".to_string()),
-                        ..Default::default()
-                    },
-                    Address {
-                        address: crate::byte_str::ByteStr::from("addr1".to_string()),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
-            Endpoint {
-                addresses: vec![
-                    Address {
-                        address: crate::byte_str::ByteStr::from("addr2".to_string()),
-                        ..Default::default()
-                    },
-                    Address {
-                        address: crate::byte_str::ByteStr::from("addr1".to_string()),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
-        ];
-
-        policy
-            .resolver_update(
-                ResolverUpdate {
-                    endpoints: Ok(endpoints),
-                    ..Default::default()
-                },
-                None,
-                controller.as_mut(),
-            )
-            .unwrap();
-
-        // Should only create subchannels for addr1 and addr2 (2 unique addrs).
-        let sc1 = expect_new_subchannel(&rx);
-        assert_eq!(sc1.address().address.to_string(), "addr1");
-        let sc2 = expect_new_subchannel(&rx);
-        assert_eq!(sc2.address().address.to_string(), "addr2");
-
-        // Verify no 3rd subchannel was created.
-        while let Ok(event) = rx.try_recv() {
-            if let TestEvent::NewSubchannel(_) = event {
-                panic!("Duplicate subchannel created");
-            }
+        // Create endpoints with duplicates. The addresses are not TCP, so this
+        // also checks that every non-TCP address survives the interleaving.
+        let mut endpoints = vec![endpoint(&["addr1", "addr1"]), endpoint(&["addr2", "addr1"])];
+        for addr in endpoints.iter_mut().flat_map(|ep| ep.addresses.iter_mut()) {
+            addr.network_type = crate::client::name_resolution::UNIX_NETWORK_TYPE;
         }
 
-        assert_eq!(policy.subchannels.len(), 2, "De-duplication failed");
+        env.send_resolver_update(endpoints).unwrap();
+
+        // Should only create subchannels for addr1 and addr2 (2 unique addrs).
+        env.expect_new_subchannels(&["addr1", "addr2"]);
+
+        // Verify no 3rd subchannel was created.
+        env.expect_connect_to("addr1");
+        env.expect_queuing_picker();
+        env.expect_no_events();
     }
 
     // If the resolver update contains no addresses, the LB should clear
     // subchannels, update to TransientFailure, and request re-resolution.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_empty_update_clears_state() {
-        let (rx, mut policy, mut controller) =
-            simulate_successful_connection(vec!["addr1", "addr2"], None);
-
-        // Verify that the policy produced a picker that was READY.
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
-
-        while rx.try_recv().is_ok() {}
+        let mut env = new_env();
+        env.simulate_successful_connection(&["addr1", "addr2"]);
 
         // Send empty update.
-        let res = policy.resolver_update(
-            ResolverUpdate {
-                endpoints: Ok(vec![]),
-                ..Default::default()
-            },
-            None,
-            controller.as_mut(),
-        );
+        let res = env.send_resolver_update(vec![]);
 
-        assert!(res.is_err());
+        assert_eq!(res, Err("empty address list".to_string()));
 
         // Check picker is in TransientFailure.
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
+        env.expect_failing_picker("empty address list");
 
         // Check that re-resolution was requested.
-        expect_request_resolution(&rx);
+        env.expect_request_resolution();
+        env.expect_no_events();
     }
 
-    // If the timer expires during a connection pass, the LB should advance to
-    // the next subchannel and trigger a connection attempt.
-    #[tokio::test]
-    async fn test_pick_first_timer_advancement() {
-        let (rx, mut policy, mut controller) = simulate_connection(vec!["addr1", "addr2"], None);
+    // The resolution note is added to connection failures.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_connection_failure_includes_resolution_note() {
+        let mut env = new_env();
+        env.send_resolver_update_with_note(create_endpoints(&["addr1"]), "note")
+            .unwrap();
+        let sc1 = env.expect_new_subchannel_for("addr1");
+        env.expect_connect_to("addr1");
+        env.expect_queuing_picker();
 
-        // Simulate timer expiration by setting the flag directly.
-        policy
-            .timer
-            .as_ref()
-            .unwrap()
-            .expired
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        env.send_subchannel_update(
+            &sc1,
+            &SubchannelState::transient_failure("connection refused"),
+        );
 
-        // Manually call work() to process the timer expiration.
-        policy.work(None, controller.as_mut());
+        env.expect_failing_picker("connection refused (note)");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
 
-        // Expect Connect event for addr2 due to timer expiration.
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr2");
+    // The resolver's resolution note is added to the error of the
+    // TransientFailure picker, e.g. to explain why the address list is empty.
+    // Each resolver update replaces the resolution note, so a note isn't used
+    // after an update without one.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_resolution_note_replaced_by_next_update() {
+        let mut env = new_env();
+        let res = env.send_resolver_update_with_note(vec![], "old note");
+        assert_eq!(res, Err("empty address list (old note)".to_string()));
+        env.expect_failing_picker("empty address list (old note)");
+        env.expect_request_resolution();
+
+        let res = env.send_resolver_update(vec![]);
+
+        assert_eq!(res, Err("empty address list".to_string()));
+        env.expect_failing_picker("empty address list");
+        env.expect_request_resolution();
+        env.expect_no_events();
     }
 
     // If all addresses fail during a connection pass, the LB should enter
     // steady state and monitor for backoff expiry to retry connections.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_steady_state_retries() {
-        let (rx, mut policy, mut controller) = simulate_failed_connection(vec!["addr1"], None);
-        let sc1 = policy.subchannels[0].clone();
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1"]);
 
         // Expect UpdatePicker(TransientFailure) and RequestResolution.
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
-        expect_request_resolution(&rx);
-
-        // Ensure steady state was entered.
-        assert!(policy.steady_state.is_some());
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
 
         // Simulate addr1 transitioning to IDLE (backoff over).
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Idle,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
         // Should automatically call connect() again.
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr1");
+        env.expect_connect_to("addr1");
+        env.expect_no_events();
     }
 
-    // If the LB is in steady state, and a new address becomes ready, it should
-    // switch to it immediately. If the current active address goes idle, it
-    // should trigger a retry, but should not switch back to it until it reports
-    // ready.
-    #[tokio::test]
+    // A subchannel that returns to IDLE during the first pass is not retried
+    // until the first pass completes. Entering steady state connects it
+    // immediately, steady state retries it on IDLE, and the policy switches to
+    // a subchannel as soon as it becomes READY (gRFC A61).
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_steady_state_multi_backend() {
-        let (rx, mut policy, mut controller) =
-            simulate_failed_connection(vec!["addr1", "addr2"], None);
-        let sc1 = policy.subchannels[0].clone();
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
 
         // Should failover to addr2: expect Connect(addr2).
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr2");
+        env.expect_connect_to("addr2");
 
         // While addr2 is connecting, simulate addr1 going IDLE (backoff over).
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Idle,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
         // We should NOT reconnect to addr1 during the first pass.
-        // Wait a bit to ensure no event is sent.
-        assert!(rx.try_recv().is_err(), "unexpected event");
+        env.expect_no_events();
 
         // Now fail addr2 to complete first pass.
-        let sc2 = policy.subchannels[1].clone();
-        policy.subchannel_update(
-            sc2.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::TransientFailure,
-                last_connection_error: Some("connection refused".to_string()),
-            },
-            controller.as_mut(),
+        env.send_subchannel_update(
+            &scs[1],
+            &SubchannelState::transient_failure("connection refused"),
         );
 
-        // Expect UpdatePicker(TransientFailure), RequestResolution, and Connect(addr1) from first pass exhaustion.
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
-        expect_request_resolution(&rx);
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr1");
-
-        // Confirm LB is in steady state.
-        assert!(policy.steady_state.is_some());
+        // Expect UpdatePicker(TransientFailure), RequestResolution, and
+        // Connect(addr1) from first pass exhaustion.
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+        env.expect_connect_to("addr1");
 
         // Simulate addr1 going IDLE again.
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Idle,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
         // Now it should automatically call connect() again.
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr1");
+        env.expect_connect_to("addr1");
 
         // Simulate addr1 successfully connecting and becoming READY.
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Ready,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
 
         // The policy should switch to it immediately (enter READY state).
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
-        let res = state.picker.pick(&RequestHeaders::default());
-        match res {
-            PickResult::Pick(pick) => {
-                assert_eq!(pick.subchannel.address().address.to_string(), "addr1");
-            }
-            other => panic!("unexpected pick result {:?}", other),
-        }
-    }
-
-    // If the LB is in steady state, and all addresses fail, it should trigger a
-    // re-resolution. If one of the addresses goes idle during this time, it
-    // should trigger an immediate connection attempt, rather than waiting for
-    // the timer. This prevents the load balancer from getting stuck in idle if
-    // all addresses fail at the same time.
-    #[tokio::test]
-    async fn test_pick_first_steady_state_stuck_idle_prevention() {
-        let (rx, mut policy, mut controller) =
-            simulate_failed_connection(vec!["addr1", "addr2"], None);
-        let sc1 = policy.subchannels[0].clone();
-
-        // Expect Connect(addr2).
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr2");
-
-        // Simulate addr1 backing off and transitioning to IDLE early
-        // (while addr2 is still connecting).
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Idle,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
-
-        // Expect NO events yet because first pass is still active.
-        assert!(rx.try_recv().is_err(), "unexpected event during first pass");
-
-        // Fail addr2 to exhaust the first pass.
-        let sc2 = policy.subchannels[1].clone();
-        policy.subchannel_update(
-            sc2,
-            &SubchannelState {
-                connectivity_state: ConnectivityState::TransientFailure,
-                last_connection_error: Some("connection refused".to_string()),
-            },
-            controller.as_mut(),
-        );
-
-        // Expect UpdatePicker(TransientFailure) and RequestResolution from
-        // exhaustion.
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
-        expect_request_resolution(&rx);
-
-        // Expect an immediate Connect(addr1) event triggered by the exhaustion
-        // loop sweeping up the early IDLE subchannel.
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr1");
+        env.expect_ready_picker(&scs[0]);
+        env.expect_no_events();
     }
 
     // This test is meant to validate that if a new address with different
     // attributes is sent as part of a resolver update, the policy treats it as
     // a different address and creates a new subchannel for it, rather than
     // ignoring it as a duplicate.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_address_update_with_attributes() {
         let addr = "addr1";
-        let (rx, mut policy, mut controller) = simulate_connection(vec![addr], None);
+        let mut env = new_env();
+        let scs = env.simulate_connection(&[addr]);
 
         // Push same address but with attributes.
-        let attrs = crate::attributes::Attributes::new().add("metadata_value".to_string());
-        let endpoints_updated = create_endpoints(vec![addr], Some(attrs));
+        let mut endpoint_updated = endpoint(&[addr]);
+        endpoint_updated.addresses[0].attributes =
+            crate::attributes::Attributes::new().add("metadata_value".to_string());
 
-        policy
-            .resolver_update(
-                ResolverUpdate {
-                    endpoints: Ok(endpoints_updated),
-                    ..Default::default()
-                },
-                None,
-                controller.as_mut(),
-            )
-            .unwrap();
+        env.send_resolver_update(vec![endpoint_updated]).unwrap();
 
         // This should be a different subchannel due to different attributes.
-        // Therefore, expect a new TestEvent::NewSubchannel event to be emitted.
-        let mut found_new_subchannel = false;
-        while let Ok(event) = rx.try_recv() {
-            if let TestEvent::NewSubchannel(_) = event {
-                found_new_subchannel = true;
-                break;
-            }
-        }
-
-        assert!(
-            found_new_subchannel,
-            "Policy failed to recreate subchannel when address attributes mutated."
-        );
+        let sc = env.expect_new_subchannel_for(addr);
+        assert_ne!(sc.address(), scs[0].address());
+        env.expect_connect_to(addr);
+        env.expect_no_events();
     }
 
     // If a resolver error is received while the LB is in the process of
@@ -1450,179 +1148,221 @@ mod test {
     // clear the existing addresses, as long as there are still valid addresses
     // in the LB. This ensures that transient resolver errors do not cause
     // unnecessary disruption to active connection attempts.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_resolver_error_during_connecting() {
-        let (rx, mut policy, mut controller) = simulate_connection(vec!["addr1"], None);
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1"]);
 
         // Simulate resolver error arriving.
         let resolver_error = "dns resolution failed".to_string();
-        policy
-            .resolver_update(
-                ResolverUpdate {
-                    endpoints: Err(resolver_error.clone()),
-                    ..Default::default()
-                },
-                None,
-                controller.as_mut(),
-            )
-            .unwrap();
+        env.send_resolver_error(resolver_error).unwrap();
 
         // Resolver errors received during active connection attempts should NOT
         // abort the attempt or force TransientFailure immediately if the load
         // balancer still has valid addresses.
         // Expect NO events to be emitted (no UpdatePicker/RequestResolution).
-        assert!(
-            rx.try_recv().is_err(),
-            "Unexpected event after resolver error"
-        );
+        env.expect_no_events();
 
-        // Verify internal state did not clear endpoints.
-        assert!(
-            !policy.subchannels.is_empty(),
-            "Subchannels erroneously cleared by resolver error."
-        );
+        // The in-progress connection attempt is still honored.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.expect_no_events();
     }
 
     // Out-of-Order Failure Detection
     // Ensures the policy waits for all parallel connection attempts to drop
     // before failing the channel.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_happy_eyeballs_out_of_order_failure() {
-        let (rx, mut policy, mut controller) = simulate_connection(vec!["addr1", "addr2"], None);
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
 
-        // 1. Simulate Happy Eyeballs timer firing to launch parallel connection
+        // Simulate Happy Eyeballs timer firing to launch parallel connection
         // to addr2.
-        policy
-            .timer
-            .as_ref()
-            .unwrap()
-            .expired
-            .store(true, Ordering::SeqCst);
-        policy.work(None, controller.as_mut());
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
 
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr2");
-
-        // 2. Simulate addr2 failing first while addr1 is still in flight.
-        let sc2 = policy.subchannels[1].clone();
-        policy.subchannel_update(
-            sc2,
-            &SubchannelState {
-                connectivity_state: ConnectivityState::TransientFailure,
-                last_connection_error: Some("addr2 failed".to_string()),
-            },
-            controller.as_mut(),
-        );
+        // Simulate addr2 failing first while addr1 is still in flight.
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
 
         // Verify policy does NOT enter TransientFailure yet.
-        assert!(rx.try_recv().is_err(), "unexpected premature event");
+        env.expect_no_events();
 
-        // 3. Simulate addr1 failing. Pass is now fully exhausted.
-        let sc1 = policy.subchannels[0].clone();
-        policy.subchannel_update(
-            sc1,
-            &SubchannelState {
-                connectivity_state: ConnectivityState::TransientFailure,
-                last_connection_error: Some("addr1 failed".to_string()),
-            },
-            controller.as_mut(),
-        );
+        // Simulate addr1 failing. Pass is now fully exhausted.
+        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
 
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
+        env.expect_failing_picker("addr1 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
     }
 
     // Freshest Error Caching (Steady State)
     // Ensures background failures during Steady State continuously overwrite
     // stale connection errors.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_steady_state_freshest_error() {
-        let (rx, mut policy, mut controller) = simulate_failed_connection(vec!["addr1"], None);
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1"]);
 
         // Consume exhaustion events.
-        let state = expect_picker_update(&rx);
-        assert_eq!(
-            state.connectivity_state,
-            ConnectivityState::TransientFailure
-        );
-        expect_request_resolution(&rx);
-        assert!(policy.steady_state.is_some());
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
 
-        // Simulate background failure during Steady State with net-new error telemetry.
-        let sc1 = policy.subchannels[0].clone();
-        policy.subchannel_update(
-            sc1,
-            &SubchannelState {
-                connectivity_state: ConnectivityState::TransientFailure,
-                last_connection_error: Some("steady state network drop".to_string()),
-            },
-            controller.as_mut(),
+        // Simulate background failure during Steady State with net-new error
+        // telemetry. With one subchannel, every failure in steady state
+        // reaches the failure count that triggers re-resolution.
+        env.send_subchannel_update(
+            &scs[0],
+            &SubchannelState::transient_failure("steady state network drop"),
         );
+        env.expect_request_resolution();
 
-        // Verify policy caches the freshest unselected error.
-        assert_eq!(
-            policy.last_connection_error.as_deref(),
-            Some("steady state network drop")
-        );
+        // Verify policy caches the freshest error: a new pass over the same
+        // address finds its subchannel in TransientFailure, and reports that
+        // error.
+        env.send_resolver_update(create_endpoints(&["addr1"]))
+            .unwrap();
+        env.expect_failing_picker("steady state network drop");
+        env.expect_request_resolution();
+        env.expect_no_events();
     }
 
     // Tests that when a selected subchannel disconnects (transitions to Idle),
     // the policy reports an Idle state and uses an IdlePicker.
     // When an RPC occurs, the IdlePicker schedules work, and the policy
     // reconnects when the work scheduler runs.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pick_first_disconnect_to_idle_and_reconnect() {
-        let (rx, mut policy, mut controller) = simulate_successful_connection(vec!["addr1"], None);
+        let mut env = new_env();
+        let scs = env.simulate_successful_connection(&["addr1", "addr2"]);
 
-        // 1. Consume the initial Ready picker update.
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
-        let res = state.picker.pick(&RequestHeaders::default());
-        let sc1 = match res {
-            PickResult::Pick(pick) => {
-                assert_eq!(pick.subchannel.address().address.to_string(), "addr1");
-                pick.subchannel
-            }
-            other => panic!("unexpected pick result {:?}", other),
-        };
+        // Simulate the subchannel disconnecting (transitioning to Idle).
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
-        // 2. Simulate the subchannel disconnecting (transitioning to Idle).
-        policy.subchannel_update(
-            sc1.clone(),
-            &SubchannelState {
-                connectivity_state: ConnectivityState::Idle,
-                last_connection_error: None,
-            },
-            controller.as_mut(),
-        );
+        // Verify the policy updates the picker to Idle state.
+        let idle_picker = env.expect_picker_state(ConnectivityState::Idle);
 
-        // 3. Verify the policy updates the picker to Idle state.
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Idle);
-        let idle_picker = state.picker;
+        // At this point, there should be no more events, as we are waiting for
+        // an RPC.
+        env.expect_no_events();
 
-        // At this point, there should be no more events, as we are waiting for an RPC.
-        assert!(rx.try_recv().is_err(), "unexpected event");
-
-        // 4. Simulate an RPC (pick) happening.
-        let pick_result = idle_picker.pick(&RequestHeaders::default());
+        // Simulate an RPC (pick) happening.
+        let pick_result = idle_picker.pick(PickOptions::new(
+            &test_utils::new_request_headers(),
+            &CallOptions::new(),
+        ));
         assert!(matches!(pick_result, PickResult::Queue));
 
-        // 5. The picker should schedule work.
-        expect_schedule_work(&rx);
+        // The picker should schedule work. Run it to execute the scheduled
+        // connection attempt.
+        env.run_work();
 
-        // 6. Call work to execute the scheduled connection attempt.
-        policy.work(None, controller.as_mut());
+        // Verify that the policy initiates a reconnection to addr1, and the
+        // picker goes to Connecting.
+        env.expect_connect_to("addr1");
+        env.expect_queuing_picker();
+        env.expect_no_events();
+    }
 
-        // 7. Verify that the policy initiates a reconnection to addr1.
-        let addr = expect_connect(&rx);
-        assert_eq!(addr.address.to_string(), "addr1");
+    // Tests that exit_idle is a no-op before the first resolver update or
+    // while Connecting or Ready.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_exit_idle() {
+        let mut env = new_env();
 
-        // And the picker goes to Connecting.
-        let state = expect_picker_update(&rx);
-        assert_eq!(state.connectivity_state, ConnectivityState::Connecting);
+        // Before any resolver update (Idle, but subchannels is empty),
+        // exit_idle should be a no-op.
+        env.policy.exit_idle(&mut env.tcc);
+        env.expect_no_events();
+
+        // While Connecting, exit_idle should be a no-op.
+        let scs = env.simulate_connection(&["addr1"]);
+
+        env.policy.exit_idle(&mut env.tcc);
+        env.expect_no_events();
+
+        // While Ready, exit_idle should be a no-op and keep the selected
+        // subchannel active.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+
+        env.policy.exit_idle(&mut env.tcc);
+        env.expect_no_events();
+    }
+
+    // An earlier connection attempt that succeeds after the timer moved the
+    // pass on is selected, and the running timer is cancelled (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_earlier_attempt_ready_cancels_timer() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2", "addr3", "addr4"]);
+
+        // Each timer moves the pass on and starts the next attempt's timer: the
+        // second timer fires only because the first one started it.
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+        env.fire_timer().await;
+        env.expect_connect_to("addr3");
+
+        // addr1's attempt, from two timers back, succeeds and is selected.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+
+        // No timer fires: the timer for addr3's attempt was cancelled.
+        env.advance_past_timer().await;
+        env.expect_no_events();
+    }
+
+    // When the current connection attempt fails, the next attempt starts at
+    // once with its own Connection Attempt Delay timer; the failed attempt's
+    // timer is cancelled (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_attempt_failure_restarts_timer() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
+
+        // addr1 fails partway through its delay; addr2 is attempted at once.
+        env.advance_time(CONNECTION_ATTEMPT_DELAY / 2).await;
+        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
+
+        // Past addr1's original deadline, but before addr2's: nothing fires.
+        env.advance_time(CONNECTION_ATTEMPT_DELAY * 3 / 4).await;
+        env.expect_no_events();
+
+        // addr2's own timer fires 250ms after its attempt started, moving the
+        // pass on to addr3.
+        env.advance_time(CONNECTION_ATTEMPT_DELAY / 4 + Duration::from_millis(1))
+            .await;
+        env.run_work();
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
+    }
+
+    // Timer work from an earlier first pass, delivered after a resolver update
+    // started a new pass, does not move the new pass on.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_stale_timer_work_ignored_in_new_pass() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1", "addr2"]);
+
+        // Hold the timer's work, as if the resolver update was handled before
+        // it. The new pass reuses the subchannels and starts over at addr1.
+        env.advance_past_timer().await;
+        let timer_work = env.expect_schedule_work();
+        env.send_resolver_update(create_endpoints(&["addr1", "addr2"]))
+            .unwrap();
+        env.expect_connect_to("addr1");
+        env.expect_no_events();
+
+        // The stale work does not move the new pass on to addr2.
+        env.policy.work(timer_work, &mut env.tcc);
+        env.expect_no_events();
+
+        // The new pass's own timer moves it on to addr2.
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
     }
 }

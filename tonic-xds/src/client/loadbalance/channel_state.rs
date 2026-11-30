@@ -1,4 +1,28 @@
-//! Type-state wrappers for LbChannel lifecycle management.
+/*
+ *
+ * Copyright 2025 gRPC authors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ */
+
+//! Type-state wrappers for endpoint channel lifecycle management.
 //!
 //! Each state is a separate struct, and transitions consume the old state (move semantics).
 //! This prevents using a channel in an invalid state at compile time.
@@ -18,10 +42,10 @@
 //! manage multiple in-flight state changes and handle cancellation by key.
 //!
 //! The state types hold the raw service `S` directly. In-flight tracking and
-//! load reporting are handled separately by [`LbChannel`] at the pool level.
+//! load reporting are the inner service's concern (see
+//! [`EndpointChannel`](crate::client::endpoint::EndpointChannel)).
 //!
 //! [`KeyedFutures`]: crate::client::loadbalance::keyed_futures::KeyedFutures
-//! [`LbChannel`]: crate::client::loadbalance::channel::LbChannel
 
 use std::future::Future;
 use std::pin::Pin;
@@ -34,7 +58,7 @@ use pin_project_lite::pin_project;
 use tower::Service;
 use tower::load::Load;
 
-use crate::client::endpoint::{Connector, EndpointAddress};
+use crate::client::endpoint::{Connector, EndpointAddress, XdsEndpoint};
 use crate::client::loadbalance::outlier_detection::OutlierStatsRegistry;
 use crate::common::async_util::BoxFuture;
 
@@ -192,11 +216,19 @@ impl OutlierChannelState {
     /// Decrement the multiplier, saturating at zero. Atomic against
     /// concurrent `try_eject` and other decrements.
     pub(crate) fn decrement_multiplier(&self) {
+        // TODO: Switch to `try_update` and remove this allow once MSRV >= 1.95.
+        #[allow(deprecated)]
         let _ = self
             .ejection_multiplier
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 if v > 0 { Some(v - 1) } else { None }
             });
+    }
+
+    /// Clear the multiplier. Only meant for the sweep task, which is the sole
+    /// writer that raises it, so the plain store can't lose an ejection.
+    pub(crate) fn reset_multiplier(&self) {
+        self.ejection_multiplier.store(0, Ordering::Relaxed);
     }
 
     /// Test-only multiplier setter for driving housekeeping without
@@ -229,22 +261,23 @@ pub(crate) enum UnejectedChannel<S> {
 // IdleChannel
 // ---------------------------------------------------------------------------
 
-/// An idle channel that only stores an address. It is the entry point for
+/// An idle channel that only stores its endpoint. It is the entry point for
 /// starting a connection attempt.
 pub(crate) struct IdleChannel {
-    addr: EndpointAddress,
+    endpoint: Arc<XdsEndpoint>,
 }
 
 impl IdleChannel {
-    pub(crate) fn new(addr: EndpointAddress) -> Self {
-        Self { addr }
+    #[cfg(test)]
+    pub(crate) fn new(endpoint: impl Into<XdsEndpoint>) -> Self {
+        Arc::new(endpoint.into()).into()
     }
 
     /// Start connecting to the endpoint. Consumes the idle channel.
     /// The resolved [`ReadyChannel`] will carry the
-    /// `Arc<OutlierChannelState>` from `registry.add_channel(addr)` —
-    /// idempotent, so a re-discovered or reconnected address keeps
-    /// its existing counters and ejection state.
+    /// `Arc<OutlierChannelState>` from `registry.add_channel(addr)`, keyed
+    /// by the primary address — idempotent, so a re-discovered or
+    /// reconnected address keeps its existing counters and ejection state.
     pub(crate) fn connect<C: Connector>(
         self,
         connector: Arc<C>,
@@ -253,7 +286,14 @@ impl IdleChannel {
     where
         C::Service: Send + 'static,
     {
-        ConnectingChannel::new(connector.connect(&self.addr), self.addr, registry)
+        ConnectingChannel::new(connector.connect(&self.endpoint), self.endpoint, registry)
+    }
+}
+
+/// Wraps an endpoint already shared with discovery, so no copy is made.
+impl From<Arc<XdsEndpoint>> for IdleChannel {
+    fn from(endpoint: Arc<XdsEndpoint>) -> Self {
+        Self { endpoint }
     }
 }
 
@@ -277,14 +317,14 @@ pub(crate) struct ConnectingChannel<S> {
 impl<S: Send + 'static> ConnectingChannel<S> {
     pub(crate) fn new(
         fut: BoxFuture<S>,
-        addr: EndpointAddress,
+        endpoint: Arc<XdsEndpoint>,
         registry: Arc<OutlierStatsRegistry>,
     ) -> Self {
         Self {
             inner: Box::pin(async move {
                 let svc = fut.await;
-                let outlier = registry.add_channel(addr.clone());
-                ReadyChannel::new(addr, svc, outlier)
+                let outlier = registry.add_channel(endpoint.address().clone());
+                ReadyChannel::new(endpoint, svc, outlier)
             }),
         }
     }
@@ -309,15 +349,19 @@ impl<S: Send + 'static> Future for ConnectingChannel<S> {
 /// [`OutlierChannelState`] with the outlier-detection actor via `Arc`.
 #[derive(Clone)]
 pub(crate) struct ReadyChannel<S> {
-    addr: EndpointAddress,
+    endpoint: Arc<XdsEndpoint>,
     inner: S,
     outlier: Arc<OutlierChannelState>,
 }
 
 impl<S> ReadyChannel<S> {
-    pub(crate) fn new(addr: EndpointAddress, inner: S, outlier: Arc<OutlierChannelState>) -> Self {
+    pub(crate) fn new(
+        endpoint: Arc<XdsEndpoint>,
+        inner: S,
+        outlier: Arc<OutlierChannelState>,
+    ) -> Self {
         Self {
-            addr,
+            endpoint,
             inner,
             outlier,
         }
@@ -350,7 +394,7 @@ impl<S> ReadyChannel<S> {
     {
         let ejection_timer = tokio::time::sleep(config.timeout);
         EjectedChannel {
-            addr: self.addr,
+            endpoint: self.endpoint,
             inner: self.inner,
             outlier: self.outlier,
             registry,
@@ -360,8 +404,8 @@ impl<S> ReadyChannel<S> {
         }
     }
 
-    /// Drop the connection and start a fresh connect for the same
-    /// address. The outlier state is re-attached from `registry`
+    /// Drop the connection and start a fresh connect to the same
+    /// endpoint. The outlier state is re-attached from `registry`
     /// when the new connect resolves.
     pub(crate) fn reconnect<C: Connector<Service = S>>(
         self,
@@ -371,7 +415,7 @@ impl<S> ReadyChannel<S> {
     where
         S: Send + 'static,
     {
-        ConnectingChannel::new(connector.connect(&self.addr), self.addr, registry)
+        ConnectingChannel::new(connector.connect(&self.endpoint), self.endpoint, registry)
     }
 }
 
@@ -413,7 +457,7 @@ pin_project! {
     /// `needs_reconnect` is false, otherwise
     /// [`UnejectedChannel::Connecting`].
     pub(crate) struct EjectedChannel<S> {
-        addr: EndpointAddress,
+        endpoint: Arc<XdsEndpoint>,
         inner: S,
         outlier: Arc<OutlierChannelState>,
         registry: Arc<OutlierStatsRegistry>,
@@ -432,13 +476,13 @@ impl<S: Clone + Send + 'static> Future for EjectedChannel<S> {
         match this.ejection_timer.poll(cx) {
             Poll::Ready(()) => {
                 if this.config.needs_reconnect {
-                    let fut = this.connector.connect(this.addr);
+                    let fut = this.connector.connect(this.endpoint);
                     let connecting =
-                        ConnectingChannel::new(fut, this.addr.clone(), this.registry.clone());
+                        ConnectingChannel::new(fut, this.endpoint.clone(), this.registry.clone());
                     Poll::Ready(UnejectedChannel::Connecting(connecting))
                 } else {
                     let ready = ReadyChannel::new(
-                        this.addr.clone(),
+                        this.endpoint.clone(),
                         this.inner.clone(),
                         this.outlier.clone(),
                     );
@@ -490,7 +534,7 @@ mod tests {
     impl Connector for MockConnector {
         type Service = MockService;
 
-        fn connect(&self, _addr: &EndpointAddress) -> BoxFuture<Self::Service> {
+        fn connect(&self, _endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
             self.connect_count.fetch_add(1, Ordering::SeqCst);
             Box::pin(future::ready(MockService))
         }
@@ -505,15 +549,11 @@ mod tests {
     }
 
     /// Throwaway registry for tests that don't observe ejection
-    /// state — defaults to the disabled config, so the housekeeping
-    /// actor would never run anyway.
+    /// state; defaults to the disabled config.
     fn test_registry() -> Arc<OutlierStatsRegistry> {
         use crate::xds::resource::outlier_detection::OutlierDetectionConfig;
-        use arc_swap::ArcSwap;
-        OutlierStatsRegistry::new(Arc::new(ArcSwap::from_pointee(
-            OutlierDetectionConfig::default(),
-        )))
-        .0
+        let (_tx, rx) = tokio::sync::watch::channel(OutlierDetectionConfig::default());
+        OutlierStatsRegistry::new(rx).0
     }
 
     #[tokio::test]
@@ -559,7 +599,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<MockService>();
         let connecting = ConnectingChannel::new(
             Box::pin(async move { rx.await.unwrap() }),
-            test_addr(),
+            Arc::new(test_addr().into()),
             test_registry(),
         );
 
@@ -580,7 +620,7 @@ mod tests {
     async fn test_connecting_cancelled_via_keyed_futures() {
         let connecting = ConnectingChannel::new(
             Box::pin(future::pending::<MockService>()),
-            test_addr(),
+            Arc::new(test_addr().into()),
             test_registry(),
         );
 

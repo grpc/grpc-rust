@@ -28,35 +28,56 @@ use std::error::Error;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::sync::Arc;
+use std::sync::Once;
 
 use crate::StatusCodeError;
 use crate::StatusError;
+use crate::client::CallOptions;
 use crate::client::ConnectivityState;
+use crate::client::RequestHeaders;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
-use crate::client::name_resolution::Address;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::core::RequestHeaders;
+use crate::core::Address;
 use crate::metadata::MetadataMap;
 use crate::rt::GrpcRuntime;
 
-pub(crate) mod child_manager;
-pub(crate) mod graceful_switch;
-pub(crate) mod lazy;
-pub(crate) mod pick_first;
-pub(crate) mod round_robin;
-pub(crate) mod subchannel;
 pub(crate) mod subchannel_sharing;
+pub(crate) mod weighted_target;
 
-#[cfg(test)]
-pub(crate) mod test_utils;
+mod sampling;
 
-pub(crate) mod registry;
-pub(crate) use registry::GLOBAL_LB_REGISTRY;
+pub mod child_manager;
+pub mod endpoint_filtering;
+pub mod graceful_switch;
+pub mod lazy;
+pub mod pick_first;
+pub mod priority;
+pub mod registry;
+pub mod round_robin;
+pub mod subchannel;
+pub use registry::GLOBAL_LB_REGISTRY;
+
+#[cfg(any(test, feature = "__internal-test-utils"))]
+pub mod test_utils;
+
+static START: Once = Once::new();
+
+/// Registers the built-in load balancing policies into the global LB registry.
+///
+/// Only the first call has an effect; any additional ones are ignored.
+pub(crate) fn register() {
+    START.call_once(|| {
+        pick_first::reg();
+        priority::reg();
+        round_robin::reg();
+        weighted_target::reg();
+    });
+}
 
 /// An LB policy factory that produces LbPolicy instances used by the channel
 /// to manage connections and pick connections for RPCs.
-pub(crate) trait LbPolicyBuilder: Send + Sync + Debug + 'static {
+pub trait LbPolicyBuilder: Send + Sync + Debug + 'static {
     type LbPolicy: LbPolicy;
 
     /// Builds and returns a new LB policy instance.
@@ -77,10 +98,8 @@ pub(crate) trait LbPolicyBuilder: Send + Sync + Debug + 'static {
     /// default implementation returns Ok(None).
     fn parse_config(
         &self,
-        _config: &ParsedJsonLbConfig,
-    ) -> Result<Option<<Self::LbPolicy as LbPolicy>::LbConfig>, String> {
-        Ok(None)
-    }
+        _config: &LbConfigJson,
+    ) -> Result<<Self::LbPolicy as LbPolicy>::LbConfig, String>;
 }
 
 /// An LB policy instance.
@@ -88,7 +107,7 @@ pub(crate) trait LbPolicyBuilder: Send + Sync + Debug + 'static {
 /// LB policies are responsible for creating connections (modeled as
 /// Subchannels) and producing Picker instances for picking connections for
 /// RPCs.
-pub(crate) trait LbPolicy: Send + Sync + Debug + 'static {
+pub trait LbPolicy: Send + Sync + Debug + 'static {
     type LbConfig: Any + Send + Sync + Debug + 'static;
 
     /// Called by the channel when the name resolver produces a new set of
@@ -96,21 +115,18 @@ pub(crate) trait LbPolicy: Send + Sync + Debug + 'static {
     fn resolver_update(
         &mut self,
         update: ResolverUpdate,
-        config: Option<&Self::LbConfig>,
+        config: &Self::LbConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String>;
 
-    /// Called by the channel when any subchannel created by the LB policy
-    /// changes state.
-    fn subchannel_update(
-        &mut self,
-        subchannel: Arc<dyn Subchannel>,
-        state: &SubchannelState,
-        channel_controller: &mut dyn ChannelController,
-    );
-
     /// Called by the channel in response to a call from the LB policy to the
-    /// WorkScheduler's request_work method.
+    /// WorkScheduler's `schedule_work` method.
+    ///
+    /// This is also how subchannel state updates are delivered: when a
+    /// subchannel created by this policy changes state, the channel schedules
+    /// work on the WorkScheduler that was passed to
+    /// [`ChannelController::new_subchannel`], and `data` contains a
+    /// [`SubchannelUpdate`](subchannel::SubchannelUpdate).
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController);
 
     /// Called by the channel when an LbPolicy goes idle and the channel
@@ -121,77 +137,175 @@ pub(crate) trait LbPolicy: Send + Sync + Debug + 'static {
 /// A collection of data configured on the channel that is constructing this
 /// LbPolicy.
 #[derive(Debug)]
-pub(crate) struct LbPolicyOptions {
+pub struct LbPolicyOptions {
     /// A hook into the channel's work scheduler that allows the LbPolicy to
     /// request the ability to perform operations on the ChannelController.
     pub work_scheduler: Arc<dyn WorkScheduler>,
     pub runtime: GrpcRuntime,
 }
 
-/// A trait to add `Debug` to an `Any` for [`WorkData`] to allow debugging data
-/// to be printed more readily.  Blanket implemented on all types that are Any +
-/// Send + Debug.  `dyn WorkDataTrait` also implements downcast methods like
-/// [`Any`] for convenience.
-pub(crate) trait WorkDataTrait: Any + Send + Debug {}
+/// A dynamic payload passed between [`WorkScheduler::schedule_work`] and its
+/// associated policy's [`work`](crate::client::load_balancing::LbPolicy::work)
+/// method.
+pub struct WorkData(Box<dyn WorkDataTrait>);
+
+/// What a WorkData holds: `Any` for downcasting, `Send` for passing through a
+/// [`WorkScheduler`], and `Debug` for printing.
+trait WorkDataTrait: Any + Send + Debug {}
 
 impl<T: Any + Send + Debug> WorkDataTrait for T {}
 
-impl dyn WorkDataTrait {
-    /// Like [`Box<dyn Any>::downcast`] but for this wrapper trait.
-    pub(crate) fn downcast<T: Any>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
-        // If we directly call downcast then we can't return `Self` anymore
-        // (only a Box<dyn Any + Send>), so we first have to check `is` and only
-        // downcast when we know it will succeed.
-        if (&*self as &(dyn Any + Send)).is::<T>() {
-            Ok((self as Box<dyn Any + Send>).downcast().unwrap())
-        } else {
-            Err(self)
+impl WorkData {
+    /// Creates a WorkData holding `data`.
+    pub fn new<T: Any + Send + Debug>(data: T) -> Self {
+        Self(Box::new(data))
+    }
+
+    /// Returns true if this holds a `T`.
+    pub fn is<T: Any>(&self) -> bool {
+        (&*self.0 as &dyn Any).is::<T>()
+    }
+
+    /// Returns the `T` this holds, or this WorkData unchanged if it holds
+    /// something else.
+    pub fn downcast<T: Any>(self) -> Result<T, Self> {
+        if !self.is::<T>() {
+            return Err(self);
         }
+        let data = self.0 as Box<dyn Any>;
+        Ok(*data.downcast::<T>().expect("checked by is"))
     }
 
-    /// Like
-    /// [`downcast_ref`](https://doc.rust-lang.org/std/any/trait.Any.html#method.downcast_ref)
-    /// implemented on [`dyn Any`](Any), but for this wrapper trait.
-    pub(crate) fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        (self as &(dyn Any + Send)).downcast_ref::<T>()
+    /// Returns a reference to the `T` this holds, if it holds one.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        (&*self.0 as &dyn Any).downcast_ref::<T>()
     }
 
-    /// Like
-    /// [`downcast_mut`](https://doc.rust-lang.org/std/any/trait.Any.html#method.downcast_mut)
-    /// implemented on [`dyn Any`](Any), but for this wrapper trait.
-    pub(crate) fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
-        (self as &mut (dyn Any + Send)).downcast_mut::<T>()
+    /// Returns a mutable reference to the `T` this holds, if it holds one.
+    pub fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
+        (&mut *self.0 as &mut dyn Any).downcast_mut::<T>()
     }
 }
 
-/// A dynamic payload passed between [`WorkScheduler::schedule_work`] and its
-/// associated policy's [`work`](LbPolicy::work) method.
-pub(crate) type WorkData = Box<dyn WorkDataTrait>;
+impl Debug for WorkData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Used to asynchronously request a call into the LbPolicy's work method if
 /// the LbPolicy needs to provide an update without waiting for an update
 /// from the channel first.
-pub(crate) trait WorkScheduler: Send + Sync + Debug {
-    // Schedules a call into the LbPolicy's work method.  If there is already a
-    // pending work call that has not yet started, this may not schedule another
-    // call.
+pub trait WorkScheduler: Send + Sync + Debug {
+    /// Schedules a call into the LbPolicy's work method.  Multiple work calls
+    /// carrying a `data` payload of `None` may be coalesced with one another.
     fn schedule_work(&self, data: Option<WorkData>);
+}
+
+/// A resolved load balancing policy builder and its parsed configuration.
+#[derive(Clone, Debug)]
+pub struct ParsedLbConfig {
+    /// The registered builder for the selected load balancing policy.
+    pub builder: Arc<DynLbPolicyBuilder>,
+    /// The policy-specific configuration produced by [`LbPolicyBuilder::parse_config`].
+    pub config: DynLbConfig,
+}
+
+impl ParsedLbConfig {
+    /// Evaluates a non-empty gRFC A24 `LoadBalancingConfig` JSON array string
+    /// against the global LB registry, selecting the first registered policy
+    /// and parsing its configuration.
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| format!("failed to parse LB config JSON: {e}"))?;
+        Self::from_value(value)?.ok_or_else(|| {
+            "Load balancing policy configuration list must not be empty.".to_string()
+        })
+    }
+
+    /// Evaluates an optional gRFC A24 `LoadBalancingConfig` JSON value against
+    /// the global LB registry.
+    ///
+    /// Returns `Ok(None)` if the JSON value is `null` or an empty array (`[]`),
+    /// allowing top-level service configuration to fall back to
+    /// `loadBalancingPolicy` or the default policy.
+    pub(crate) fn from_value(value: serde_json::Value) -> Result<Option<Self>, String> {
+        if value.is_null() {
+            return Ok(None);
+        }
+
+        let serde_json::Value::Array(entries) = value else {
+            return Err("Load balancing configuration must be a JSON array.".to_string());
+        };
+
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        for entry in entries {
+            let serde_json::Value::Object(map) = entry else {
+                return Err("Each load balancing config entry must be a JSON object.".to_string());
+            };
+
+            let mut iter = map.into_iter();
+            let (Some((name, raw_config)), None) = (iter.next(), iter.next()) else {
+                return Err(
+                    "Each load balancing config entry must contain exactly one policy name."
+                        .to_string(),
+                );
+            };
+
+            if let Some(builder) = GLOBAL_LB_REGISTRY.get_policy(&name) {
+                let lb_config_json = LbConfigJson::from_value(raw_config);
+                let parsed_config = builder.parse_config(&lb_config_json)?;
+                return Ok(Some(ParsedLbConfig {
+                    builder,
+                    config: parsed_config,
+                }));
+            }
+        }
+
+        Err("No supported load balancing policy found in config.".to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedLbConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_value(value)
+            .map_err(serde::de::Error::custom)?
+            .ok_or_else(|| {
+                serde::de::Error::custom(
+                    "Load balancing policy configuration list must not be empty.",
+                )
+            })
+    }
 }
 
 /// Abstract representation of the configuration for any LB policy, stored as
 /// JSON.  Hides internal storage details and includes a method to deserialize
 /// the JSON into a concrete policy struct.
-#[derive(Debug)]
-pub(crate) struct ParsedJsonLbConfig {
+#[derive(Clone, Debug)]
+pub struct LbConfigJson {
     value: serde_json::Value,
 }
 
-impl ParsedJsonLbConfig {
-    /// Creates a new ParsedJsonLbConfig from the provided JSON string.
+impl LbConfigJson {
+    /// Creates a new LbConfigJson from the provided JSON string.
     pub fn new(json: &str) -> Result<Self, String> {
         match serde_json::from_str(json) {
-            Ok(value) => Ok(ParsedJsonLbConfig { value }),
+            Ok(value) => Ok(LbConfigJson { value }),
             Err(e) => Err(format!("failed to parse LB config JSON: {e}")),
+        }
+    }
+
+    /// Creates an empty JSON object configuration (`{}`).
+    pub fn empty() -> Self {
+        Self {
+            value: serde_json::Value::Object(serde_json::Map::new()),
         }
     }
 
@@ -218,9 +332,23 @@ impl ParsedJsonLbConfig {
 }
 
 /// Controls channel behaviors.
-pub(crate) trait ChannelController: Send + Sync {
+pub trait ChannelController: Send + Sync {
     /// Creates a new subchannel and returns its current state.
-    fn new_subchannel(&mut self, address: &Address) -> (Arc<dyn Subchannel>, SubchannelState);
+    ///
+    /// Whenever the subchannel changes state, the channel calls
+    /// [`schedule_work`](WorkScheduler::schedule_work) on `work_scheduler`
+    /// with a [`SubchannelUpdate`](subchannel::SubchannelUpdate) describing the
+    /// new state.  Policies should generally pass the WorkScheduler they were
+    /// given in [`LbPolicyOptions`] so the update is routed back to them.
+    ///
+    /// Note that `work_scheduler` may be called before this method returns.
+    /// However, no update for the state returned by this method should be
+    /// expected.
+    fn new_subchannel(
+        &mut self,
+        address: &Address,
+        work_scheduler: Arc<dyn WorkScheduler>,
+    ) -> (Arc<dyn Subchannel>, SubchannelState);
 
     /// Provides a new snapshot of the LB policy's state to the channel.
     fn update_picker(&mut self, update: LbState);
@@ -252,18 +380,40 @@ pub(crate) trait ChannelController: Send + Sync {
 ///
 /// If the ConnectivityState is TransientFailure, the Picker should return an
 /// Err with an error that describes why connections are failing.
-pub(crate) trait Picker: Send + Sync + Debug {
+pub trait Picker: Send + Sync + Debug {
     /// Picks a connection to use for the request.
     ///
     /// This function should not block.  If the Picker needs to do blocking or
     /// time-consuming work to service this request, it should return Queue, and
     /// the Pick call will be repeated by the channel when a new Picker is
     /// produced by the LbPolicy.
-    fn pick(&self, request: &RequestHeaders) -> PickResult;
+    fn pick(&self, options: PickOptions<'_>) -> PickResult;
+}
+
+/// The data provided to a [`Picker`] when picking a connection for a request.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct PickOptions<'a> {
+    /// The headers of the request.
+    pub request_headers: &'a RequestHeaders,
+    /// The options of the call.  Pickers may read options (including custom
+    /// options set by earlier stages, e.g. the config selector, via
+    /// [`CallOptions::get_option`]), but cannot modify them.
+    pub call_options: &'a CallOptions,
+}
+
+impl<'a> PickOptions<'a> {
+    /// Creates a new `PickOptions`.
+    pub fn new(request_headers: &'a RequestHeaders, call_options: &'a CallOptions) -> Self {
+        Self {
+            request_headers,
+            call_options,
+        }
+    }
 }
 
 #[derive(Debug)]
-pub(crate) enum PickResult {
+pub enum PickResult {
     /// Indicates the Subchannel in the Pick should be used for the request.
     Pick(Pick),
     /// Indicates the LbPolicy is attempting to connect to a server to use for
@@ -326,7 +476,7 @@ impl Display for PickResult {
 
 /// State provided by the LB policy to the channel.
 #[derive(Clone, Debug)]
-pub(crate) struct LbState {
+pub struct LbState {
     pub connectivity_state: super::ConnectivityState,
     pub picker: Arc<dyn Picker>,
 }
@@ -357,16 +507,69 @@ impl LbState {
     }
 }
 
-/// Type alias for the completion callback function.
-pub(crate) type CompletionCallback = Box<dyn Fn() + Send + Sync>;
+/// Information about a finished RPC, passed to a [`CompletionCallback`].
+#[derive(Debug, Clone, Copy)]
+pub struct CallOutcome<'a> {
+    status: &'a crate::Result<()>,
+    trailing_metadata: Option<&'a MetadataMap>,
+}
+
+impl<'a> CallOutcome<'a> {
+    /// Creates a [`CallOutcome`] with the RPC's final status and no trailing
+    /// metadata.
+    pub fn new(status: &'a crate::Result<()>) -> Self {
+        Self {
+            status,
+            trailing_metadata: None,
+        }
+    }
+
+    /// Sets the trailing metadata received from the server.
+    pub fn with_trailing_metadata(mut self, trailing_metadata: &'a MetadataMap) -> Self {
+        self.trailing_metadata = Some(trailing_metadata);
+        self
+    }
+
+    /// Returns the RPC's final status.
+    ///
+    /// If the RPC was abandoned before completing (e.g. the application
+    /// dropped the stream), this is a `CANCELLED` error.
+    pub fn status(&self) -> &'a crate::Result<()> {
+        self.status
+    }
+
+    /// Returns the trailing metadata received from the server, if any. This
+    /// is `None` if the RPC did not receive trailers from the server (e.g. it
+    /// was abandoned).
+    ///
+    /// LB policies can use this to read per-call backend metrics (e.g. ORCA
+    /// load reports).
+    pub fn trailing_metadata(&self) -> Option<&'a MetadataMap> {
+        self.trailing_metadata
+    }
+}
+
+/// Callback invoked when an RPC that used a [`Pick`] completes.
+///
+/// See [`Pick::on_complete`] for when it is invoked.
+pub type CompletionCallback = Box<dyn for<'a> FnOnce(&CallOutcome<'a>) + Send + Sync>;
 
 /// A collection of data used by the channel for routing a request.
-pub(crate) struct Pick {
+pub struct Pick {
     /// The Subchannel for the request.
     pub subchannel: Arc<dyn Subchannel>,
     // Metadata to be added to existing outgoing metadata.
     pub metadata: MetadataMap,
-    // Callback to be invoked once the RPC completes.
+    /// Callback to be invoked once the RPC completes.
+    ///
+    /// The channel invokes the callback when the RPC finishes (trailers are
+    /// received) or when it is abandoned before finishing (e.g. cancelled),
+    /// passing the RPC's [`CallOutcome`]. If the RPC never starts on the
+    /// subchannel, the callback is dropped without being invoked. This
+    /// includes the case where a parent LB policy discards this `Pick` (e.g.
+    /// a circuit breaker rejects it), so any per-call state acquired at pick
+    /// time must be released when the callback is dropped, not only when it
+    /// is invoked.
     pub on_complete: Option<CompletionCallback>,
 }
 
@@ -380,40 +583,24 @@ impl Debug for Pick {
     }
 }
 
-/// OneSubchannelPicker always returns a single subchannel.
-#[derive(Debug)]
-pub(crate) struct OneSubchannelPicker {
-    sc: Arc<dyn Subchannel>,
-}
-
-impl Picker for OneSubchannelPicker {
-    fn pick(&self, _: &RequestHeaders) -> PickResult {
-        PickResult::Pick(Pick {
-            subchannel: self.sc.clone(),
-            metadata: MetadataMap::new(),
-            on_complete: None,
-        })
-    }
-}
-
 /// QueuingPicker always returns Queue.  LB policies that are not actively
 /// Connecting should not use this picker.
 #[derive(Debug)]
-pub(crate) struct QueuingPicker;
+pub struct QueuingPicker;
 
 impl Picker for QueuingPicker {
-    fn pick(&self, _request: &RequestHeaders) -> PickResult {
+    fn pick(&self, _options: PickOptions<'_>) -> PickResult {
         PickResult::Queue
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct FailingPicker {
+pub struct FailingPicker {
     pub error: String,
 }
 
 impl Picker for FailingPicker {
-    fn pick(&self, _: &RequestHeaders) -> PickResult {
+    fn pick(&self, _: PickOptions<'_>) -> PickResult {
         PickResult::Fail(StatusError::new(
             StatusCodeError::Unavailable,
             self.error.clone(),
@@ -423,13 +610,13 @@ impl Picker for FailingPicker {
 
 /// A dynamic LB policy config implementation that can be downcast to a specific
 /// config as needed.
-pub(crate) type DynLbConfig = Arc<dyn Any + Send + Sync>;
+pub type DynLbConfig = Arc<dyn Any + Send + Sync>;
 
 /// A builder of dynamic LB policies.
-pub(crate) type DynLbPolicyBuilder = dyn LbPolicyBuilder<LbPolicy = Box<DynLbPolicy>>;
+pub type DynLbPolicyBuilder = dyn LbPolicyBuilder<LbPolicy = Box<DynLbPolicy>>;
 
 /// An LB policy that accepts dynamic configs.
-pub(crate) type DynLbPolicy = dyn LbPolicy<LbConfig = DynLbConfig>;
+pub type DynLbPolicy = dyn LbPolicy<LbConfig = DynLbConfig>;
 
 impl<T: LbPolicy + ?Sized> LbPolicy for Box<T> {
     type LbConfig = T::LbConfig;
@@ -437,19 +624,10 @@ impl<T: LbPolicy + ?Sized> LbPolicy for Box<T> {
     fn resolver_update(
         &mut self,
         update: ResolverUpdate,
-        config: Option<&Self::LbConfig>,
+        config: &Self::LbConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String> {
         (**self).resolver_update(update, config, channel_controller)
-    }
-
-    fn subchannel_update(
-        &mut self,
-        subchannel: Arc<dyn Subchannel>,
-        state: &SubchannelState,
-        channel_controller: &mut dyn ChannelController,
-    ) {
-        (**self).subchannel_update(subchannel, state, channel_controller);
     }
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
@@ -457,6 +635,116 @@ impl<T: LbPolicy + ?Sized> LbPolicy for Box<T> {
     }
 
     fn exit_idle(&mut self, channel_controller: &mut dyn ChannelController) {
-        (**self).exit_idle(channel_controller)
+        (**self).exit_idle(channel_controller);
+    }
+}
+
+impl<B: LbPolicyBuilder + ?Sized> LbPolicyBuilder for Arc<B> {
+    type LbPolicy = B::LbPolicy;
+
+    fn build(&self, options: LbPolicyOptions) -> Self::LbPolicy {
+        (**self).build(options)
+    }
+
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn parse_config(
+        &self,
+        config: &LbConfigJson,
+    ) -> Result<<B::LbPolicy as LbPolicy>::LbConfig, String> {
+        (**self).parse_config(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::client::load_balancing::pick_first::PickFirstConfig;
+
+    #[test]
+    fn parsed_lb_config_selects_first_registered_policy() {
+        let resolved = ParsedLbConfig::parse(
+            r#"[
+                { "unsupported_policy": { "key": "value" } },
+                { "pick_first": { "shuffleAddressList": true } },
+                { "round_robin": {} }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.builder.name(), "pick_first");
+        assert!(
+            resolved
+                .config
+                .as_ref()
+                .downcast_ref::<PickFirstConfig>()
+                .is_some()
+        );
+
+        let invalid = ParsedLbConfig::parse(
+            r#"[
+                { "pick_first": { "shuffleAddressList": "not_a_bool" } },
+                { "round_robin": {} }
+            ]"#,
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn parsed_lb_config_rejects_empty_and_null() {
+        assert!(ParsedLbConfig::parse("[]").is_err());
+        assert!(
+            ParsedLbConfig::from_value(serde_json::json!([]))
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(ParsedLbConfig::parse("null").is_err());
+        assert!(
+            ParsedLbConfig::from_value(serde_json::Value::Null)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parsed_lb_config_deserializes_in_parent_config_struct() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ParentConfig {
+            child_policy: ParsedLbConfig,
+            fallback_policy: ParsedLbConfig,
+        }
+
+        let parent_json = LbConfigJson::new(
+            r#"{
+                "childPolicy": [{ "round_robin": {} }],
+                "fallbackPolicy": [{ "pick_first": { "shuffleAddressList": true } }]
+            }"#,
+        )
+        .unwrap();
+
+        let parsed: ParentConfig = parent_json.convert_to().unwrap();
+        assert_eq!(parsed.child_policy.builder.name(), "round_robin");
+        assert_eq!(parsed.fallback_policy.builder.name(), "pick_first");
+    }
+
+    #[test]
+    fn work_data_downcasts() {
+        let mut data = WorkData::new(5u32);
+        assert!(data.is::<u32>());
+        assert!(!data.is::<i32>());
+        assert_eq!(data.downcast_ref::<u32>(), Some(&5));
+        assert_eq!(data.downcast_ref::<i32>(), None);
+        *data.downcast_mut::<u32>().unwrap() = 6;
+        assert_eq!(format!("{data:?}"), "6");
+
+        // A failed downcast returns the data unchanged.
+        let data = data.downcast::<i32>().unwrap_err();
+        assert_eq!(data.downcast::<u32>().unwrap(), 6);
     }
 }

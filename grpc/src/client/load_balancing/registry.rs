@@ -32,18 +32,16 @@ use crate::client::load_balancing::ChannelController;
 use crate::client::load_balancing::DynLbConfig;
 use crate::client::load_balancing::DynLbPolicy;
 use crate::client::load_balancing::DynLbPolicyBuilder;
+use crate::client::load_balancing::LbConfigJson;
 use crate::client::load_balancing::LbPolicy;
 use crate::client::load_balancing::LbPolicyBuilder;
 use crate::client::load_balancing::LbPolicyOptions;
-use crate::client::load_balancing::ParsedJsonLbConfig;
 use crate::client::load_balancing::WorkData;
-use crate::client::load_balancing::subchannel::Subchannel;
-use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::name_resolution::ResolverUpdate;
 
 /// A registry to store and retrieve LB policies.  LB policies are indexed by
 /// their names.
-pub(crate) struct LbPolicyRegistry {
+pub struct LbPolicyRegistry {
     m: Arc<Mutex<HashMap<String, Arc<DynLbPolicyBuilder>>>>,
 }
 
@@ -54,7 +52,7 @@ impl LbPolicyRegistry {
     }
 
     /// Adds a LB policy into the registry.
-    pub(crate) fn add_builder<B: LbPolicyBuilder>(&self, builder: B) {
+    pub fn add_builder<B: LbPolicyBuilder>(&self, builder: B) {
         self.m
             .lock()
             .unwrap()
@@ -62,7 +60,7 @@ impl LbPolicyRegistry {
     }
 
     /// Adds a dynamic LB policy into the registry.
-    pub(crate) fn add_dyn_builder(&self, builder: Arc<DynLbPolicyBuilder>) {
+    pub fn add_dyn_builder(&self, builder: Arc<DynLbPolicyBuilder>) {
         self.m
             .lock()
             .unwrap()
@@ -70,7 +68,7 @@ impl LbPolicyRegistry {
     }
 
     /// Retrieves a LB policy from the registry, or None if not found.
-    pub(crate) fn get_policy(&self, name: &str) -> Option<Arc<DynLbPolicyBuilder>> {
+    pub fn get_policy(&self, name: &str) -> Option<Arc<DynLbPolicyBuilder>> {
         self.m.lock().unwrap().get(name).cloned()
     }
 }
@@ -81,13 +79,15 @@ impl Default for LbPolicyRegistry {
     }
 }
 
-/// The registry used if a local registry is not provided to a channel or if it
-/// does not exist in the local registry.
-pub(crate) static GLOBAL_LB_REGISTRY: LazyLock<LbPolicyRegistry> =
-    LazyLock::new(LbPolicyRegistry::new);
+pub static GLOBAL_LB_REGISTRY: LazyLock<LbPolicyRegistry> = LazyLock::new(|| {
+    let registry = LbPolicyRegistry::new();
+    registry.add_builder(super::pick_first::PickFirstBuilder {});
+    registry.add_builder(super::round_robin::RoundRobinBuilder {});
+    registry
+});
 
-/// Implements DynLbPolicy and DynLbPolicyBuilder around the enclosed LbPolicy
-/// or LbPolicyBuilder, respectively.
+/// Implements `DynLbPolicy` and `DynLbPolicyBuilder` around the enclosed
+/// `LbPolicy` or `LbPolicyBuilder`, respectively.
 #[derive(Debug)]
 struct DynAdapter<T>(T);
 
@@ -102,10 +102,10 @@ impl<T: LbPolicyBuilder> LbPolicyBuilder for DynAdapter<T> {
         self.0.name()
     }
 
-    fn parse_config(&self, config: &ParsedJsonLbConfig) -> Result<Option<DynLbConfig>, String> {
+    fn parse_config(&self, config: &LbConfigJson) -> Result<DynLbConfig, String> {
         // Call the real parse config and then wrap its result in a DynLbConfig if it is Ok(Some)
         let cfg = self.0.parse_config(config)?;
-        Ok(cfg.map(|c| Arc::new(c) as DynLbConfig))
+        Ok(Arc::new(cfg) as DynLbConfig)
     }
 }
 
@@ -115,25 +115,13 @@ impl<T: LbPolicy> LbPolicy for DynAdapter<T> {
     fn resolver_update(
         &mut self,
         update: ResolverUpdate,
-        config: Option<&DynLbConfig>,
+        config: &DynLbConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String> {
-        let config = config.map(|c| {
-            c.downcast_ref::<T::LbConfig>().unwrap_or_else(|| {
-                panic!("LB config type should be {}", type_name::<T::LbConfig>())
-            })
-        });
+        let config = config
+            .downcast_ref::<T::LbConfig>()
+            .unwrap_or_else(|| panic!("LB config type should be {}", type_name::<T::LbConfig>()));
         self.0.resolver_update(update, config, channel_controller)
-    }
-
-    fn subchannel_update(
-        &mut self,
-        subchannel: Arc<dyn Subchannel>,
-        state: &SubchannelState,
-        channel_controller: &mut dyn ChannelController,
-    ) {
-        self.0
-            .subchannel_update(subchannel, state, channel_controller);
     }
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {

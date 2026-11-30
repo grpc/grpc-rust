@@ -37,26 +37,23 @@
 
 pub mod call;
 pub(crate) mod client;
-pub(crate) mod dyn_wrapper;
 mod local;
-#[cfg(feature = "tls-rustls")]
-pub mod rustls;
 pub(crate) mod server;
 
 use std::sync::Arc;
 
+use crate::async_trait;
 pub use client::CompositeChannelCredentials;
 pub use local::LocalChannelCredentials;
 pub use local::LocalServerCredentials;
-use tonic::async_trait;
 
+use crate::attributes::Attributes;
 use crate::credentials::call::CallCredentials;
 use crate::credentials::client::ClientHandshakeInfo;
 use crate::credentials::client::HandshakeOutput;
 use crate::credentials::common::Authority;
 use crate::private;
 use crate::rt::BoxEndpoint;
-use crate::rt::GrpcEndpoint;
 use crate::rt::GrpcRuntime;
 
 /// Client-side trait for all live gRPC wire protocols and supported transport
@@ -71,7 +68,10 @@ pub trait ChannelCredentials: Send + Sync + 'static {
 
     /// Returns call credentials to be used for all RPCs made on a connection.
     #[doc(hidden)]
-    fn get_call_credentials(&self, token: private::Internal) -> Option<&Arc<dyn CallCredentials>>;
+    fn get_call_credentials(
+        &self,
+        token: private::UnstableToken,
+    ) -> Option<&Arc<dyn CallCredentials>>;
 
     /// Performs the client-side authentication handshake on a raw endpoint.
     ///
@@ -94,17 +94,14 @@ pub trait ChannelCredentials: Send + Sync + 'static {
         source: BoxEndpoint,
         info: &ClientHandshakeInfo,
         runtime: &GrpcRuntime,
-        token: private::Internal,
+        token: private::UnstableToken,
     ) -> Result<HandshakeOutput, String>;
 }
 
 /// Server-side trait for all live gRPC wire protocols and supported
 /// transport security protocols (e.g., TLS, ALTS).
-#[trait_variant::make(Send)]
-pub trait ServerCredentials: Sync + 'static {
-    #[doc(hidden)]
-    type Output<I>;
-
+#[async_trait]
+pub trait ServerCredentials: Send + Sync + 'static {
     /// Provides the ProtocolInfo of these credentials.
     fn info(&self) -> &ProtocolInfo;
 
@@ -113,12 +110,12 @@ pub trait ServerCredentials: Sync + 'static {
     /// This method wraps the incoming raw `source` connection with the configured
     /// security protocol (e.g., TLS).
     #[doc(hidden)]
-    async fn accept<Input: GrpcEndpoint>(
+    async fn accept(
         &self,
-        source: Input,
+        source: BoxEndpoint,
         runtime: GrpcRuntime,
-        token: private::Internal,
-    ) -> Result<server::HandshakeOutput<Self::Output<Input>>, String>;
+        token: private::UnstableToken,
+    ) -> Result<server::HandshakeOutput, String>;
 }
 
 /// Defines the level of protection provided by an established connection.
@@ -138,6 +135,52 @@ pub enum SecurityLevel {
     ///
     /// This is the standard level for secure transports like TLS.
     PrivacyAndIntegrity,
+}
+
+/// Represents the security state of an established connection.
+#[derive(Debug, Clone)]
+pub struct SecurityInfo {
+    security_protocol: &'static str,
+    security_level: SecurityLevel,
+    /// Stores extra data derived from the underlying protocol.
+    attributes: Attributes,
+}
+
+impl SecurityInfo {
+    /// Creates a new SecurityInfo for the security protocol given.
+    pub fn new(security_protocol: &'static str) -> Self {
+        Self {
+            security_protocol,
+            security_level: SecurityLevel::NoSecurity,
+            attributes: Attributes::new(),
+        }
+    }
+
+    /// Sets the security level of this `SecurityInfo`.
+    pub fn with_security_level(mut self, security_level: SecurityLevel) -> Self {
+        self.security_level = security_level;
+        self
+    }
+
+    /// Returns the security protocol of this `SecurityInfo`.
+    pub fn security_protocol(&self) -> &'static str {
+        self.security_protocol
+    }
+
+    /// Returns the security level of this `SecurityInfo`.
+    pub fn security_level(&self) -> SecurityLevel {
+        self.security_level
+    }
+
+    /// Returns the attributes of this `SecurityInfo`.
+    pub fn attributes(&self) -> &Attributes {
+        &self.attributes
+    }
+
+    /// Returns the mutable attributes of this `SecurityInfo`.
+    pub fn attributes_mut(&mut self) -> &mut Attributes {
+        &mut self.attributes
+    }
 }
 
 pub(crate) mod common {
@@ -206,6 +249,7 @@ pub(crate) mod common {
 
 /// Contains information about a [`ChannelCredentials`] or
 /// [`ServerCredentials`].
+#[derive(Debug)]
 pub struct ProtocolInfo {
     security_protocol: &'static str,
 }

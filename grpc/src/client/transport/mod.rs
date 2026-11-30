@@ -22,36 +22,35 @@
  *
  */
 
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
 use http::HeaderValue;
+use tokio::sync::oneshot;
 
-use crate::client::DynInvoke;
+use crate::async_trait;
 use crate::client::Invoke;
-use crate::client::name_resolution::Address;
+use crate::client::boxed::BoxInvoker;
+use crate::core::Address;
+use crate::core::ConnectionInfo;
 use crate::credentials::ChannelCredentials;
-use crate::credentials::client::ChannelSecurityInfo;
 use crate::credentials::client::ClientHandshakeInfo;
 use crate::credentials::common::Authority;
 use crate::rt::GrpcRuntime;
 
+pub(crate) mod http_connect;
 mod registry;
 
-// Using tower/buffer enables tokio's rt feature even though it's possible to
-// create Buffers with a user provided executor.
-#[cfg(feature = "_runtime-tokio")]
 pub(crate) mod tonic;
 
-use ::tonic::async_trait;
 pub(crate) use registry::GLOBAL_TRANSPORT_REGISTRY;
 pub(crate) use registry::TransportRegistry;
-use tokio::sync::oneshot;
 
 // TODO: The following options are specific to HTTP/2. We should
 // instead pass an `Attribute` like struct to the connect method instead which
 // can hold config relevant to a particular transport.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(crate) struct TransportOptions {
     pub(crate) init_stream_window_size: Option<u32>,
     pub(crate) init_connection_window_size: Option<u32>,
@@ -59,11 +58,25 @@ pub(crate) struct TransportOptions {
     pub(crate) http2_keep_alive_timeout: Option<Duration>,
     pub(crate) http2_keep_alive_while_idle: Option<bool>,
     pub(crate) http2_max_header_list_size: Option<u32>,
-    pub(crate) http2_adaptive_window: Option<bool>,
-    pub(crate) concurrency_limit: Option<usize>,
-    pub(crate) rate_limit: Option<(u64, Duration)>,
+    pub(crate) http2_adaptive_window: bool,
     pub(crate) tcp_keepalive: Option<Duration>,
     pub(crate) tcp_nodelay: bool,
+}
+
+impl Default for TransportOptions {
+    fn default() -> Self {
+        TransportOptions {
+            init_stream_window_size: None,
+            init_connection_window_size: None,
+            http2_keep_alive_interval: None,
+            http2_keep_alive_timeout: None,
+            http2_keep_alive_while_idle: None,
+            http2_max_header_list_size: None,
+            http2_adaptive_window: true,
+            tcp_keepalive: None,
+            tcp_nodelay: true,
+        }
+    }
 }
 
 #[trait_variant::make(Send)]
@@ -72,56 +85,105 @@ pub(crate) trait Transport: Sync {
 
     async fn connect(
         &self,
-        address: String,
+        address: &Address,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
     ) -> Result<
         (
             Self::Service,
-            ChannelSecurityInfo,
+            ConnectionInfo,
             oneshot::Receiver<Result<(), String>>,
         ),
         String,
     >;
 }
 
+/// A dyn-compatible version of [`Transport`].
+///
+/// To erase a [`Transport`], use [`ArcTransport::new`].
 #[async_trait]
-pub(crate) trait DynTransport: Send + Sync {
+trait DynTransport: Send + Sync {
     async fn dyn_connect(
         &self,
-        address: String,
+        address: &Address,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
     ) -> Result<
         (
-            Box<dyn DynInvoke>,
-            ChannelSecurityInfo,
+            BoxInvoker,
+            ConnectionInfo,
             oneshot::Receiver<Result<(), String>>,
         ),
         String,
     >;
 }
 
+/// Every [`Transport`] is a [`DynTransport`]; the connections it returns are
+/// type-erased into [`BoxInvoker`]s.
 #[async_trait]
 impl<T: Transport> DynTransport for T {
     async fn dyn_connect(
         &self,
-        address: String,
+        address: &Address,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
     ) -> Result<
         (
-            Box<dyn DynInvoke>,
-            ChannelSecurityInfo,
+            BoxInvoker,
+            ConnectionInfo,
             oneshot::Receiver<Result<(), String>>,
         ),
         String,
     > {
         let (i, sc, rx) = self.connect(address, runtime, security_opts, opts).await?;
-        Ok((Box::new(i), sc, rx))
+        Ok((BoxInvoker::new(i), sc, rx))
+    }
+}
+
+/// A type-erased, cloneable [`Transport`] whose connections are
+/// [`BoxInvoker`]s.
+///
+/// Cheap to clone; clones share the same underlying transport.
+#[derive(Clone)]
+pub(crate) struct ArcTransport(Arc<dyn DynTransport>);
+
+impl ArcTransport {
+    /// Wraps `transport` in an `ArcTransport`.  The connections it returns are
+    /// type-erased into [`BoxInvoker`]s.
+    pub(crate) fn new<T: Transport + 'static>(transport: T) -> Self {
+        Self(Arc::new(transport))
+    }
+}
+
+impl Debug for ArcTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArcTransport").finish_non_exhaustive()
+    }
+}
+
+impl Transport for ArcTransport {
+    type Service = BoxInvoker;
+
+    async fn connect(
+        &self,
+        address: &Address,
+        runtime: GrpcRuntime,
+        security_opts: &SecurityOpts,
+        opts: &TransportOptions,
+    ) -> Result<
+        (
+            Self::Service,
+            ConnectionInfo,
+            oneshot::Receiver<Result<(), String>>,
+        ),
+        String,
+    > {
+        self.0
+            .dyn_connect(address, runtime, security_opts, opts)
+            .await
     }
 }
 
@@ -137,7 +199,7 @@ pub(crate) struct SecurityOpts {
 /// This may be added as an [`Address`] attribute by a
 /// [`crate::client::name_resolution::Resolver`]. If present, the subchannel
 /// will automatically handle the HTTP `CONNECT` handshake.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct ProxyOptions {
     proxy_authorization_header: Option<HeaderValue>,
     target_authority: String,

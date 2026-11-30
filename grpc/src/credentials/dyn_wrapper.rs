@@ -22,7 +22,7 @@
  *
  */
 
-use tonic::async_trait;
+use crate::async_trait;
 
 use crate::credentials::ProtocolInfo;
 use crate::credentials::ServerCredentials;
@@ -56,7 +56,7 @@ where
         source: BoxEndpoint,
         runtime: GrpcRuntime,
     ) -> Result<ServerHandshakeOutput<BoxEndpoint>, String> {
-        let output = SendFuture::make_send(self.accept(source, runtime, private::Internal)).await?;
+        let output = SendFuture::make_send(self.accept(source, runtime, private::UnstableToken)).await?;
         Ok(ServerHandshakeOutput {
             endpoint: Box::new(output.endpoint),
             security: output.security,
@@ -79,8 +79,8 @@ mod tests {
     use crate::credentials::LocalServerCredentials;
     use crate::credentials::SecurityLevel;
     use crate::rt;
-    use crate::rt::AsyncIoAdapter;
-    use crate::rt::tokio::TokioIoStream;
+    use crate::rt::EndpointIoStream;
+    use crate::rt::StreamEndpoint;
 
     #[tokio::test]
     async fn test_dyn_server_credential_dispatch() {
@@ -91,7 +91,7 @@ mod tests {
         assert_eq!(info.security_protocol, "local");
 
         let addr = "127.0.0.1:0";
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 
@@ -106,7 +106,7 @@ mod tests {
         });
 
         let (stream, _) = listener.accept().await.unwrap();
-        let server_stream = TokioIoStream::new_from_tcp(stream).unwrap();
+        let server_stream = StreamEndpoint::new_from_tcp(stream).unwrap();
 
         let result = dyn_creds
             .dyn_accept(Box::new(server_stream) as Box<dyn GrpcEndpoint>, runtime)
@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(security_info.security_level(), SecurityLevel::NoSecurity);
 
         let mut buf = vec![0u8; 25];
-        AsyncIoAdapter::new(endpoint)
+        EndpointIoStream::new(endpoint)
             .read_exact(&mut buf)
             .await
             .unwrap();

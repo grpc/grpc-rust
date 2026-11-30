@@ -1,10 +1,35 @@
+/*
+ *
+ * Copyright 2025 gRPC authors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ */
+
 //! [gRFC A50] outlier detection.
 //!
 //! Work is split across three sites:
 //!
-//! - **Data path** ([`ReadyChannel::record_outcome`]): runs inline per
-//!   RPC. Updates per-channel counters only; ejection decisions are
-//!   deferred to the sweep.
+//! - **Data path** (`ReadyChannel::record_outcome`): runs inline per
+//!   RPC. Updates per-channel counters only, and only while outlier
+//!   detection is enabled for the cluster; otherwise it is a single
+//!   relaxed load. Ejection decisions are deferred to the sweep.
 //! - **Load balancer**: drains the ejected-set snapshot broadcast by
 //!   the sweep on a `watch` channel, consumes the matching
 //!   [`ReadyChannel`] via [`ReadyChannel::eject`], and tracks the
@@ -12,16 +37,15 @@
 //!   channel's sleep fires at `base × multiplier` (capped by
 //!   `max_ejection_time`); the LB then routes the resolved
 //!   [`UnejectedChannel`] back into the ready set.
-//! - **Housekeeping actor** ([`spawn_actor`]): on each
-//!   `config.interval` tick, runs the failure-percentage algorithm
-//!   over a snapshot of counters, ejects qualifying channels, resets
-//!   counters, and decrements multipliers for non-ejected channels.
-//!   When the ejected-set membership changes, broadcasts a fresh
-//!   snapshot on the `watch` channel; quiet ticks skip the broadcast
-//!   via an O(1) version compare.
-//!
-//! Only the failure-percentage algorithm is implemented; success-rate
-//! (cross-endpoint mean/stdev) is left to a follow-up.
+//! - **Housekeeping actor** ([`spawn_actor`]): parked while the config
+//!   is disabled. Once enabled, on each `config.interval` tick it
+//!   snapshots and resets every channel's counters, runs the
+//!   success-rate and failure-percentage algorithms over that
+//!   snapshot, ejects qualifying channels, and decrements multipliers
+//!   for non-ejected channels. When the ejected-set membership changes,
+//!   broadcasts a fresh snapshot on the `watch` channel; quiet ticks
+//!   skip the broadcast via an O(1) version compare. A config update
+//!   wakes it immediately and restarts the interval.
 //!
 //! [gRFC A50]: https://github.com/grpc/proposal/blob/master/A50-xds-outlier-detection.md
 //! [`ReadyChannel`]: crate::client::loadbalance::channel_state::ReadyChannel
@@ -32,11 +56,10 @@
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::watch;
 
@@ -65,11 +88,13 @@ pub(crate) struct OutlierStatsRegistry {
     /// [`Self::ejected_snapshot_tx`]. Single-writer (the sweep), so
     /// `Relaxed` is enough.
     last_broadcast_version: AtomicU64,
-    /// Shared config, hot-swappable. Readers `.load()` per call;
-    /// future xDS integration `.store()`s new configs on cluster
-    /// updates. `interval` changes also require an actor restart —
-    /// see [`spawn_actor`].
-    config: Arc<ArcSwap<OutlierDetectionConfig>>,
+    /// Live config, published by the CDS watch. Read on the ejection
+    /// path and by the actor, which also waits on it for changes.
+    config: watch::Receiver<OutlierDetectionConfig>,
+    /// Whether RPC outcomes are being counted. Mirrors the config's
+    /// `is_enabled()`; written only by the actor and read per RPC by the
+    /// balancer, which skips outcome classification when detection is off.
+    counting_enabled: AtomicBool,
     /// Broadcasts the snapshot of currently-ejected addresses at the
     /// end of each sweep that mutated the set. The LB's
     /// [`OutlierDetector`] holds the matching `watch::Receiver` and
@@ -82,18 +107,25 @@ impl OutlierStatsRegistry {
     /// Construct the registry and the paired snapshot receiver.
     /// The LB owns the receiver; the registry owns the sender.
     pub(crate) fn new(
-        config: Arc<ArcSwap<OutlierDetectionConfig>>,
+        config: watch::Receiver<OutlierDetectionConfig>,
     ) -> (Arc<Self>, watch::Receiver<Arc<HashSet<EndpointAddress>>>) {
         let (tx, rx) = watch::channel(Arc::new(HashSet::new()));
+        let counting_enabled = AtomicBool::new(config.borrow().is_enabled());
         let registry = Arc::new(Self {
             channels: DashMap::new(),
             ejected_count: AtomicU64::new(0),
             ejected_set_version: AtomicU64::new(0),
             last_broadcast_version: AtomicU64::new(0),
             config,
+            counting_enabled,
             ejected_snapshot_tx: tx,
         });
         (registry, rx)
+    }
+
+    /// Whether RPC outcomes should currently be recorded.
+    pub(crate) fn is_counting_enabled(&self) -> bool {
+        self.counting_enabled.load(Ordering::Relaxed)
     }
 
     /// Get or create the state for `addr`. Idempotent — existing
@@ -147,26 +179,51 @@ impl OutlierStatsRegistry {
     ) -> Option<Duration> {
         let elapsed = state.ejected_duration(now)?;
         let multiplier = state.ejection_multiplier();
-        let config = self.config.load();
-        let cap = config.base_ejection_time.max(config.max_ejection_time);
-        let target = config
-            .base_ejection_time
-            .checked_mul(multiplier)
-            .unwrap_or(cap)
-            .min(cap);
+        let (base, max) = {
+            let config = self.config.borrow();
+            (config.base_ejection_time, config.max_ejection_time)
+        };
+        let cap = base.max(max);
+        let target = base.checked_mul(multiplier).unwrap_or(cap).min(cap);
         Some(target.checked_sub(elapsed).unwrap_or_default())
+    }
+
+    /// Zero every channel's counters, so a re-enabled cluster doesn't judge
+    /// hosts on stats gathered under an earlier interval.
+    fn reset_counters(&self) {
+        for entry in self.channels.iter() {
+            entry.value().snapshot_and_reset();
+        }
+    }
+
+    /// Clear every channel's ejection multiplier, ejected ones included, so a
+    /// cluster that is re-enabled inherits no backoff. An ejected channel
+    /// keeps the timeout its `EjectedChannel` timer was started with.
+    fn reset_multipliers(&self) {
+        for entry in self.channels.iter() {
+            entry.value().reset_multiplier();
+        }
     }
 
     /// One interval-boundary sweep (gRFC A50 §6). Order matters:
     ///
-    /// 1. Snapshot every channel's counters for one consistent pass.
-    /// 2. Run the failure-percentage algorithm against the snapshot:
-    ///    apply `minimum_hosts` to the qualifying population, then
-    ///    `max_ejection_percent`, then per-channel threshold and the
-    ///    enforcement roll.
-    /// 3. Reset counters and decrement multipliers for non-ejected
-    ///    channels.
-    /// 4. If the ejected-set version changed (sweep ejected at least
+    /// 1. Snapshot and reset every channel's counters for one
+    ///    consistent pass (A50 §2 swaps the counter buckets before the
+    ///    algorithms run).
+    /// 2. Run the success-rate algorithm against the snapshot: compute
+    ///    mean and stdev of success rates across qualifying hosts (per
+    ///    `request_volume`), gated by `minimum_hosts`; eject any host
+    ///    whose success rate is below `mean - stdev * stdev_factor /
+    ///    1000`, subject to `max_ejection_percent` and the enforcement
+    ///    roll.
+    /// 3. Run the failure-percentage algorithm against the same
+    ///    snapshot: apply `minimum_hosts` to the qualifying population,
+    ///    then `max_ejection_percent`, then per-channel threshold and
+    ///    the enforcement roll. Hosts already ejected by step 2 are
+    ///    skipped, and the `max_ejection_percent` cap accounts for them.
+    /// 4. Decrement multipliers for non-ejected channels (counters were
+    ///    already reset in step 1).
+    /// 5. If the ejected-set version changed (sweep ejected at least
     ///    one channel, or the LB unejected between ticks), rebuild
     ///    the snapshot of ejected addresses and broadcast it on the
     ///    `watch` channel. Quiet ticks skip the rebuild via an O(1)
@@ -175,22 +232,56 @@ impl OutlierStatsRegistry {
     /// Un-ejection is *not* driven from here — each `EjectedChannel`
     /// owns its own `Sleep` timer.
     pub(crate) fn run_housekeeping(&self) {
-        let config = self.config.load();
+        let config = self.config.borrow().clone();
         tracing::debug!(
             channels = self.channels.len(),
             ejected = self.ejected_count.load(Ordering::Relaxed),
             "outlier detection: sweep tick with config {:?}",
-            **config,
+            config,
         );
         let snapshots: Vec<(Arc<OutlierChannelState>, u64, u64)> = self
             .channels
             .iter()
             .map(|e| {
                 let state = e.value().clone();
-                let (s, f) = state.counters();
+                // A50 step 2 swaps (resets) the counter buckets *before* the
+                // algorithms run, so an outcome that lands mid-sweep accrues to
+                // the fresh bucket instead of being dropped by a later reset.
+                let (s, f) = state.snapshot_and_reset();
                 (state, s, f)
             })
             .collect();
+
+        if let Some(sr) = config.success_rate.as_ref() {
+            let request_volume = u64::from(sr.request_volume);
+            // Success rate in 0.0..=100.0 for each qualifying host with
+            // traffic; a zero-total host has no defined rate and is
+            // excluded so mean/stdev stay finite. The threshold is
+            // `mean - stdev * stdev_factor / 1000` (A50 §"success_rate
+            // ejection").
+            let rates: Vec<f64> = snapshots
+                .iter()
+                .filter_map(|(_, s, f)| {
+                    let total = s + f;
+                    (total >= request_volume && total > 0)
+                        .then(|| 100.0 * (*s as f64) / (total as f64))
+                })
+                .collect();
+            if rates.len() >= sr.minimum_hosts as usize && !rates.is_empty() {
+                let n = rates.len() as f64;
+                let mean = rates.iter().sum::<f64>() / n;
+                let variance = rates.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n;
+                let stdev = variance.sqrt();
+                let threshold = mean - stdev * f64::from(sr.stdev_factor) / 1000.0;
+                self.eject_outliers(
+                    &snapshots,
+                    request_volume,
+                    config.max_ejection_percent.get(),
+                    sr.enforcing_success_rate.get(),
+                    |s, _f, total| 100.0 * (s as f64) / (total as f64) < threshold,
+                );
+            }
+        }
 
         if let Some(fp) = config.failure_percentage.as_ref() {
             let request_volume = u64::from(fp.request_volume);
@@ -199,36 +290,22 @@ impl OutlierStatsRegistry {
                 .filter(|(_, s, f)| s + f >= request_volume)
                 .count() as u64;
             if qualifying >= u64::from(fp.minimum_hosts) {
-                let max_ejections = self.max_ejections(&config);
-                let now = Instant::now();
                 let threshold = u64::from(fp.threshold.get());
-                let enforcing = fp.enforcing_failure_percentage.get();
-                for (state, s, f) in &snapshots {
-                    let total = s + f;
-                    if total < request_volume || state.is_ejected() {
-                        continue;
-                    }
-                    if self.ejected_count.load(Ordering::Relaxed) >= max_ejections {
-                        break;
-                    }
+                self.eject_outliers(
+                    &snapshots,
+                    request_volume,
+                    config.max_ejection_percent.get(),
+                    fp.enforcing_failure_percentage.get(),
                     // failure_pct = 100 * failure / total. A50 uses strict ">".
-                    let failure_pct = 100 * f / total;
-                    if failure_pct <= threshold {
-                        continue;
-                    }
-                    if !roll(enforcing) {
-                        continue;
-                    }
-                    if state.try_eject(now) {
-                        self.ejected_count.fetch_add(1, Ordering::Relaxed);
-                        self.ejected_set_version.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                    |_s, f, total| 100 * f / total > threshold,
+                );
             }
         }
 
+        // Counters were already reset when the snapshot was taken (A50 step 2),
+        // so this pass only decrements the ejection-time multiplier for hosts
+        // that are still healthy (A50 step 5).
         for (state, _, _) in &snapshots {
-            state.snapshot_and_reset();
             if !state.is_ejected() {
                 state.decrement_multiplier();
             }
@@ -258,43 +335,149 @@ impl OutlierStatsRegistry {
         }
     }
 
-    /// Resolve `max_ejection_percent` against the current channel
-    /// count. A50 mandates "at least one address regardless of the
-    /// value" — without this floor the default 10% × small clusters
-    /// (e.g. 5 endpoints) rounds to zero and silently disables
-    /// ejection. An empty pool genuinely has nothing to eject.
-    fn max_ejections(&self, config: &OutlierDetectionConfig) -> u64 {
-        let len = self.channels.len() as u64;
-        let cap = len * u64::from(config.max_ejection_percent.get()) / 100;
-        if len > 0 { cap.max(1) } else { 0 }
+    /// Shared ejection pass for one detection algorithm: walks
+    /// `snapshots`, skips idle or already-ejected hosts, respects the
+    /// concurrent-ejection cap, and ejects a host when `is_outlier`
+    /// flags it and the enforcement roll passes. Centralizing the loop
+    /// keeps the success-rate and failure-percentage paths from
+    /// drifting apart.
+    ///
+    /// `is_outlier` sees `(success, failure, total)` for a host with
+    /// `total > 0`, so the per-algorithm ratio never divides by zero.
+    fn eject_outliers(
+        &self,
+        snapshots: &[(Arc<OutlierChannelState>, u64, u64)],
+        request_volume: u64,
+        max_ejection_percent: u8,
+        enforcing: u8,
+        is_outlier: impl Fn(u64, u64, u64) -> bool,
+    ) {
+        let endpoint_count = snapshots.len() as u64;
+        let now = Instant::now();
+        for (state, s, f) in snapshots {
+            let (s, f) = (*s, *f);
+            let total = s + f;
+            if total == 0 || total < request_volume || state.is_ejected() {
+                continue;
+            }
+            if !self.can_eject_more(endpoint_count, max_ejection_percent) {
+                break;
+            }
+            if !is_outlier(s, f, total) {
+                continue;
+            }
+            if !roll(enforcing) {
+                continue;
+            }
+            self.try_eject_with_guard(state, now);
+        }
+    }
+
+    /// Eject `state` only while it is still the registered channel for its
+    /// address. Holding the map entry across `try_eject` closes a race: the
+    /// sweep snapshots a not-yet-ejected host, a concurrent EDS update calls
+    /// `remove_channel` (which decrements nothing, since the host wasn't
+    /// ejected), and the sweep then ejects the stale snapshot. Without the
+    /// guard that bumps `ejected_count` for a host that is already gone, and
+    /// nothing ever balances it — the count stays inflated and throttles future
+    /// ejections. A `ptr_eq` check also rejects an address that was removed and
+    /// re-added as a fresh state.
+    fn try_eject_with_guard(&self, state: &Arc<OutlierChannelState>, now: Instant) {
+        let Some(entry) = self.channels.get(state.addr()) else {
+            return;
+        };
+        if !Arc::ptr_eq(entry.value(), state) {
+            return;
+        }
+        if state.try_eject(now) {
+            self.ejected_count.fetch_add(1, Ordering::Relaxed);
+            self.ejected_set_version.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// gRFC A50 checks the ejection cap *before* each ejection: "If the
+    /// percentage of ejected addresses is greater than or equal to
+    /// `max_ejection_percent`, stop." Evaluating it per-ejection rather than
+    /// precomputing `count * pct / 100` matches the spec — a 4-endpoint cluster
+    /// at 30% ejects 2 (0% and 25% are both below 30%), whereas the truncated
+    /// precomputed cap `floor(1.2) = 1` under-ejects. The first ejection is
+    /// always allowed (A50 "at least one address regardless of the value"); an
+    /// empty pool has nothing to eject.
+    ///
+    /// Integer division is exact: `floor(100 * ejected / count) < pct` iff
+    /// `100 * ejected / count < pct`, because `pct` is a whole number.
+    fn can_eject_more(&self, endpoint_count: u64, max_ejection_percent: u8) -> bool {
+        if endpoint_count == 0 {
+            return false;
+        }
+        let ejected = self.ejected_count.load(Ordering::Relaxed);
+        if ejected == 0 {
+            return true;
+        }
+        100 * ejected / endpoint_count < u64::from(max_ejection_percent)
     }
 }
 
-/// Spawn the housekeeping actor. Ticks every `config.interval` and
-/// calls [`OutlierStatsRegistry::run_housekeeping`]. Dropping the
-/// returned [`AbortOnDrop`] stops the task.
-///
-/// The `interval` is captured at spawn time; live updates require an
-/// actor restart, which the xDS-integration layer will own. Other
-/// config fields are re-read from the ArcSwap on each tick.
+/// A50 allows a zero `interval`, which would make the sweep loop spin.
+const MIN_SWEEP_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Spawn the housekeeping actor. While the config is disabled it parks
+/// on the config channel and counting is off. Once enabled it resets
+/// the counters, turns counting on, and sweeps every `config.interval`.
+/// A config update wakes it without restarting the interval timer, so a
+/// new interval is measured from the last sweep. Disabling clears every
+/// multiplier. Exits when the config sender is dropped. Dropping the
+/// returned [`AbortOnDrop`] also stops the task.
 pub(crate) fn spawn_actor(registry: Arc<OutlierStatsRegistry>) -> AbortOnDrop {
-    let interval = registry.config.load().interval;
+    let mut rx = registry.config.clone();
+    // Seeded from the flag the registry already published rather than a
+    // second read of the config, so the two can't disagree if the config
+    // changes in between. Also keeps counts recorded before the task first
+    // runs across an already-enabled start.
+    let mut timer_start = registry
+        .is_counting_enabled()
+        .then(tokio::time::Instant::now);
     let task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await;
         loop {
-            ticker.tick().await;
-            registry.run_housekeeping();
+            let config = rx.borrow_and_update().clone();
+            if !config.is_enabled() {
+                registry.counting_enabled.store(false, Ordering::Relaxed);
+                if timer_start.take().is_some() {
+                    registry.reset_multipliers();
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let start = *timer_start.get_or_insert_with(|| {
+                // Reset before counting starts so nothing stale is judged.
+                registry.reset_counters();
+                registry.counting_enabled.store(true, Ordering::Relaxed);
+                tokio::time::Instant::now()
+            });
+            let remaining = config
+                .interval
+                .max(MIN_SWEEP_INTERVAL)
+                .saturating_sub(start.elapsed());
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {
+                    registry.run_housekeeping();
+                    timer_start = Some(tokio::time::Instant::now());
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
         }
     });
     AbortOnDrop(task)
 }
 
 /// Per-LB outlier-detection plumbing: shared registry, snapshot
-/// receiver, and (when enabled) the housekeeping actor handle
-/// (aborted on drop). The LB always owns one of these; the actor is
-/// conditional on the config being enabled at construction.
+/// receiver, and the housekeeping actor handle (aborted on drop).
 pub(crate) struct OutlierDetector {
     registry: Arc<OutlierStatsRegistry>,
     /// Stream of ejected-address snapshots, broadcast by the sweep
@@ -302,29 +485,22 @@ pub(crate) struct OutlierDetector {
     /// current value on first poll, then yields the new value on each
     /// subsequent change.
     ejected_snapshot_stream: tokio_stream::wrappers::WatchStream<Arc<HashSet<EndpointAddress>>>,
-    /// `None` while config is disabled — `record_outcome` short-
-    /// circuits and the sweep doesn't run, so nothing ever writes
-    /// to the snapshot channel.
-    _actor: Option<AbortOnDrop>,
+    /// Spawned up front: the config starts disabled and CDS enables it
+    /// later, and a disabled actor just parks.
+    _actor: AbortOnDrop,
 }
 
 impl OutlierDetector {
-    /// Pair the registry with the snapshot receiver and (if the
-    /// config currently has an algorithm enabled) spawn the
+    /// Pair the registry with the snapshot receiver and spawn the
     /// housekeeping actor.
     pub(crate) fn new(
         registry: Arc<OutlierStatsRegistry>,
         ejected_snapshot_rx: watch::Receiver<Arc<HashSet<EndpointAddress>>>,
     ) -> Self {
-        let _actor = registry
-            .config
-            .load()
-            .is_enabled()
-            .then(|| spawn_actor(registry.clone()));
         Self {
-            registry,
             ejected_snapshot_stream: tokio_stream::wrappers::WatchStream::new(ejected_snapshot_rx),
-            _actor,
+            _actor: spawn_actor(registry.clone()),
+            registry,
         }
     }
 
@@ -361,7 +537,7 @@ fn roll(pct: u8) -> bool {
 mod tests {
     use super::*;
     use crate::xds::resource::outlier_detection::{
-        FailurePercentageConfig, OutlierDetectionConfig, Percentage,
+        FailurePercentageConfig, OutlierDetectionConfig, Percentage, SuccessRateConfig,
     };
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -382,7 +558,8 @@ mod tests {
         Arc<OutlierStatsRegistry>,
         watch::Receiver<Arc<HashSet<EndpointAddress>>>,
     ) {
-        OutlierStatsRegistry::new(Arc::new(ArcSwap::from_pointee(config)))
+        let (_tx, rx) = watch::channel(config);
+        OutlierStatsRegistry::new(rx)
     }
 
     /// Convenience wrapper for tests that don't observe ejections.
@@ -410,6 +587,21 @@ mod tests {
         c.failure_percentage = Some(FailurePercentageConfig {
             threshold: pct(threshold),
             enforcing_failure_percentage: pct(100),
+            minimum_hosts,
+            request_volume,
+        });
+        c
+    }
+
+    fn sr_config(
+        stdev_factor: u32,
+        request_volume: u32,
+        minimum_hosts: u32,
+    ) -> OutlierDetectionConfig {
+        let mut c = base_config();
+        c.success_rate = Some(SuccessRateConfig {
+            stdev_factor,
+            enforcing_success_rate: pct(100),
             minimum_hosts,
             request_volume,
         });
@@ -550,7 +742,7 @@ mod tests {
 
     /// A50 §"max_ejection_percent": at least one address may be
     /// ejected regardless of the percentage. 5 hosts × 10% = 0
-    /// arithmetically; the floor still allows 1.
+    /// arithmetically; the first ejection is always allowed.
     #[test]
     fn max_ejection_percent_permits_at_least_one_ejection() {
         let mut config = fp_config(50, 10, 3);
@@ -571,6 +763,27 @@ mod tests {
         assert_eq!(ejected, 1);
     }
 
+    /// A50 re-checks the ejected percentage before each ejection, so a
+    /// 4-endpoint cluster at 30% ejects 2 (0% and 25% are below 30%; 50%
+    /// stops). The old precomputed cap `floor(4 * 30 / 100) = 1` under-ejected.
+    #[test]
+    fn max_ejection_percent_ejects_up_to_a50_boundary() {
+        let mut config = fp_config(50, 10, 3);
+        config.max_ejection_percent = pct(30);
+        let registry = make_registry_only(config);
+
+        let mut all = vec![];
+        for port in 8080..=8083 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 0, 100);
+            all.push(s);
+        }
+        registry.run_housekeeping();
+
+        let ejected = all.iter().filter(|s| s.is_ejected()).count();
+        assert_eq!(ejected, 2);
+    }
+
     #[test]
     fn remove_channel_decrements_ejected_count() {
         let registry = make_registry_only(fp_config(50, 10, 3));
@@ -588,6 +801,33 @@ mod tests {
 
         registry.remove_channel(&addr(8084));
         assert_eq!(registry.ejected_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// If a host is removed after the sweep snapshots it but before it is
+    /// ejected, the guard must not eject the stale snapshot and leak
+    /// `ejected_count` (nothing would ever balance it).
+    #[test]
+    fn eject_guard_skips_removed_channel() {
+        let registry = make_registry_only(fp_config(50, 10, 3));
+        let a = registry.add_channel(addr(8080));
+        registry.remove_channel(&addr(8080));
+
+        registry.try_eject_with_guard(&a, Instant::now());
+
+        assert!(!a.is_ejected());
+        assert_eq!(registry.ejected_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// The guard still ejects a host that is present and unchanged.
+    #[test]
+    fn eject_guard_ejects_present_channel() {
+        let registry = make_registry_only(fp_config(50, 10, 3));
+        let a = registry.add_channel(addr(8080));
+
+        registry.try_eject_with_guard(&a, Instant::now());
+
+        assert!(a.is_ejected());
+        assert_eq!(registry.ejected_count.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -620,6 +860,163 @@ mod tests {
             !rx.has_changed().unwrap(),
             "expected no broadcast on a sweep with no ejection-set changes"
         );
+    }
+
+    // ----- run_housekeeping: success-rate detection -----
+
+    /// 4 hosts at 100%, 1 at 0%. mean=80, stdev=40, threshold with
+    /// factor 1900 = 80 - 40 * 1.9 = 4 ⇒ the 0% host (rate < 4) is
+    /// ejected; the others are clear.
+    #[test]
+    fn success_rate_ejects_outlier_below_threshold() {
+        let registry = make_registry_only(sr_config(1900, 10, 3));
+        let bad = registry.add_channel(addr(8084));
+        for port in 8080..=8083 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 100, 0);
+        }
+        drive(&bad, 0, 100);
+        registry.run_housekeeping();
+        assert!(bad.is_ejected());
+        assert_eq!(registry.ejected_count.load(Ordering::Relaxed), 1);
+    }
+
+    /// Uniform population: stdev = 0, threshold = mean, no host is
+    /// strictly below the mean ⇒ nothing ejects.
+    #[test]
+    fn success_rate_uniform_population_does_not_eject() {
+        let registry = make_registry_only(sr_config(1900, 10, 3));
+        let mut all = vec![];
+        for port in 8080..=8084 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 80, 20);
+            all.push(s);
+        }
+        registry.run_housekeeping();
+        for s in &all {
+            assert!(!s.is_ejected());
+        }
+    }
+
+    /// minimum_hosts boundary: with exactly `minimum_hosts` qualifying hosts the
+    /// gate opens (`>=`) and the lone outlier is ejected. A `>` would skip the
+    /// algorithm and leave it un-ejected, so this pins the comparison — a case
+    /// far below the minimum can't, since `>=` and `>` behave identically there.
+    #[test]
+    fn success_rate_minimum_hosts_boundary_ejects_outlier() {
+        let registry = make_registry_only(sr_config(1000, 10, 3));
+        let bad = registry.add_channel(addr(8082));
+        for port in 8080..=8081 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 100, 0);
+        }
+        drive(&bad, 0, 100);
+        registry.run_housekeeping();
+        assert!(bad.is_ejected());
+    }
+
+    /// request_volume filter: the low-traffic outlier is excluded from
+    /// both the qualifying population and the candidate list, so even
+    /// though its rate is 0%, it doesn't get ejected.
+    #[test]
+    fn success_rate_request_volume_filters_low_traffic() {
+        let registry = make_registry_only(sr_config(1900, 100, 3));
+        let bad = registry.add_channel(addr(8080));
+        drive(&bad, 0, 5);
+        for port in 8081..=8084 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 200, 0);
+        }
+        registry.run_housekeeping();
+        assert!(!bad.is_ejected());
+    }
+
+    /// `enforcing_success_rate = 0` skips actual ejection regardless
+    /// of how far below threshold a host falls.
+    #[test]
+    fn success_rate_enforcement_zero_never_ejects() {
+        let mut config = sr_config(1900, 10, 3);
+        config.success_rate.as_mut().unwrap().enforcing_success_rate = pct(0);
+        let registry = make_registry_only(config);
+        let bad = registry.add_channel(addr(8084));
+        for port in 8080..=8083 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 100, 0);
+        }
+        drive(&bad, 0, 100);
+        registry.run_housekeeping();
+        assert!(!bad.is_ejected());
+    }
+
+    /// stdev_factor 0 collapses the threshold to the mean. 4 hosts at
+    /// 100% + 1 at 0% gives mean=80, so the 0% host (< 80) ejects but
+    /// the 100% hosts (not < 80) don't.
+    #[test]
+    fn success_rate_stdev_factor_zero_ejects_below_mean() {
+        let registry = make_registry_only(sr_config(0, 10, 3));
+        let bad = registry.add_channel(addr(8084));
+        let mut healthy = vec![];
+        for port in 8080..=8083 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 100, 0);
+            healthy.push(s);
+        }
+        drive(&bad, 0, 100);
+        registry.run_housekeeping();
+        assert!(bad.is_ejected());
+        for s in &healthy {
+            assert!(!s.is_ejected());
+        }
+    }
+
+    /// The cap bounds concurrent ejections below the number of eligible
+    /// outliers: two hosts fall below threshold but `5 × 20% = 1` admits
+    /// only one, so exactly one is ejected.
+    #[test]
+    fn success_rate_max_ejection_percent_caps_concurrent_ejections() {
+        let mut config = sr_config(1000, 10, 3);
+        config.max_ejection_percent = pct(20);
+        let registry = make_registry_only(config);
+        // 3 hosts at 100%, 2 at 0%. Both zero-rate hosts fall below the
+        // threshold, so without the cap both would eject; the cap holds
+        // the second one back.
+        let bad1 = registry.add_channel(addr(8083));
+        let bad2 = registry.add_channel(addr(8084));
+        for port in 8080..=8082 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 100, 0);
+        }
+        drive(&bad1, 0, 100);
+        drive(&bad2, 0, 100);
+        registry.run_housekeeping();
+        assert_eq!(registry.ejected_count.load(Ordering::Relaxed), 1);
+        assert!(bad1.is_ejected() ^ bad2.is_ejected());
+    }
+
+    /// Both algorithms configured: success-rate runs first and
+    /// catches the cross-host outlier; failure-percentage gets a
+    /// second look but skips already-ejected hosts.
+    #[test]
+    fn success_rate_and_failure_percentage_compose() {
+        let mut config = sr_config(1900, 10, 3);
+        config.failure_percentage = Some(FailurePercentageConfig {
+            threshold: pct(50),
+            enforcing_failure_percentage: pct(100),
+            minimum_hosts: 3,
+            request_volume: 10,
+        });
+        let registry = make_registry_only(config);
+        let bad = registry.add_channel(addr(8084));
+        for port in 8080..=8083 {
+            let s = registry.add_channel(addr(port));
+            drive(&s, 100, 0);
+        }
+        drive(&bad, 0, 100);
+        registry.run_housekeeping();
+        // Success-rate ejected it; failure-percentage saw it as
+        // already-ejected on its pass and didn't double-count.
+        assert!(bad.is_ejected());
+        assert_eq!(registry.ejected_count.load(Ordering::Relaxed), 1);
     }
 
     // ----- Housekeeping -----
@@ -790,7 +1187,7 @@ mod tests {
     //
     // The actor's algorithmic behavior is fully exercised by the
     // synchronous `housekeeping_*` tests above; here we only verify
-    // that dropping the `AbortOnDrop` handle reliably stops the task.
+    // task lifecycle and how it tracks config changes.
 
     #[tokio::test(start_paused = true)]
     async fn dropping_abort_stops_actor() {
@@ -809,6 +1206,208 @@ mod tests {
         tokio::task::yield_now().await;
 
         assert_eq!(s.ejection_multiplier(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn actor_spawned_while_disabled_ejects_once_a_config_update_enables_it() {
+        // The balancer builds its detector before CDS arrives, so the
+        // config is the disabled default at that point.
+        let (tx, rx) = watch::channel(OutlierDetectionConfig::default());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+
+        let mut enabled = fp_config(50, 2, 1);
+        enabled.interval = Duration::from_millis(50);
+        tx.send_replace(enabled);
+        // Let the actor wake and start counting.
+        tokio::task::yield_now().await;
+        s.record_outcome(false);
+        s.record_outcome(false);
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+
+        assert!(s.is_ejected(), "a config update alone must start ejection");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn actor_applies_an_interval_change_immediately() {
+        let mut slow = fp_config(50, 2, 1);
+        slow.interval = Duration::from_secs(10);
+        let (tx, rx) = watch::channel(slow.clone());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        s.set_ejection_multiplier(5);
+        let _actor = spawn_actor(registry.clone());
+        // Let the actor reach its first sleep before retuning it.
+        tokio::task::yield_now().await;
+
+        let mut fast = slow;
+        fast.interval = Duration::from_millis(50);
+        tx.send_replace(fast);
+        tokio::task::yield_now().await;
+
+        // The in-flight 10s sleep is dropped, so the next sweep lands at the
+        // new interval.
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(s.ejection_multiplier(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unrelated_config_change_does_not_extend_the_interval() {
+        let mut cfg = fp_config(50, 2, 1);
+        cfg.interval = Duration::from_millis(100);
+        let (tx, rx) = watch::channel(cfg.clone());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        s.set_ejection_multiplier(5);
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let mut retuned = cfg;
+        retuned.max_ejection_percent = pct(50);
+        tx.send_replace(retuned);
+        tokio::task::yield_now().await;
+        assert_eq!(s.ejection_multiplier(), 5);
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(s.ejection_multiplier(), 4, "swept at the original deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_clears_the_multiplier_of_ejected_channels() {
+        let (tx, rx) = watch::channel(fp_config(50, 2, 1));
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let ejected = registry.add_channel(addr(8080));
+        ejected.set_ejection_multiplier(3);
+        assert!(ejected.try_eject(Instant::now()));
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+
+        tx.send_replace(OutlierDetectionConfig::default());
+        tokio::task::yield_now().await;
+        tx.send_replace(fp_config(50, 2, 1));
+        tokio::task::yield_now().await;
+
+        assert!(ejected.is_ejected());
+        assert_eq!(ejected.ejection_multiplier(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_actor_parks_without_sweeping() {
+        let (_tx, rx) = watch::channel(OutlierDetectionConfig::default());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        s.record_failure();
+        s.set_ejection_multiplier(3);
+        let _actor = spawn_actor(registry.clone());
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(s.counters(), (0, 1), "no sweep may drain counters");
+        assert_eq!(s.ejection_multiplier(), 3, "no sweep may decay multipliers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn actor_stops_when_the_config_sender_is_dropped() {
+        let (tx, rx) = watch::channel(OutlierDetectionConfig::default());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let actor = spawn_actor(registry);
+        tokio::task::yield_now().await;
+
+        drop(tx);
+        tokio::task::yield_now().await;
+
+        assert!(actor.0.is_finished());
+    }
+
+    #[test]
+    fn counting_flag_starts_from_the_initial_config() {
+        assert!(!make_registry_only(base_config()).is_counting_enabled());
+        assert!(make_registry_only(fp_config(50, 1, 1)).is_counting_enabled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enabling_clears_counters_left_from_before() {
+        let (tx, rx) = watch::channel(OutlierDetectionConfig::default());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+
+        s.record_failure();
+        tx.send_replace(fp_config(50, 2, 1));
+        tokio::task::yield_now().await;
+
+        assert_eq!(s.counters(), (0, 0));
+        s.record_outcome(false);
+        assert_eq!(s.counters(), (0, 1), "counting is on once enabled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counting_flag_follows_the_config_and_retuning_keeps_stats() {
+        let (tx, rx) = watch::channel(fp_config(50, 2, 1));
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+        assert!(registry.is_counting_enabled());
+
+        s.record_outcome(false);
+        tx.send_replace(fp_config(60, 2, 1));
+        tokio::task::yield_now().await;
+        assert!(registry.is_counting_enabled());
+        assert_eq!(
+            s.counters(),
+            (0, 1),
+            "a retune must not drop the interval's stats"
+        );
+
+        tx.send_replace(OutlierDetectionConfig::default());
+        tokio::task::yield_now().await;
+        assert!(!registry.is_counting_enabled());
+
+        tx.send_replace(fp_config(50, 2, 1));
+        tokio::task::yield_now().await;
+        assert!(registry.is_counting_enabled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn actor_enables_counting_when_config_flips_before_it_first_runs() {
+        let (tx, rx) = watch::channel(OutlierDetectionConfig::default());
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        assert!(!registry.is_counting_enabled());
+
+        // The config is enabled between the registry's read and the actor's.
+        tx.send_replace(fp_config(50, 2, 1));
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+
+        assert!(registry.is_counting_enabled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_interval_does_not_spin_the_sweep() {
+        let mut cfg = fp_config(50, 2, 1);
+        cfg.interval = Duration::ZERO;
+        let (_tx, rx) = watch::channel(cfg);
+        let (registry, _snap_rx) = OutlierStatsRegistry::new(rx);
+        let s = registry.add_channel(addr(8080));
+        s.set_ejection_multiplier(100);
+        let _actor = spawn_actor(registry.clone());
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_millis(5)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(s.ejection_multiplier(), 99, "one sweep per millisecond");
     }
 
     // ----- OutlierChannelState sanity (kept in this file as it is the

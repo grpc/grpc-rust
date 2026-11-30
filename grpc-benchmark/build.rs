@@ -27,12 +27,23 @@ use std::path::PathBuf;
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let dependencies = protobuf_well_known_types::get_dependency("protobuf_well_known_types")
+        .into_iter()
+        .map(|d| d.into())
+        .collect();
+
     grpc_protobuf_build::CodeGen::new()
-        .include("proto")
+        .include("third_party/grpc-proto")
         .inputs([
             "grpc/testing/benchmark_service.proto",
             "grpc/testing/messages.proto",
+            "grpc/testing/worker_service.proto",
+            "grpc/testing/control.proto",
+            "grpc/testing/payloads.proto",
+            "grpc/testing/stats.proto",
+            "grpc/core/stats.proto",
         ])
+        .dependencies(dependencies)
         .client_only()
         .compile()
         .unwrap();
@@ -40,6 +51,12 @@ fn main() {
     let services_tonic = out_dir.join("tonic");
 
     // TODO: Use gRPC servers when available.
+    if protoc_gen_grpc_rust::protoc().exists() {
+        unsafe {
+            env::set_var("PROTOC", protoc_gen_grpc_rust::protoc());
+        }
+    }
+
     let _ = std::fs::create_dir(services_tonic.clone());
     tonic_prost_build::configure()
         .out_dir(services_tonic)
@@ -49,7 +66,7 @@ fn main() {
                 "grpc/testing/benchmark_service.proto",
                 "grpc/testing/worker_service.proto",
             ],
-            &["proto"],
+            &["third_party/grpc-proto"],
         )
         .unwrap();
 }

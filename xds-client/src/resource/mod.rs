@@ -1,3 +1,27 @@
+/*
+ *
+ * Copyright 2025 gRPC authors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ */
+
 //! Provides abstraction for xDS resources.
 
 use crate::error::Error;
@@ -90,12 +114,13 @@ pub enum DecodeResult<T> {
 /// determine whether a previously-seen resource that's absent from a new response
 /// has been deleted or is simply not included.
 ///
-/// Per gRFC A53, the behavior depends on the resource type:
+/// The xDS protocol defines the behavior per resource type:
 ///
 /// - **`ALL_RESOURCES_REQUIRED_IN_SOTW = true`** (default): The server always
-///   sends all resources of this type in each response. If a subscribed
-///   resource is missing, it's treated as deleted. Watchers receive `ResourceDoesNotExist`.
-///   Examples: Listener (LDS), Cluster (CDS).
+///   sends all resources of this type in each response. If a received
+///   resource is missing, it's treated as deleted. Per gRFC A88, watchers
+///   receive `ResourceDoesNotExist` as an ambient error and keep using the
+///   cached version. Examples: Listener (LDS), Cluster (CDS).
 ///
 /// - **`ALL_RESOURCES_REQUIRED_IN_SOTW = false`**: The resource type allows partial
 ///   responses. Missing resources are not treated as deleted; the client continues
@@ -133,12 +158,13 @@ pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether all subscribed resources must be present in each SotW response.
     ///
     /// When `true` (default), if a previously-received resource is absent from a new
-    /// response, it is treated as deleted. Watchers are notified with `ResourceDoesNotExist`.
+    /// response, it is treated as deleted. Per gRFC A88, watchers receive
+    /// `ResourceDoesNotExist` as an ambient error and keep using the cached version.
     ///
     /// When `false`, missing resources are not treated as deleted. The client continues
     /// using the cached version until explicitly removed or updated.
     ///
-    /// Per gRFC A53:
+    /// Per the xDS protocol:
     /// - LDS (Listener) and CDS (Cluster): `true`
     /// - RDS (RouteConfiguration) and EDS (ClusterLoadAssignment): `false`
     const ALL_RESOURCES_REQUIRED_IN_SOTW: bool = true;

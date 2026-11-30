@@ -1,3 +1,27 @@
+/*
+ *
+ * Copyright 2025 gRPC authors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ */
+
 //! Resource watcher types.
 
 use std::marker::PhantomData;
@@ -6,15 +30,19 @@ use std::task::{Context, Poll};
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::client::worker::{WatcherId, WorkerCommand};
+use crate::client::worker::{WatchEvent, WatcherId, WorkerCommand};
 use crate::error::Error;
 use crate::resource::{DecodedResource, Resource};
 
 /// A signal to indicate that processing of a resource event is complete.
 ///
-/// The xDS client waits for this signal before sending ACK/NACK to the server.
-/// This allows watchers to add cascading subscriptions (e.g. LDS -> RDS -> CDS -> EDS)
-/// that will be included in the same ACK.
+/// The xDS client does not read the next response from the ADS stream until
+/// every watcher has signaled for the current one (ADS flow control, per
+/// gRFC A88). This lets watchers apply an update — including adding cascading
+/// subscriptions (e.g. LDS -> RDS -> CDS -> EDS) — before the next update can
+/// arrive. It does *not* delay the ACK/NACK, and the worker keeps processing
+/// watch/unwatch commands while waiting, so holding the token cannot deadlock
+/// the client.
 ///
 /// # Automatic Signaling
 ///
@@ -24,16 +52,17 @@ use crate::resource::{DecodedResource, Resource};
 /// # Example
 ///
 /// ```ignore
+/// // Keep route_watcher in the caller's state so it outlives this event.
 /// match event {
 ///     ResourceEvent::ResourceChanged { result: Ok(resource), done } => {
 ///         // Process the new resource, possibly add cascading watches.
-///         client.watch::<RouteConfiguration>(&resource.route_name()).await;
+///         route_watcher = Some(client.watch::<RouteConfiguration>(&resource.route_name()));
 ///         // Signal is sent automatically when done is dropped
 ///     }
 ///     ResourceEvent::ResourceChanged { result: Err(error), done } => {
-///         // Resource was invalidated (validation error or deleted)
-///         eprintln!("Resource invalidated: {}", error);
-///         // Stop using the previously cached resource
+///         // No usable resource (invalid or does not exist)
+///         eprintln!("Resource unavailable: {}", error);
+///         // Stop using any previously delivered resource
 ///     }
 ///     ResourceEvent::AmbientError { error, .. } => {
 ///         // Non-fatal error, continue using cached resource
@@ -42,33 +71,33 @@ use crate::resource::{DecodedResource, Resource};
 /// }
 /// ```
 #[derive(Debug)]
-pub struct ProcessingDone(Option<oneshot::Sender<()>>);
+pub struct ProcessingDone(Option<Arc<oneshot::Sender<()>>>);
 
 impl ProcessingDone {
-    /// Create a channel pair for signaling.
+    /// Create the shared signal for one response.
     ///
-    /// Returns the `ProcessingDone` sender and a receiver future that resolves
-    /// when the sender is dropped.
+    /// Returns a `ProcessingDone` token and a receiver future that resolves
+    /// once the token and every [`share`](Self::share) of it are dropped
+    /// (dropping the last `Arc` drops the sender, which wakes the receiver).
     pub(crate) fn channel() -> (Self, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
-        (Self(Some(tx)), rx)
+        (Self(Some(Arc::new(tx))), rx)
     }
 
-    /// Creates a no-op token that signals nothing when dropped.
+    /// Another token tied to the same response's signal.
     ///
-    /// Requires the `test-util` feature.
-    #[cfg(feature = "test-util")]
-    pub fn noop() -> Self {
-        Self(None)
+    /// All tokens for one response share a single allocation; the receiver
+    /// resolves only after every one of them is dropped.
+    pub(crate) fn share(&self) -> Self {
+        Self(self.0.clone())
     }
-}
 
-impl Drop for ProcessingDone {
-    fn drop(&mut self) {
-        // Auto-signal on drop to prevent deadlocks.
-        if let Some(tx) = self.0.take() {
-            let _ = tx.send(());
-        }
+    /// A token that signals nothing when dropped.
+    ///
+    /// Used internally for events that do not participate in ADS flow
+    /// control, and useful for constructing [`ResourceEvent`]s in tests.
+    pub fn detached() -> Self {
+        Self(None)
     }
 }
 
@@ -83,30 +112,31 @@ pub enum ResourceEvent<T> {
     ///
     /// This event is sent when:
     /// - A new valid resource is received (`Ok(resource)`)
-    /// - A validation error occurred (`Err(Error::Validation(...))`)
-    /// - The resource was deleted or doesn't exist (`Err(Error::ResourceDoesNotExist)`)
+    /// - No valid version of the resource is cached, and it fails validation
+    ///   (`Err(Error::Validation(...))`) or does not exist
+    ///   (`Err(Error::ResourceDoesNotExist)`)
     ///
-    /// When `result` is `Err`, the previously cached resource (if any) should be
-    /// invalidated. The watcher should stop using the old resource data.
+    /// When `result` is `Err`, there is no usable resource; stop using any
+    /// previously delivered one. Errors for a cached resource are delivered
+    /// as [`AmbientError`](Self::AmbientError) instead.
     ///
     /// The resource is wrapped in `Arc` because multiple watchers may
     /// subscribe to the same resource and share the same data.
     ResourceChanged {
         /// The result of the resource update.
         /// - `Ok(resource)`: New valid resource received
-        /// - `Err(error)`: Cache-invalidating error (validation failure, does not exist)
+        /// - `Err(error)`: No usable resource (validation failure, does not exist)
         result: Result<Arc<T>, Error>,
         /// Signal when processing is complete.
         done: ProcessingDone,
     },
     /// Indicates a non-fatal error that doesn't affect the cached resource.
     ///
-    /// This is sent for transient errors like temporary connectivity issues
-    /// with the xDS management server. The previously cached resource (if any)
-    /// should continue to be used.
-    ///
-    /// Per gRFC A88, ambient errors should not cause the client to stop using
-    /// a previously valid resource.
+    /// Per gRFC A88, this is sent when an update to a cached resource fails
+    /// validation (`Error::Validation`) or the resource is deleted
+    /// (`Error::ResourceDoesNotExist`). The watcher should keep using the
+    /// cached resource and may surface the error, e.g. in logs. A later
+    /// `ResourceChanged` clears it.
     AmbientError {
         /// The error that occurred.
         error: Error,
@@ -120,13 +150,14 @@ pub enum ResourceEvent<T> {
 /// Call [`next()`](Self::next) to receive resource events.
 /// Dropping the watcher unsubscribes from the resource.
 #[derive(Debug)]
+#[must_use = "dropping the watcher unsubscribes from the resource"]
 pub struct ResourceWatcher<T: Resource> {
     /// Channel to receive events from the worker.
-    event_rx: mpsc::Receiver<ResourceEvent<DecodedResource>>,
+    event_rx: mpsc::UnboundedReceiver<ResourceEvent<DecodedResource>>,
     /// Unique identifier for this watcher.
     watcher_id: WatcherId,
     /// Channel to send commands to the worker (for unwatch on drop).
-    command_tx: mpsc::Sender<WorkerCommand>,
+    command_tx: mpsc::UnboundedSender<WorkerCommand>,
     /// Marker for the resource type.
     _marker: PhantomData<T>,
 }
@@ -134,9 +165,9 @@ pub struct ResourceWatcher<T: Resource> {
 impl<T: Resource> ResourceWatcher<T> {
     /// Create a new resource watcher.
     pub(crate) fn new(
-        event_rx: mpsc::Receiver<ResourceEvent<DecodedResource>>,
+        event_rx: mpsc::UnboundedReceiver<ResourceEvent<DecodedResource>>,
         watcher_id: WatcherId,
-        command_tx: mpsc::Sender<WorkerCommand>,
+        command_tx: mpsc::UnboundedSender<WorkerCommand>,
     ) -> Self {
         Self {
             event_rx,
@@ -153,16 +184,18 @@ impl<T: Resource> ResourceWatcher<T> {
     /// # Example
     ///
     /// ```ignore
+    /// // Keep the cascading watcher alive across listener updates.
+    /// let mut route_watcher = None;
     /// while let Some(event) = watcher.next().await {
     ///     match event {
     ///         ResourceEvent::ResourceChanged { result: Ok(resource), done } => {
     ///             // Process the new resource, possibly add cascading watches.
-    ///             client.watch::<RouteConfiguration>(&resource.route_name()).await;
+    ///             route_watcher = Some(client.watch::<RouteConfiguration>(&resource.route_name()));
     ///             // Signal is sent automatically when done is dropped
     ///         }
     ///         ResourceEvent::ResourceChanged { result: Err(error), done } => {
-    ///             // Resource was invalidated (validation error or deleted)
-    ///             eprintln!("Resource invalidated: {}", error);
+    ///             // No usable resource (invalid or does not exist)
+    ///             eprintln!("Resource unavailable: {}", error);
     ///         }
     ///         ResourceEvent::AmbientError { error, .. } => {
     ///             // Non-fatal error, continue using cached resource
@@ -215,10 +248,11 @@ impl<T: Resource> ResourceWatcher<T> {
 
 impl<T: Resource> Drop for ResourceWatcher<T> {
     fn drop(&mut self) {
-        // Best-effort: if the channel is full or closed, the worker will
-        // detect the closed event channel and clean up the watcher eventually.
-        let _ = self.command_tx.try_send(WorkerCommand::Unwatch {
-            watcher_id: self.watcher_id,
-        });
+        // Unbounded sends cannot lose an unwatch command to a full queue.
+        let _ = self
+            .command_tx
+            .send(WorkerCommand::Watcher(WatchEvent::Unwatch {
+                watcher_id: self.watcher_id,
+            }));
     }
 }

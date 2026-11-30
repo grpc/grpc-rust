@@ -28,8 +28,8 @@ use crate::client::CallOptions;
 use crate::client::Invoke;
 use crate::client::InvokeOnce;
 use crate::client::RecvStream;
+use crate::client::RequestHeaders;
 use crate::client::SendStream;
-use crate::core::RequestHeaders;
 
 /// A trait which allows intercepting an RPC [`Invoke`] operation.  The trait is
 /// generic on `I` which should either be implemented as [`InvokeOnce`] (for
@@ -201,22 +201,26 @@ where
 ///
 /// ```
 /// use std::sync::Arc;
-/// use grpc::client::{Channel, ChannelOptions};
+/// use grpc::client::Channel;
 /// use grpc::credentials::LocalChannelCredentials;
 /// use grpc::client::stream_util::ResponseValidator;
 /// use grpc::client::interceptor::InvokeExt;
 ///
+/// # fn example(runtime: grpc::rt::GrpcRuntime) {
 /// // Create a channel:
-/// let channel = Channel::new(
+/// let channel = Channel::builder(
 ///     "dns:///localhost:123",
 ///     Arc::new(LocalChannelCredentials::new()),
-///     ChannelOptions::default(),
-/// );
+///     runtime, // e.g.: grpc_tokio::runtime();
+/// )
+/// .build();
+///
 /// // Create an interceptor:
 /// let interceptor = ResponseValidator::new(true);
 ///
 /// // Combine them:
 /// let combined_invoker = channel.with_interceptor(interceptor);
+/// # }
 /// ```
 ///
 pub trait InvokeExt: Invoke + Sized {
@@ -247,22 +251,25 @@ pub trait InvokeExt: Invoke + Sized {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use grpc::client::{Channel, ChannelOptions};
+/// use grpc::client::Channel;
 /// use grpc::credentials::LocalChannelCredentials;
 /// use grpc::client::stream_util::ResponseValidator;
 /// use grpc::client::interceptor::InvokeOnceExt;
 ///
+/// # fn example(runtime: grpc::rt::GrpcRuntime) {
 /// // Create a channel:
-/// let channel = Channel::new(
+/// let channel = Channel::builder(
 ///     "dns:///localhost:123",
 ///     Arc::new(LocalChannelCredentials::new()),
-///     ChannelOptions::default(),
-/// );
+///     runtime, // e.g.: grpc_tokio::runtime();
+/// )
+/// .build();
 /// // Create an interceptor:
 /// let interceptor = ResponseValidator::new(true);
 ///
 /// // Combine them:
 /// let combined_invoke_once = (&channel).with_interceptor(interceptor);
+/// # }
 /// ```
 pub trait InvokeOnceExt: InvokeOnce + Sized {
     /// Attaches a reusable interceptor to this non-reusable invoker and returns
@@ -327,13 +334,14 @@ mod test {
     use crate::client::CallOptions;
     use crate::client::Invoke;
     use crate::client::RecvStream;
+    use crate::client::ResponseHeaders;
     use crate::client::ResponseStreamItem;
     use crate::client::SendOptions;
     use crate::client::SendStream;
+    use crate::client::Trailers;
     use crate::core::RecvMessage;
-    use crate::core::ResponseHeaders;
     use crate::core::SendMessage;
-    use crate::core::Trailers;
+    use crate::core::StreamEnded;
 
     #[derive(Clone)]
     struct Reusable;
@@ -568,7 +576,9 @@ mod test {
             .unwrap();
         assert_eq!(controller.recv_req().await.0, one);
         controller
-            .send_resp(ResponseStreamItem::Headers(ResponseHeaders::default()))
+            .send_resp(ResponseStreamItem::Headers(ResponseHeaders::new(
+                crate::core::test_connection_info(),
+            )))
             .await;
 
         let resp = rx.recv(&mut ByteRecvMsg::new()).await;
@@ -646,12 +656,16 @@ mod test {
 
     struct MockSendStream(mpsc::Sender<(Bytes, SendOptions)>);
     impl SendStream for MockSendStream {
-        async fn send(&mut self, item: &dyn SendMessage, options: SendOptions) -> Result<(), ()> {
+        async fn send(
+            &mut self,
+            item: &dyn SendMessage,
+            options: SendOptions,
+        ) -> Result<(), StreamEnded> {
             let mut data = item.encode().unwrap();
             self.0
                 .send((data.copy_to_bytes(data.remaining()), options))
                 .await
-                .map_err(|_| ())
+                .map_err(|_| StreamEnded)
         }
     }
     struct MockRecvStream(broadcast::Receiver<ResponseStreamItem>);
@@ -715,7 +729,11 @@ mod test {
     }
 
     impl<S: SendStream> SendStream for RetrySendStream<S> {
-        async fn send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()> {
+        async fn send(
+            &mut self,
+            msg: &dyn SendMessage,
+            options: SendOptions,
+        ) -> Result<(), StreamEnded> {
             loop {
                 let res = self.send_stream.send(msg, options.clone()).await;
                 let mut cache = self.cache.lock().await;
@@ -739,7 +757,7 @@ mod test {
                 }
                 let Some(send_stream) = cache.send_stream.take() else {
                     // We were notified but no new stream was present; return error.
-                    return Err(());
+                    return Err(StreamEnded);
                 };
                 // Retry on the new stream.
                 self.send_stream = send_stream;
@@ -920,7 +938,7 @@ mod test {
             Self { data }
         }
     }
-    impl<'a> SendMessage for ByteSendMsg<'a> {
+    impl SendMessage for ByteSendMsg<'_> {
         fn encode(&self) -> Result<Box<dyn Buf + Send + Sync>, String> {
             Ok(Box::new(self.data.clone()))
         }
@@ -959,7 +977,11 @@ mod test {
 
     struct NopStream;
     impl SendStream for NopStream {
-        async fn send(&mut self, _item: &dyn SendMessage, _options: SendOptions) -> Result<(), ()> {
+        async fn send(
+            &mut self,
+            _item: &dyn SendMessage,
+            _options: SendOptions,
+        ) -> Result<(), StreamEnded> {
             Ok(())
         }
     }

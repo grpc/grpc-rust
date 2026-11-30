@@ -22,14 +22,15 @@
  *
  */
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
-use tonic::async_trait;
+use crate::async_trait;
 
 use crate::attributes::Attributes;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::ProtocolInfo;
-use crate::credentials::SecurityLevel;
+use crate::credentials::SecurityInfo;
 use crate::credentials::call::CallCredentials;
 use crate::credentials::call::CompositeCallCredentials;
 use crate::credentials::common::Authority;
@@ -39,10 +40,11 @@ use crate::rt::GrpcRuntime;
 
 pub struct HandshakeOutput {
     pub endpoint: BoxEndpoint,
-    pub security: ChannelSecurityInfo,
+    pub security_info: SecurityInfo,
+    pub authority_validator: Box<dyn ValidateAuthority>,
 }
 
-pub trait ChannelSecurityContext: Send + Sync + 'static {
+pub trait ValidateAuthority: Debug + Send + Sync + 'static {
     /// Checks if the established connection is authorized to send requests to
     /// the given authority.
     ///
@@ -59,50 +61,9 @@ pub trait ChannelSecurityContext: Send + Sync + 'static {
     }
 }
 
-impl ChannelSecurityContext for Box<dyn ChannelSecurityContext> {
+impl ValidateAuthority for Box<dyn ValidateAuthority> {
     fn validate_authority(&self, authority: &Authority) -> bool {
         (**self).validate_authority(authority)
-    }
-}
-
-/// Represents the security state of an established client-side connection.
-pub struct ChannelSecurityInfo {
-    security_protocol: &'static str,
-    security_level: SecurityLevel,
-    security_context: Box<dyn ChannelSecurityContext>,
-    /// Stores extra data derived from the underlying protocol.
-    attributes: Attributes,
-}
-
-impl ChannelSecurityInfo {
-    pub fn new(
-        security_protocol: &'static str,
-        security_level: SecurityLevel,
-        security_context: Box<dyn ChannelSecurityContext>,
-        attributes: Attributes,
-    ) -> Self {
-        Self {
-            security_protocol,
-            security_level,
-            security_context,
-            attributes,
-        }
-    }
-
-    pub fn security_protocol(&self) -> &'static str {
-        self.security_protocol
-    }
-
-    pub fn security_level(&self) -> SecurityLevel {
-        self.security_level
-    }
-
-    pub fn security_context(&self) -> &dyn ChannelSecurityContext {
-        &self.security_context
-    }
-
-    pub fn attributes(&self) -> &Attributes {
-        &self.attributes
     }
 }
 
@@ -143,7 +104,7 @@ impl<T: ChannelCredentials> CompositeChannelCredentials<T> {
     /// so that both can be provided to a [`Channel`](crate::client::Channel).
     pub fn new(channel_creds: T, call_creds: Arc<dyn CallCredentials>) -> Self {
         let combined_call_creds =
-            if let Some(existing) = channel_creds.get_call_credentials(private::Internal) {
+            if let Some(existing) = channel_creds.get_call_credentials(private::UnstableToken) {
                 let composite_creds = CompositeCallCredentials::new(existing.clone(), call_creds);
                 Arc::new(composite_creds)
             } else {
@@ -165,7 +126,7 @@ impl<T: ChannelCredentials> ChannelCredentials for CompositeChannelCredentials<T
         source: BoxEndpoint,
         info: &ClientHandshakeInfo,
         runtime: &GrpcRuntime,
-        token: private::Internal,
+        token: private::UnstableToken,
     ) -> Result<HandshakeOutput, String> {
         self.channel_creds
             .connect(authority, source, info, runtime, token)
@@ -176,18 +137,19 @@ impl<T: ChannelCredentials> ChannelCredentials for CompositeChannelCredentials<T
         self.channel_creds.info()
     }
 
-    fn get_call_credentials(&self, _: private::Internal) -> Option<&Arc<dyn CallCredentials>> {
+    fn get_call_credentials(&self, _: private::UnstableToken) -> Option<&Arc<dyn CallCredentials>> {
         Some(&self.call_creds)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::async_trait;
     use tokio::net::TcpListener;
-    use tonic::async_trait;
 
     use super::*;
     use crate::StatusError;
+    use crate::credentials::SecurityLevel;
     use crate::credentials::call::CallCredentials;
     use crate::credentials::call::CallDetails;
     use crate::credentials::call::ClientConnectionSecurityInfo;
@@ -246,7 +208,9 @@ mod tests {
         let composite2 = CompositeChannelCredentials::new(composite1, call_creds2);
 
         // Verify call credentials
-        let combined_call_creds = composite2.get_call_credentials(private::Internal).unwrap();
+        let combined_call_creds = composite2
+            .get_call_credentials(private::UnstableToken)
+            .unwrap();
         let call_details = CallDetails::new("service".to_string(), "method".to_string());
         let auth_info = ClientConnectionSecurityInfo::new(
             "local",
@@ -274,7 +238,7 @@ mod tests {
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let authority = Authority::new("localhost".to_string(), Some(server_addr.port()));
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let endpoint = runtime
             .tcp_stream(server_addr, TcpOptions::default())
             .await
@@ -286,11 +250,14 @@ mod tests {
                 endpoint,
                 &ClientHandshakeInfo::default(),
                 &runtime,
-                private::Internal,
+                private::UnstableToken,
             )
             .await
             .unwrap();
-        assert_eq!(output.security.security_level(), SecurityLevel::NoSecurity);
-        assert_eq!(output.security.security_protocol(), "local");
+        assert_eq!(
+            output.security_info.security_level(),
+            SecurityLevel::NoSecurity
+        );
+        assert_eq!(output.security_info.security_protocol(), "local");
     }
 }

@@ -27,7 +27,7 @@
 //! Name Resolution is the process by which a channel's target is converted into
 //! network addresses (typically IP addresses) used by the channel to connect to
 //! a service.
-use core::fmt;
+use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
@@ -40,24 +40,30 @@ use percent_encoding::percent_decode_str;
 use percent_encoding::utf8_percent_encode;
 use url::Url;
 
+use crate::attributes::AnyAttribute;
 use crate::attributes::Attributes;
-use crate::byte_str::ByteStr;
+use crate::attributes::RawAttributes;
+use crate::client::service_config::ParseResult;
 use crate::client::service_config::ServiceConfig;
+use crate::core::Address;
 use crate::rt::GrpcRuntime;
 
 mod backoff;
-mod registry;
+pub(crate) mod config_selector;
+pub mod registry;
+
+pub(crate) mod dns;
+pub(crate) use registry::global_registry;
 
 #[cfg(test)]
 pub(crate) mod test_utils;
 
-pub(crate) mod dns;
+pub(crate) mod proxy_resolver;
+
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(target_os = "linux")]
 pub(crate) mod unix_abstract;
-pub(crate) use registry::global_registry;
-pub(crate) mod proxy_resolver;
 
 /// Target represents a target for gRPC, as specified in:
 /// https://github.com/grpc/grpc/blob/master/doc/naming.md.
@@ -70,7 +76,7 @@ pub(crate) mod proxy_resolver;
 /// (i.e. no corresponding resolver available to resolve the endpoint), we will
 /// apply the default scheme, and will attempt to reparse it.
 #[derive(Debug, Clone)]
-pub(crate) struct Target {
+pub struct Target {
     url: Url,
     decoded_path: String,
 }
@@ -145,7 +151,7 @@ impl Display for Target {
 
 /// A name resolver factory that produces Resolver instances used by the channel
 /// to resolve network addresses for the target URI.
-pub(crate) trait ResolverBuilder: Send + Sync {
+pub trait ResolverBuilder: Send + Sync {
     /// Builds a name resolver instance.
     ///
     /// Note that build must not fail.  Instead, an erroring Resolver may be
@@ -202,7 +208,7 @@ pub(crate) trait ResolverBuilder: Send + Sync {
 /// A collection of data configured on the channel that is constructing this
 /// name resolver.
 #[non_exhaustive]
-pub(crate) struct ResolverOptions {
+pub struct ResolverOptions {
     /// The authority that will be used for the channel by default. This refers
     /// to the `:authority` value sent in HTTP/2 requests — the dataplane
     /// authority — and not the authority portion of the target URI, which is
@@ -222,7 +228,7 @@ pub(crate) struct ResolverOptions {
 }
 
 /// Used to asynchronously request a call into the Resolver's work method.
-pub(crate) trait WorkScheduler: Send + Sync {
+pub trait WorkScheduler: Send + Sync {
     // Schedules a call into the Resolver's work method.  If there is already a
     // pending work call that has not yet started, this may not schedule another
     // call.
@@ -234,7 +240,7 @@ pub(crate) trait WorkScheduler: Send + Sync {
 // This trait may not need the Sync sub-trait if the channel implementation can
 // ensure that the resolver is accessed serially. The sub-trait can be removed
 // in that case.
-pub(crate) trait Resolver: Send + Sync {
+pub trait Resolver: Send + Sync {
     /// Asks the resolver to obtain an updated resolver result, if applicable.
     ///
     /// This is useful for polling resolvers to decide when to re-resolve.
@@ -253,7 +259,7 @@ pub(crate) trait Resolver: Send + Sync {
 
 /// The `ChannelController` trait provides the resolver with functionality
 /// to interact with the channel.
-pub(crate) trait ChannelController: Send + Sync {
+pub trait ChannelController: Send + Sync {
     /// Notifies the channel about the current state of the name resolver.  If
     /// an error value is returned, the name resolver should attempt to
     /// re-resolve, if possible.  The resolver is responsible for applying an
@@ -263,17 +269,17 @@ pub(crate) trait ChannelController: Send + Sync {
 
     /// Parses the provided JSON service config and returns an instance of a
     /// ParsedServiceConfig.
-    fn parse_service_config(&self, config: &str) -> Result<ServiceConfig, String>;
+    fn parse_service_config(&self, config: &str) -> ParseResult;
 }
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 /// ResolverUpdate contains the current Resolver state relevant to the
 /// channel.
-pub(crate) struct ResolverUpdate {
-    /// Attributes contains arbitrary data about the resolver intended for
-    /// consumption by the load balancing policy.
-    pub attributes: Attributes,
+pub struct ResolverUpdate {
+    /// Arbitrary data about the resolver intended for consumption by the load
+    /// balancing policy.
+    pub attributes: ResolverUpdateAttributes,
 
     /// A list of endpoints which each identify a logical host serving the
     /// service indicated by the target URI.
@@ -293,6 +299,41 @@ pub(crate) struct ResolverUpdate {
     pub resolution_note: Option<String>,
 }
 
+/// A type-keyed collection of attributes attached to a [`ResolverUpdate`].
+///
+/// Each type may appear at most once.
+#[derive(Clone, Debug, Default)]
+pub struct ResolverUpdateAttributes(RawAttributes<dyn AnyAttribute>);
+
+impl ResolverUpdateAttributes {
+    /// Constructs a new, empty instance.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a value to the attributes, returning a new
+    /// `ResolverUpdateAttributes` with the value added.
+    ///
+    /// If a value of the same type already exists, it is replaced.
+    pub fn add<T: Send + Sync + Debug + 'static>(&self, value: T) -> Self {
+        Self(self.0.add(value))
+    }
+
+    /// Gets a reference to a value of type `T`, if present.
+    pub fn get<T: 'static>(&self) -> Option<&T> {
+        self.0.get::<T>()
+    }
+
+    /// Removes the value of type `T`, if present, returning a new
+    /// `ResolverUpdateAttributes` without the value.
+    ///
+    /// The returned object holds no reference to the removed value, so it is
+    /// dropped once no other `ResolverUpdateAttributes` instance references it.
+    pub fn remove<T: 'static>(&self) -> Self {
+        Self(self.0.remove::<T>())
+    }
+}
+
 impl Default for ResolverUpdate {
     fn default() -> Self {
         ResolverUpdate {
@@ -304,12 +345,35 @@ impl Default for ResolverUpdate {
     }
 }
 
+impl ResolverUpdate {
+    /// Returns a copy of this update with `endpoints` replaced and every other
+    /// field cloned.
+    ///
+    /// LB policies that shard an update across children should use this
+    /// rather than constructing a new `ResolverUpdate`, so that no fields are
+    /// accidentally dropped.
+    pub fn with_endpoints(&self, endpoints: Result<Vec<Endpoint>, String>) -> Self {
+        let Self {
+            attributes,
+            endpoints: _,
+            service_config,
+            resolution_note,
+        } = self;
+        Self {
+            attributes: attributes.clone(),
+            endpoints,
+            service_config: service_config.clone(),
+            resolution_note: resolution_note.clone(),
+        }
+    }
+}
+
 /// An Endpoint is an address or a collection of addresses which reference one
 /// logical server.  Multiple addresses may be used if there are multiple ways
 /// which the server can be reached, e.g. via IPv4 and IPv6 addresses.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub(crate) struct Endpoint {
+pub struct Endpoint {
     /// Addresses contains a list of addresses used to access this endpoint.
     pub addresses: Vec<Address>,
 
@@ -324,44 +388,13 @@ impl Hash for Endpoint {
     }
 }
 
-/// An Address is an identifier that indicates how to connect to a server.
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Ord, PartialOrd)]
-pub(crate) struct Address {
-    /// The network type is used to identify what kind of transport to create
-    /// when connecting to this address.  Typically TCP_IP_ADDRESS_TYPE.
-    pub network_type: &'static str,
-
-    /// The address itself is passed to the transport in order to create a
-    /// connection to it.
-    pub address: ByteStr,
-
-    /// Attributes contains arbitrary data about this address intended for
-    /// consumption by the subchannel.
-    pub attributes: Attributes,
-}
-
-impl Hash for Address {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.network_type.hash(state);
-        self.address.hash(state);
-    }
-}
-
-impl Display for Address {
-    #[allow(clippy::to_string_in_format_args)]
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.network_type, self.address.to_string())
-    }
-}
-
 /// Indicates the address is an IPv4 or IPv6 address that should be connected to
 /// via TCP/IP.
-pub(crate) static TCP_IP_NETWORK_TYPE: &str = "tcp";
+pub static TCP_IP_NETWORK_TYPE: &str = "tcp";
 
 /// Indicates the address is a local filesystem path or abstract name that
 /// should be connected to via a UNIX domain socket.
-pub(crate) static UNIX_NETWORK_TYPE: &str = "unix";
+pub static UNIX_NETWORK_TYPE: &str = "unix";
 
 // A resolver that returns the same result every time its work method is called.
 // It can be used to return an error to the channel when a resolver fails to
@@ -413,6 +446,7 @@ mod test {
     use std::hash::Hasher;
 
     use super::*;
+    use crate::byte_str::ByteStr;
 
     #[test]
     pub fn parse_target() {
@@ -646,5 +680,45 @@ mod test {
                 tc.name
             );
         }
+    }
+
+    #[test]
+    fn test_resolver_update_attributes() {
+        #[derive(Debug)]
+        struct NonEqValue(f64);
+
+        let attrs = ResolverUpdateAttributes::new();
+        assert_eq!(attrs.get::<i32>(), None);
+
+        let attrs = attrs
+            .add(10i32)
+            .add("hello".to_string())
+            .add(NonEqValue(2.5));
+        assert_eq!(attrs.get::<i32>(), Some(&10));
+        assert_eq!(attrs.get::<String>(), Some(&"hello".to_string()));
+        assert_eq!(attrs.get::<NonEqValue>().unwrap().0, 2.5);
+
+        // Replacing an existing type overwrites its value.
+        let replaced = attrs.add(20i32);
+        assert_eq!(replaced.get::<i32>(), Some(&20));
+        assert_eq!(attrs.get::<i32>(), Some(&10));
+
+        // Removing a type clears only that type.
+        let removed = replaced.remove::<i32>();
+        assert_eq!(removed.get::<i32>(), None);
+        assert_eq!(removed.get::<String>(), Some(&"hello".to_string()));
+        assert_eq!(removed.get::<NonEqValue>().unwrap().0, 2.5);
+
+        // ResolverUpdate::with_endpoints preserves ResolverUpdateAttributes.
+        let update = ResolverUpdate {
+            attributes: replaced,
+            ..Default::default()
+        };
+        let sharded = update.with_endpoints(Err("err".to_string()));
+        assert_eq!(sharded.attributes.get::<i32>(), Some(&20));
+        assert_eq!(
+            sharded.attributes.get::<String>(),
+            Some(&"hello".to_string())
+        );
     }
 }

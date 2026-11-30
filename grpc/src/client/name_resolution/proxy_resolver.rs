@@ -36,7 +36,7 @@ use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
 use crate::client::name_resolution::dns;
-use crate::client::service_config::ServiceConfig;
+use crate::client::service_config::ParseResult;
 use crate::client::transport::ProxyOptions;
 use crate::credentials::common::Authority;
 
@@ -95,8 +95,13 @@ impl ResolverBuilder for Builder {
 
 impl Builder {
     /// Creates a new `Builder` that wraps the given `child_builder`.
-    pub(crate) fn new(child_builder: Arc<dyn ResolverBuilder>) -> Self {
-        Self { child_builder }
+    pub(crate) fn new_arc(child_builder: Arc<dyn ResolverBuilder>) -> Arc<dyn ResolverBuilder> {
+        // Skip proxy lookup for non-DNS targets.
+        if child_builder.scheme() != "dns" {
+            return child_builder;
+        }
+
+        Arc::new(Self { child_builder })
     }
 
     fn new_resolver(
@@ -105,10 +110,6 @@ impl Builder {
         options: ResolverOptions,
         matcher: Option<&Matcher>,
     ) -> Box<dyn Resolver> {
-        // Skip proxy lookup for non-DNS targets.
-        if target.scheme() != "dns" {
-            return self.child_builder.build(target, options);
-        }
         // If HTTPS_PROXY is unset, avoid parsing the target as a DNS hostname.
         let Some(matcher) = matcher else {
             return self.child_builder.build(target, options);
@@ -215,7 +216,7 @@ struct InterceptingController<'a> {
     proxy_options: &'a Arc<ProxyOptions>,
 }
 
-impl<'a> ChannelController for InterceptingController<'a> {
+impl ChannelController for InterceptingController<'_> {
     fn update(&mut self, mut update: ResolverUpdate) -> Result<(), String> {
         if let Ok(endpoints) = &mut update.endpoints {
             for endpoint in endpoints {
@@ -227,7 +228,7 @@ impl<'a> ChannelController for InterceptingController<'a> {
         self.inner.update(update)
     }
 
-    fn parse_service_config(&self, config: &str) -> Result<ServiceConfig, String> {
+    fn parse_service_config(&self, config: &str) -> ParseResult {
         self.inner.parse_service_config(config)
     }
 }
@@ -262,9 +263,10 @@ mod tests {
     use super::*;
     use crate::attributes::Attributes;
     use crate::byte_str::ByteStr;
-    use crate::client::name_resolution::Address;
     use crate::client::name_resolution::test_utils::TestChannelController;
     use crate::client::name_resolution::test_utils::TestWorkScheduler;
+    use crate::core::Address;
+    use crate::private::UnstableToken;
     use crate::rt;
     use crate::rt::GrpcEndpoint;
     use crate::rt::GrpcRuntime;
@@ -281,7 +283,7 @@ mod tests {
         lookup_result: Result<Vec<IpAddr>, String>,
     }
 
-    #[tonic::async_trait]
+    #[crate::async_trait]
     impl rt::DnsResolver for FakeDns {
         async fn lookup_host_name(&self, _: &str) -> Result<Vec<IpAddr>, String> {
             self.lookup_result.clone()
@@ -317,12 +319,31 @@ mod tests {
             self.inner.sleep(duration)
         }
 
+        fn now(&self) -> std::time::Instant {
+            self.inner.now()
+        }
+
         fn tcp_stream(
             &self,
             target: std::net::SocketAddr,
             opts: TcpOptions,
         ) -> Pin<Box<dyn Future<Output = Result<Box<dyn GrpcEndpoint>, String>> + Send>> {
             self.inner.tcp_stream(target, opts)
+        }
+
+        fn tcp_listener(
+            &self,
+            addr: std::net::SocketAddr,
+        ) -> rt::BoxFuture<Result<Box<dyn rt::EndpointListener>, String>> {
+            self.inner.tcp_listener(addr)
+        }
+
+        fn unix_listener(
+            &self,
+            path: std::path::PathBuf,
+            opts: rt::UnixSocketOptions,
+        ) -> rt::BoxFuture<Result<Box<dyn rt::EndpointListener>, String>> {
+            self.inner.unix_listener(path, opts)
         }
     }
 
@@ -353,7 +374,7 @@ mod tests {
         matcher: Option<&Matcher>,
         child_builder: Arc<dyn ResolverBuilder>,
     ) -> Vec<Address> {
-        let builder = Builder::new(child_builder);
+        let builder = Builder { child_builder };
 
         let target: Target = target_uri.parse().unwrap();
         let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
@@ -365,7 +386,7 @@ mod tests {
         };
         let options = ResolverOptions {
             authority: target.authority_host_port(),
-            runtime: GrpcRuntime::new(runtime),
+            runtime: GrpcRuntime::new(runtime, UnstableToken),
             work_scheduler,
         };
 
@@ -475,7 +496,7 @@ mod tests {
         let target_uri = "dns:///var%20/run/grpc.sock";
 
         let child_builder = Arc::new(MockResolverBuilder {});
-        let builder = Builder::new(child_builder);
+        let builder = Builder { child_builder };
 
         let target: Target = target_uri.parse().unwrap();
         let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
@@ -487,7 +508,7 @@ mod tests {
         };
         let options = ResolverOptions {
             authority: target.authority_host_port(),
-            runtime: GrpcRuntime::new(runtime),
+            runtime: GrpcRuntime::new(runtime, UnstableToken),
             work_scheduler,
         };
 
@@ -503,35 +524,15 @@ mod tests {
         assert!(err.contains("invalid target host in URL"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unix_path_bypass() {
-        let matcher = Matcher::builder()
-            .https("http://proxy.example.com:8080")
-            .build();
-
-        // Proxy lookup for unix targets should be skipped.
-        let addresses = run_resolver_and_get_addresses(
-            "unix:///var%20/run/grpc.sock",
-            vec!["127.0.0.1".parse().unwrap()],
-            Some(&matcher),
-        )
-        .await;
-
-        assert_eq!(addresses.len(), 1);
-        assert_eq!(&*addresses[0].address, DIRECT_ADDRESS);
-        assert!(ProxyOptions::from_addr(&addresses[0]).is_none());
-
-        // Check for abstract-unix scheme.
-        let addresses = run_resolver_and_get_addresses(
-            "unix-abstract:grpc.sock",
-            vec!["127.0.0.1".parse().unwrap()],
-            Some(&matcher),
-        )
-        .await;
-
-        assert_eq!(addresses.len(), 1);
-        assert_eq!(&*addresses[0].address, DIRECT_ADDRESS);
-        assert!(ProxyOptions::from_addr(&addresses[0]).is_none());
+        crate::client::name_resolution::unix::reg();
+        let unix_builder = crate::client::name_resolution::global_registry()
+            .get("unix")
+            .expect("unix resolver not registered");
+        let proxy_builder = Builder::new_arc(unix_builder.clone());
+        assert!(Arc::ptr_eq(&unix_builder, &proxy_builder));
     }
 
     #[tokio::test]

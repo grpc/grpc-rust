@@ -1,7 +1,9 @@
 /// Generated client implementations.
 pub mod greeter_client {
+    #![allow(unused_imports, dead_code, missing_docs, clippy::wildcard_imports)]
     use grpc::client::*;
     use grpc_protobuf::*;
+    use grpc_protobuf::client::*;
     /// The greeting service definition.
     #[derive(Debug, Clone)]
     pub struct GreeterClient<T> {

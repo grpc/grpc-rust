@@ -1,181 +1,201 @@
+/*
+ *
+ * Copyright 2025 gRPC authors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ */
+
 //! xDS-backed [`ClusterDiscovery`] implementation.
 //!
-//! Per cluster, [`XdsClusterDiscovery::discover_cluster`] spawns a task that
-//! drives two concurrent watches:
+//! Per cluster, [`XdsClusterDiscovery::discover_cluster`] pairs two pieces:
 //!
-//! 1. The cluster resource watch — produces a fresh [`Connector`] on each
-//!    CDS update (e.g. when `transport_socket` changes). The connector is
-//!    held inside a [`ConnectorSwap`] so the diff loop reads the latest
-//!    snapshot per endpoint connection.
-//! 2. The endpoint watch — produces `Change::Insert` / `Change::Remove`
-//!    events forwarded to the LB layer.
-//!
-//! On a CDS update whose security config fails validation, the previous
-//! connector is kept and a warning is logged.
+//! 1. A [`ClusterConnector`], which tracks the cluster resource and rebuilds
+//!    the [`Connector`] on each CDS update (e.g. when `transport_socket`
+//!    changes).
+//! 2. An [`EndpointManager`], which diffs the endpoint watch into
+//!    `Change::Insert` / `Change::Remove` events for the LB layer, connecting
+//!    each new endpoint through that connector.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use arc_swap::ArcSwap;
-use tokio::sync::mpsc;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
+use tower::BoxError;
 
-use crate::client::endpoint::{Connector, EndpointAddress, EndpointChannel};
+use crate::client::endpoint::{
+    ClusterConfig, Connector, EndpointAddress, EndpointChannel, MakeConnector, XdsEndpoint,
+};
+#[cfg(feature = "_tls-any")]
+use crate::client::endpoint::{ClusterTlsConfig, ClusterTlsError};
 use crate::client::lb::{BoxDiscover, ClusterDiscovery};
 use crate::common::async_util::BoxFuture;
-use crate::xds::cache::XdsCache;
-#[cfg(feature = "_tls-any")]
-use crate::xds::cert_provider::verifier::XdsServerCertVerifier;
+use crate::xds::cache::ClusterWatches;
 #[cfg(feature = "_tls-any")]
 use crate::xds::cert_provider::{CertProviderRegistry, CertificateProvider};
-use crate::xds::endpoint_manager::{ConnectorSwap, EndpointManager};
-use crate::xds::resource::ClusterResource;
-#[cfg(feature = "_tls-any")]
-use crate::xds::resource::security::ClusterSecurityConfig;
+use crate::xds::connector::ClusterConnector;
+use crate::xds::endpoint_manager::EndpointManager;
 
-/// Buffer capacity for the discovery channel between the spawned task and
-/// Tower's LB layer.
-const DISCOVER_CHANNEL_CAPACITY: usize = 64;
+/// Timeout for establishing a connection to an endpoint.
+const ENDPOINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// xDS-backed cluster discovery.
+/// HTTP/2 keepalive PING interval for endpoint connections.
+const ENDPOINT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Time to wait for a keepalive PING ack before closing the connection.
+const ENDPOINT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Apply connection-liveness settings to a per-endpoint `Endpoint`.
 ///
-/// Resolves cluster names into endpoint change streams by watching the
-/// [`XdsCache`]. Builds per-cluster [`Connector`]s based on the cluster's
-/// [`ClusterSecurityConfig`] (if any) and the bootstrap-built
-/// [`CertProviderRegistry`].
-pub(crate) struct XdsClusterDiscovery {
-    cache: Arc<XdsCache>,
-    #[cfg(feature = "_tls-any")]
-    cert_provider_registry: Arc<CertProviderRegistry>,
+/// Endpoint channels are created with `connect_lazy`, so a tonic `Channel`
+/// reports readiness independently of TCP connectivity. Without these
+/// settings a request routed to a black-holed address (e.g. a deleted pod IP,
+/// which Kubernetes drops without a RST) hangs on unanswered SYNs, and an
+/// established connection to a dead peer is never torn down — either way the
+/// endpoint stays "ready" to the LB and requests only die by the caller's
+/// deadline. The connect timeout and keepalives turn both cases into prompt
+/// transport errors instead.
+fn with_liveness_settings(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .connect_timeout(ENDPOINT_CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(ENDPOINT_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(ENDPOINT_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
 }
 
-impl XdsClusterDiscovery {
+/// xDS-backed cluster discovery, generic over the connector factory `MC`.
+///
+/// Resolves cluster names into endpoint change streams over the per-cluster
+/// [`ClusterWatches`] supplied by [`XdsRouter`](crate::xds::routing::XdsRouter).
+/// On each CDS update it asks `MC` to build a [`Connector`] for
+/// the cluster. The default [`GrpcMakeConnector`] produces gRPC (plaintext or
+/// TLS) connectors from the cluster's TLS view ([`ClusterConfig::tls`]),
+/// resolving cert-provider instances against the bootstrap-built registry that
+/// discovery carries into each [`ClusterConfig`].
+pub(crate) struct XdsClusterDiscovery<MC = GrpcMakeConnector> {
+    make_connector: Arc<MC>,
     #[cfg(feature = "_tls-any")]
-    pub(crate) fn new(cache: Arc<XdsCache>, registry: Arc<CertProviderRegistry>) -> Self {
+    cert_registry: Arc<CertProviderRegistry>,
+}
+
+impl<MC> XdsClusterDiscovery<MC> {
+    #[cfg(feature = "_tls-any")]
+    pub(crate) fn new(make_connector: MC, cert_registry: Arc<CertProviderRegistry>) -> Self {
         Self {
-            cache,
-            cert_provider_registry: registry,
+            make_connector: Arc::new(make_connector),
+            cert_registry,
         }
     }
 
     #[cfg(not(feature = "_tls-any"))]
-    pub(crate) fn new(cache: Arc<XdsCache>) -> Self {
-        Self { cache }
+    pub(crate) fn new(make_connector: MC) -> Self {
+        Self {
+            make_connector: Arc::new(make_connector),
+        }
     }
 }
 
-impl ClusterDiscovery<EndpointAddress, EndpointChannel<Channel>> for XdsClusterDiscovery {
+impl<MC: MakeConnector> ClusterDiscovery<EndpointAddress, MC::Service> for XdsClusterDiscovery<MC> {
     fn discover_cluster(
         &self,
         cluster_name: &str,
-    ) -> BoxDiscover<EndpointAddress, EndpointChannel<Channel>> {
-        let cache = self.cache.clone();
-        let cluster_name = cluster_name.to_string();
-        #[cfg(feature = "_tls-any")]
-        let registry = self.cert_provider_registry.clone();
+        watches: ClusterWatches,
+    ) -> BoxDiscover<EndpointAddress, MC::Service> {
+        let connector = Arc::new(ClusterConnector::spawn(
+            watches.cluster,
+            cluster_name.to_string(),
+            self.make_connector.clone(),
+            #[cfg(feature = "_tls-any")]
+            self.cert_registry.clone(),
+        ));
 
-        let (tx, rx) = mpsc::channel(DISCOVER_CHANNEL_CAPACITY);
-
-        tokio::spawn(async move {
-            let mut cluster_watch = cache.watch_cluster(&cluster_name);
-
-            let connector_swap: ConnectorSwap<EndpointChannel<Channel>> = loop {
-                let Some(cluster) = cluster_watch.next().await else {
-                    return;
-                };
-                let result = build_connector(
-                    &cluster,
-                    #[cfg(feature = "_tls-any")]
-                    &registry,
-                );
-                match result {
-                    Ok(c) => break Arc::new(ArcSwap::from_pointee(c)),
-                    Err(e) => tracing::warn!(
-                        cluster = %cluster_name,
-                        error = %e,
-                        "initial CDS update rejected; awaiting next update",
-                    ),
-                }
-            };
-
-            let manager = EndpointManager::new(Arc::clone(&connector_swap));
-            let mut endpoints = manager.discover_endpoints(cache.watch_endpoints(&cluster_name));
-
-            loop {
-                tokio::select! {
-                    Some(change) = endpoints.next() => {
-                        if tx.send(change).await.is_err() {
-                            return;
-                        }
-                    }
-                    Some(cluster) = cluster_watch.next() => {
-                        let result = build_connector(
-                            &cluster,
-                            #[cfg(feature = "_tls-any")]
-                            &registry,
-                        );
-                        match result {
-                            Ok(new) => connector_swap.store(Arc::new(new)),
-                            Err(e) => tracing::warn!(
-                                cluster = %cluster_name,
-                                error = %e,
-                                "CDS update rejected; keeping previous connector",
-                            ),
-                        }
-                    }
-                    else => return,
-                }
-            }
-        });
-
-        Box::pin(ReceiverStream::new(rx))
+        EndpointManager::new(connector).discover_endpoints(watches.endpoints)
     }
 }
 
-/// Build a [`Connector`] for the given cluster.
+/// The [`MakeConnector`] behind
+/// [`XdsChannelBuilder::build_grpc_channel`](crate::XdsChannelBuilder::build_grpc_channel).
 ///
-/// - `cluster.security == None` → [`PlaintextConnector`].
-/// - `cluster.security == Some(_)` under a TLS feature → [`TlsConnector`].
-/// - `cluster.security == Some(_)` without a TLS feature → error.
+/// For each cluster it builds a connector that opens a lazily-connected tonic
+/// `Channel` to an endpoint's primary address: plaintext, or (under a TLS
+/// feature) TLS per the cluster's gRFC A29 config. Wrap it to change only what
+/// is dialed, e.g. a [`Connector`] that rewrites the [`XdsEndpoint`] it is
+/// given before delegating; see
+/// [`build_grpc_channel_with_connector`](crate::XdsChannelBuilder::build_grpc_channel_with_connector).
+#[derive(Debug, Default, Clone)]
+#[non_exhaustive]
+pub struct GrpcMakeConnector;
+
+impl GrpcMakeConnector {
+    /// Creates the connector factory.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl MakeConnector for GrpcMakeConnector {
+    type Service = EndpointChannel<Channel>;
+
+    fn make_connector(
+        &self,
+        cluster: ClusterConfig<'_>,
+    ) -> Result<Arc<dyn Connector<Service = Self::Service> + Send + Sync>, BoxError> {
+        build_connector(&cluster).map_err(Into::into)
+    }
+}
+
+/// Build a [`Connector`] for the given cluster view: plaintext clusters get a
+/// [`PlaintextConnector`]; TLS clusters get a [`TlsConnector`] built from the
+/// public [`ClusterTlsConfig`] view, or an error when no TLS feature is on.
 fn build_connector(
-    cluster: &ClusterResource,
-    #[cfg(feature = "_tls-any")] registry: &CertProviderRegistry,
+    cluster: &ClusterConfig<'_>,
 ) -> Result<Arc<dyn Connector<Service = EndpointChannel<Channel>> + Send + Sync>, ConnectorBuildError>
 {
-    match &cluster.security {
-        None => Ok(Arc::new(PlaintextConnector)),
-        #[cfg(feature = "_tls-any")]
-        Some(sec) => Ok(Arc::new(TlsConnector::new(registry, sec)?)),
-        #[cfg(not(feature = "_tls-any"))]
-        Some(_) => Err(ConnectorBuildError::TlsFeatureMissing),
+    #[cfg(feature = "_tls-any")]
+    {
+        match cluster.tls() {
+            None => Ok(Arc::new(PlaintextConnector)),
+            Some(tls) => Ok(Arc::new(TlsConnector::new(&tls)?)),
+        }
+    }
+    #[cfg(not(feature = "_tls-any"))]
+    {
+        match cluster.security {
+            None => Ok(Arc::new(PlaintextConnector)),
+            Some(_) => Err(ConnectorBuildError::TlsFeatureMissing),
+        }
     }
 }
 
-/// Errors building a per-cluster [`Connector`] from a [`ClusterResource`].
+/// Errors building a per-cluster gRPC [`Connector`] from a cluster's parsed
+/// security config.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConnectorBuildError {
     /// TLS connector build failed (unknown provider instance, etc.).
     #[cfg(feature = "_tls-any")]
     #[error("build TLS connector: {0}")]
-    Tls(#[from] TlsConnectorBuildError),
+    Tls(#[from] ClusterTlsError),
     /// The cluster requires TLS but the binary was built without a TLS
     /// crypto backend feature.
     #[cfg(not(feature = "_tls-any"))]
     #[error("cluster requires TLS but no TLS feature enabled (build with tls-ring or tls-aws-lc)")]
     TlsFeatureMissing,
-}
-
-/// Errors constructing a [`TlsConnector`].
-#[cfg(feature = "_tls-any")]
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TlsConnectorBuildError {
-    #[error("CA provider instance '{0}' is not configured in bootstrap.certificate_providers")]
-    UnknownCaInstance(String),
-    #[error(
-        "identity provider instance '{0}' is not configured in bootstrap.certificate_providers"
-    )]
-    UnknownIdentityInstance(String),
 }
 
 /// Plaintext (non-TLS) [`Connector`] that produces a lazily-connected
@@ -185,67 +205,40 @@ pub(crate) struct PlaintextConnector;
 impl Connector for PlaintextConnector {
     type Service = EndpointChannel<Channel>;
 
-    fn connect(&self, addr: &EndpointAddress) -> BoxFuture<Self::Service> {
+    fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
+        let addr = endpoint.address();
         // EndpointAddress only holds validated Ipv4/Ipv6/Hostname + u16 port,
         // and its Display impl produces "ip:port" or "hostname:port". Prefixing
         // with "http://" always yields a valid URI, so from_shared cannot fail.
-        let channel = Endpoint::from_shared(format!("http://{addr}"))
-            .expect("EndpointAddress Display guarantees valid URI")
-            .connect_lazy();
+        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
+            .expect("EndpointAddress Display guarantees valid URI");
+        let channel = with_liveness_settings(endpoint).connect_lazy();
         let svc = EndpointChannel::new(channel);
         Box::pin(async move { svc })
     }
 }
 
 /// TLS [`Connector`] for clusters whose CDS resource carries an
-/// `UpstreamTlsContext`. Holds:
+/// `UpstreamTlsContext`. Holds a verifier that re-reads CA roots from its
+/// [`CertificateProvider`] each handshake, and an optional mTLS identity
+/// provider fetched per `connect` — so `file_watcher`-driven CA/identity
+/// rotation reaches new connections.
 ///
-/// - a verifier that reads CA roots from its [`CertificateProvider`] on
-///   each handshake (so `file_watcher`-driven CA rotation is picked up
-///   automatically), and
-/// - an optional identity provider for mTLS — fetched per [`connect`] call
-///   so identity rotation is picked up on each new connection.
-///
-/// The connector is rebuilt by [`build_connector`] on every CDS update, so
-/// changes to `ca_instance_name` / `identity_instance_name` / SAN matchers
-/// also propagate as the cluster watch swaps the connector.
+/// Built from the public [`ClusterTlsConfig`] view, exactly as an out-of-tree
+/// connector would. [`build_connector`] rebuilds it on every CDS update, so
+/// changed instance names or SAN matchers propagate as the connector swaps.
 #[cfg(feature = "_tls-any")]
 pub(crate) struct TlsConnector {
-    verifier: Arc<XdsServerCertVerifier>,
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     identity_provider: Option<Arc<dyn CertificateProvider>>,
 }
 
 #[cfg(feature = "_tls-any")]
 impl TlsConnector {
-    pub(crate) fn new(
-        registry: &CertProviderRegistry,
-        security: &ClusterSecurityConfig,
-    ) -> Result<Self, TlsConnectorBuildError> {
-        let ca_provider = registry
-            .get(&security.ca_instance_name)
-            .ok_or_else(|| {
-                TlsConnectorBuildError::UnknownCaInstance(security.ca_instance_name.clone())
-            })?
-            .clone();
-        let verifier = Arc::new(XdsServerCertVerifier::new(
-            ca_provider,
-            security.san_matchers.clone(),
-        ));
-
-        let identity_provider = security
-            .identity_instance_name
-            .as_ref()
-            .map(|name| {
-                registry
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| TlsConnectorBuildError::UnknownIdentityInstance(name.clone()))
-            })
-            .transpose()?;
-
+    pub(crate) fn new(tls: &ClusterTlsConfig<'_>) -> Result<Self, ClusterTlsError> {
         Ok(Self {
-            verifier,
-            identity_provider,
+            verifier: tls.build_verifier()?,
+            identity_provider: tls.identity_provider()?,
         })
     }
 }
@@ -254,21 +247,21 @@ impl TlsConnector {
 impl Connector for TlsConnector {
     type Service = EndpointChannel<Channel>;
 
-    fn connect(&self, addr: &EndpointAddress) -> BoxFuture<Self::Service> {
+    fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
         use rustls::client::danger::ServerCertVerifier;
 
+        let addr = endpoint.address();
         let verifier: Arc<dyn ServerCertVerifier> = self.verifier.clone();
 
-        // Identity is fetched per `connect` so file_watcher-driven identity
-        // rotation reaches each new connection. `Identity::from_pem` is
-        // bytes-only; the rustls parse happens inside `tls_config_with_verifier`.
+        // Fetch identity per `connect` so file_watcher-driven rotation reaches
+        // each new connection.
         let identity = self
             .identity_provider
             .as_ref()
             .and_then(|p| match p.fetch() {
                 Ok(data) => data
                     .identity()
-                    .map(|id| tonic::transport::Identity::from_pem(&id.cert_chain, &id.key)),
+                    .map(|id| tonic::transport::Identity::from_pem(id.cert_chain(), id.key())),
                 Err(e) => {
                     tracing::error!(
                         error = %e,
@@ -284,23 +277,26 @@ impl Connector for TlsConnector {
         }
 
         let uri = format!("https://{addr}");
-        let endpoint = Endpoint::from_shared(uri.clone())
-            .expect("EndpointAddress Display guarantees valid URI");
+        let endpoint = with_liveness_settings(
+            Endpoint::from_shared(uri.clone())
+                .expect("EndpointAddress Display guarantees valid URI"),
+        );
 
         let channel = match endpoint.tls_config_with_verifier(tls_config, verifier) {
             Ok(ep) => ep.connect_lazy(),
             Err(e) => {
-                // tls_config_with_verifier only errors on UDS endpoints
-                // (see tonic's endpoint.rs), which we never construct. The
-                // defensive fallback returns a non-TLS lazy channel — the
-                // request will fail at the wire, surfacing the misconfig.
+                // `tls_config_with_verifier` only errors for UDS endpoints,
+                // which we never construct; fall back to a non-TLS lazy channel
+                // so the misconfig surfaces at the wire, not here.
                 tracing::error!(
                     error = %e, address = %addr,
                     "tls_config_with_verifier failed; non-TLS lazy fallback",
                 );
-                Endpoint::from_shared(uri)
-                    .expect("EndpointAddress Display guarantees valid URI")
-                    .connect_lazy()
+                with_liveness_settings(
+                    Endpoint::from_shared(uri)
+                        .expect("EndpointAddress Display guarantees valid URI"),
+                )
+                .connect_lazy()
             }
         };
         let svc = EndpointChannel::new(channel);
@@ -310,8 +306,24 @@ impl Connector for TlsConnector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+    use tokio_stream::StreamExt;
+    use tower::discover::Change;
+
     use super::*;
+    use crate::xds::resource::EndpointsResource;
+    use crate::xds::resource::circuit_breaking::CircuitBreakingConfig;
     use crate::xds::resource::cluster::{ClusterResource, LbPolicy};
+    use crate::xds::resource::endpoints::{HealthStatus, LocalityEndpoints, ResolvedEndpoint};
+
+    #[cfg(feature = "_tls-any")]
+    use crate::xds::cert_provider::verifier::XdsServerCertVerifier;
+    #[cfg(feature = "_tls-any")]
+    use crate::xds::cert_provider::{CertProviderError, CertificateData, Identity};
+    #[cfg(feature = "_tls-any")]
+    use crate::xds::resource::security::ClusterSecurityConfig;
 
     fn plaintext_cluster() -> ClusterResource {
         ClusterResource {
@@ -319,62 +331,209 @@ mod tests {
             eds_service_name: None,
             lb_policy: LbPolicy::RoundRobin,
             security: None,
+            circuit_breaking: CircuitBreakingConfig::default(),
+            outlier_detection: Default::default(),
         }
+    }
+
+    #[cfg(feature = "_tls-any")]
+    fn tls_cluster(security: ClusterSecurityConfig) -> ClusterResource {
+        ClusterResource {
+            name: "c".into(),
+            eds_service_name: None,
+            lb_policy: LbPolicy::RoundRobin,
+            security: Some(security),
+            circuit_breaking: CircuitBreakingConfig::default(),
+            outlier_detection: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "_tls-any")]
+    fn security(ca: &str, identity: Option<&str>) -> ClusterSecurityConfig {
+        ClusterSecurityConfig::for_test(ca, identity)
     }
 
     #[cfg(feature = "_tls-any")]
     fn empty_registry() -> CertProviderRegistry {
         use std::collections::HashMap;
-        CertProviderRegistry::from_bootstrap(&HashMap::new()).unwrap()
+        CertProviderRegistry::from_bootstrap(&HashMap::new(), HashMap::new()).unwrap()
     }
 
-    /// Plaintext dispatch under TLS feature.
+    #[cfg(feature = "_tls-any")]
+    fn registry_with(providers: &[(&str, Arc<dyn CertificateProvider>)]) -> CertProviderRegistry {
+        use std::collections::HashMap;
+        let injected: HashMap<String, Arc<dyn CertificateProvider>> = providers
+            .iter()
+            .map(|(name, p)| ((*name).to_string(), p.clone()))
+            .collect();
+        CertProviderRegistry::from_bootstrap(&HashMap::new(), injected).unwrap()
+    }
+
+    #[cfg(feature = "_tls-any")]
+    struct StaticProvider(Arc<CertificateData>);
+    #[cfg(feature = "_tls-any")]
+    impl CertificateProvider for StaticProvider {
+        fn fetch(&self) -> Result<Arc<CertificateData>, CertProviderError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[cfg(feature = "_tls-any")]
+    fn static_roots_provider() -> Arc<dyn CertificateProvider> {
+        Arc::new(StaticProvider(Arc::new(CertificateData::RootsOnly {
+            roots: Vec::new(),
+        })))
+    }
+
     #[cfg(feature = "_tls-any")]
     #[test]
     fn build_connector_plaintext_tls_feature_on() {
-        assert!(build_connector(&plaintext_cluster(), &empty_registry()).is_ok());
+        let cluster = plaintext_cluster();
+        let registry = empty_registry();
+        let config = ClusterConfig::from_resource(&cluster, &registry);
+        assert!(build_connector(&config).is_ok());
     }
 
-    /// Plaintext dispatch without any TLS feature.
     #[cfg(not(feature = "_tls-any"))]
     #[test]
     fn build_connector_plaintext_no_tls() {
-        assert!(build_connector(&plaintext_cluster()).is_ok());
+        let cluster = plaintext_cluster();
+        let config = ClusterConfig::from_resource(&cluster);
+        assert!(build_connector(&config).is_ok());
     }
 
-    /// Cluster with TLS pointing at an instance not in the registry surfaces
-    /// a clear error — useful for misconfig diagnostics.
+    #[cfg(feature = "_tls-any")]
+    #[test]
+    fn grpc_make_connector_plaintext() {
+        let make = GrpcMakeConnector::new();
+        let cluster = plaintext_cluster();
+        let registry = empty_registry();
+        assert!(
+            make.make_connector(ClusterConfig::from_resource(&cluster, &registry))
+                .is_ok()
+        );
+    }
+
     #[cfg(feature = "_tls-any")]
     #[test]
     fn build_connector_tls_unknown_ca() {
-        use crate::xds::resource::security::ClusterSecurityConfig;
-
-        let mut cluster = plaintext_cluster();
-        cluster.security = Some(ClusterSecurityConfig {
-            ca_instance_name: "missing-ca".into(),
-            identity_instance_name: None,
-            san_matchers: vec![],
-        });
-        let Err(err) = build_connector(&cluster, &empty_registry()) else {
+        let cluster = tls_cluster(security("missing-ca", None));
+        let registry = empty_registry();
+        let config = ClusterConfig::from_resource(&cluster, &registry);
+        let Err(err) = build_connector(&config) else {
             panic!("expected UnknownCaInstance error");
         };
         assert!(matches!(
             err,
-            ConnectorBuildError::Tls(TlsConnectorBuildError::UnknownCaInstance(ref name))
+            ConnectorBuildError::Tls(ClusterTlsError::UnknownCaInstance(ref name))
                 if name == "missing-ca"
         ));
     }
 
-    /// `TlsConnector::connect` fetches the identity provider on every call,
-    /// which is what gives us identity rotation between CDS updates. Counter
-    /// shim verifies the call count without standing up a TLS handshake.
+    #[cfg(feature = "_tls-any")]
+    #[test]
+    fn cluster_tls_view_exposes_instance_names() {
+        let registry = empty_registry();
+
+        let plaintext = plaintext_cluster();
+        assert!(
+            ClusterConfig::from_resource(&plaintext, &registry)
+                .tls()
+                .is_none()
+        );
+
+        let mtls = tls_cluster(security("ca", Some("id")));
+        let config = ClusterConfig::from_resource(&mtls, &registry);
+        let tls = config.tls().expect("TLS cluster yields a view");
+        assert_eq!(tls.ca_instance_name(), "ca");
+        assert_eq!(tls.identity_instance_name(), Some("id"));
+
+        let server_only = tls_cluster(security("ca", None));
+        let config = ClusterConfig::from_resource(&server_only, &registry);
+        assert_eq!(config.tls().unwrap().identity_instance_name(), None);
+    }
+
+    #[cfg(feature = "_tls-any")]
+    #[test]
+    fn cluster_tls_views_compare_by_registry_and_settings() {
+        fn tls<'a>(
+            cluster: &'a ClusterResource,
+            registry: &'a CertProviderRegistry,
+        ) -> Option<ClusterTlsConfig<'a>> {
+            ClusterConfig::from_resource(cluster, registry).tls()
+        }
+        let (registry, other_registry) = (empty_registry(), empty_registry());
+        let mtls = tls_cluster(security("ca", Some("id")));
+
+        assert_eq!(tls(&mtls, &registry), tls(&mtls, &registry));
+        assert_eq!(
+            tls(&mtls, &registry),
+            tls(&tls_cluster(security("ca", Some("id"))), &registry),
+            "equal settings compare equal across resources"
+        );
+        assert_ne!(
+            tls(&mtls, &registry),
+            tls(&mtls, &other_registry),
+            "views from different channels never compare equal"
+        );
+        for differs in [
+            security("other-ca", Some("id")),
+            security("ca", Some("other-id")),
+            security("ca", None),
+        ] {
+            assert_ne!(tls(&mtls, &registry), tls(&tls_cluster(differs), &registry));
+        }
+        assert_eq!(
+            tls(&plaintext_cluster(), &registry),
+            tls(&plaintext_cluster(), &registry)
+        );
+        assert_ne!(tls(&plaintext_cluster(), &registry), tls(&mtls, &registry));
+    }
+
+    #[cfg(feature = "_tls-any")]
+    #[test]
+    fn cluster_tls_build_verifier() {
+        let registry = registry_with(&[("ca", static_roots_provider())]);
+
+        let cluster = tls_cluster(security("ca", None));
+        let config = ClusterConfig::from_resource(&cluster, &registry);
+        assert!(config.tls().unwrap().build_verifier().is_ok());
+
+        let missing = tls_cluster(security("nope", None));
+        let config = ClusterConfig::from_resource(&missing, &registry);
+        assert!(matches!(
+            config.tls().unwrap().build_verifier(),
+            Err(ClusterTlsError::UnknownCaInstance(name)) if name == "nope"
+        ));
+    }
+
+    #[cfg(feature = "_tls-any")]
+    #[test]
+    fn cluster_tls_identity_provider() {
+        let registry = registry_with(&[
+            ("ca", static_roots_provider()),
+            ("id", static_roots_provider()),
+        ]);
+
+        let server_only = tls_cluster(security("ca", None));
+        let config = ClusterConfig::from_resource(&server_only, &registry);
+        assert!(config.tls().unwrap().identity_provider().unwrap().is_none());
+
+        let mtls = tls_cluster(security("ca", Some("id")));
+        let config = ClusterConfig::from_resource(&mtls, &registry);
+        assert!(config.tls().unwrap().identity_provider().unwrap().is_some());
+
+        let bad = tls_cluster(security("ca", Some("nope")));
+        let config = ClusterConfig::from_resource(&bad, &registry);
+        assert!(matches!(
+            config.tls().unwrap().identity_provider(),
+            Err(ClusterTlsError::UnknownIdentityInstance(name)) if name == "nope"
+        ));
+    }
+
     #[cfg(feature = "_tls-any")]
     #[tokio::test]
     async fn tls_connector_fetches_identity_per_connect() {
-        use crate::xds::cert_provider::{
-            CertProviderError, CertificateData, CertificateProvider, Identity,
-        };
-        use rustls::RootCertStore;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingIdentity {
@@ -388,24 +547,11 @@ mod tests {
             }
         }
 
-        struct StaticCa(Arc<CertificateData>);
-        impl CertificateProvider for StaticCa {
-            fn fetch(&self) -> Result<Arc<CertificateData>, CertProviderError> {
-                Ok(self.0.clone())
-            }
-        }
-
-        let ca_provider: Arc<dyn CertificateProvider> =
-            Arc::new(StaticCa(Arc::new(CertificateData::RootsOnly {
-                roots: Arc::new(RootCertStore::empty()),
-            })));
-        let verifier = Arc::new(XdsServerCertVerifier::new(ca_provider, vec![]));
+        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+            Arc::new(XdsServerCertVerifier::new(static_roots_provider(), vec![]));
 
         let identity_data = Arc::new(CertificateData::IdentityOnly {
-            identity: Identity {
-                cert_chain: b"cert".to_vec(),
-                key: b"key".to_vec(),
-            },
+            identity: Identity::new(b"cert".to_vec(), b"key".to_vec()),
         });
         let counter = Arc::new(CountingIdentity {
             count: AtomicUsize::new(0),
@@ -417,14 +563,88 @@ mod tests {
             identity_provider: Some(identity_provider),
         };
 
-        let addr = EndpointAddress::from("1.2.3.4:443".parse::<std::net::SocketAddr>().unwrap());
-        let _ = connector.connect(&addr).await;
-        let _ = connector.connect(&addr).await;
+        let endpoint = XdsEndpoint::from(EndpointAddress::from(
+            "1.2.3.4:443".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let _ = connector.connect(&endpoint).await;
+        let _ = connector.connect(&endpoint).await;
 
         assert_eq!(
             counter.count.load(Ordering::Relaxed),
             2,
             "TlsConnector should fetch identity provider on every connect call",
         );
+    }
+
+    /// A [`Connector`] that holds a sender only to drop it, which tells the
+    /// receiver this connector is gone.
+    struct ProbeConnector {
+        _dropped: oneshot::Sender<()>,
+    }
+
+    impl Connector for ProbeConnector {
+        type Service = String;
+
+        fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<String> {
+            let addr = endpoint.address().to_string();
+            Box::pin(async move { addr })
+        }
+    }
+
+    /// Makes a single [`ProbeConnector`], for the cluster's one CDS update.
+    struct ProbeMakeConnector(Mutex<Option<oneshot::Sender<()>>>);
+
+    impl MakeConnector for ProbeMakeConnector {
+        type Service = String;
+
+        fn make_connector(
+            &self,
+            _cluster: ClusterConfig<'_>,
+        ) -> Result<Arc<dyn Connector<Service = String> + Send + Sync>, BoxError> {
+            let dropped = self.0.lock().unwrap().take().expect("one CDS update");
+            Ok(Arc::new(ProbeConnector { _dropped: dropped }))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_discovery_stream_stops_cds_task() {
+        let (_cluster_tx, _endpoints_tx, watches) = ClusterWatches::channel(
+            Some(Arc::new(plaintext_cluster())),
+            Some(Arc::new(EndpointsResource {
+                cluster_name: "c".to_string(),
+                localities: vec![LocalityEndpoints {
+                    locality: None,
+                    endpoints: vec![ResolvedEndpoint {
+                        endpoint: Arc::new(EndpointAddress::new("10.0.0.1", 8080).into()),
+                        health_status: HealthStatus::Healthy,
+                        load_balancing_weight: 1,
+                    }],
+                    load_balancing_weight: 100,
+                    priority: 0,
+                }],
+            })),
+        );
+        let (dropped, mut connector_dropped) = oneshot::channel();
+        let discovery = XdsClusterDiscovery::new(
+            ProbeMakeConnector(Mutex::new(Some(dropped))),
+            #[cfg(feature = "_tls-any")]
+            Arc::new(empty_registry()),
+        );
+
+        // Connecting the endpoint waits for the CDS task to publish a connector.
+        let mut endpoints = discovery.discover_cluster("c", watches);
+        assert!(matches!(
+            endpoints.next().await,
+            Some(Ok(Change::Insert(..)))
+        ));
+        assert_eq!(connector_dropped.try_recv(), Err(TryRecvError::Empty));
+
+        // The published connector lives in the watch channel between the CDS
+        // task and the `ClusterConnector`, so it drops only once both are
+        // gone. Both senders stay open, so only dropping `endpoints` can stop
+        // the task.
+        drop(endpoints);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), connector_dropped).await;
+        assert!(stopped.is_ok(), "CDS task outlived its discovery stream");
     }
 }

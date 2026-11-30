@@ -16,7 +16,7 @@ permissions:
 env:
   # By default, skip building the plugin and rely on caching to put it in the
   # system's PATH.
-  PROTOC_GEN_RUST_GRPC_NO_BUILD: 1
+  PROTOC_GEN_GRPC_RUST_NO_BUILD: 1
 
 jobs:
   rustfmt:
@@ -28,6 +28,36 @@ jobs:
         components: rustfmt
     - run: cargo fmt --all --check
 
+  license-check:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - run: python3 tools/check_license.py
+
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, rust]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+
   build-protoc-plugin:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -36,28 +66,42 @@ jobs:
     env:
       # By default we skip building this plugin; this is the only rule that
       # needs to actually build it.
-      PROTOC_GEN_RUST_GRPC_NO_BUILD: ""
+      PROTOC_GEN_GRPC_RUST_NO_BUILD: ""
     steps:
       - uses: actions/checkout@v6
       - uses: actions/cache@v4
         id: protoc-binaries-cache
         with:
           path: protoc-cache
-          key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+          key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
       - uses: hecrj/setup-rust-action@v2
         if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
       - uses: Swatinem/rust-cache@v2
         if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
         with:
           cache-targets: "false"
-      - name: Build protoc-gen-rust-grpc
+      - name: Build protoc-gen-grpc-rust
         if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
-        run: cargo build -p protoc-gen-rust-grpc --release
+        run: cargo build -p protoc-gen-grpc-rust --release
       - name: Populate cache directory if needed
         if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          cp -r target/release/build/protoc-gen-rust-grpc-*/out/install protoc-cache/
+          # An example binary in protoc-gen-grpc-rust prints the location of
+          # output directory.  Copy the binaries we need from there.
+          bin_dir=$(cargo run -q -p protoc-gen-grpc-rust --release --example print_bin_dir)
+          # On Windows, this is a native path (e.g. D:\...); convert it.
+          if command -v cygpath >/dev/null; then
+            bin_dir=$(cygpath -u "$bin_dir")
+          fi
+          echo "protoc-gen-grpc-rust bin directory: $bin_dir"
+          if [ ! -d "$bin_dir" ]; then
+            echo "protoc-gen-grpc-rust bin directory does not exist"
+            exit 1
+          fi
+          mkdir -p protoc-cache
+          # Copy the whole install directory (bin/ and include/).
+          cp -r "$bin_dir/../." protoc-cache/
           echo "Cached files:"
           find protoc-cache/ -type f -exec ls -lh {} +
 
@@ -72,7 +116,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -90,7 +134,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -113,14 +157,14 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
-    - run: cargo hack udeps --workspace --exclude-features=_tls-any,tls,tls-aws-lc,tls-ring,tls-connect-info --each-feature
+    - run: cargo hack udeps --workspace --exclude-features=_tls-any,_tonic-tls-any,tls,tls-aws-lc,tls-ring,tls-connect-info --each-feature
     - run: cargo udeps --package tonic --features tls-ring,transport
     - run: cargo udeps --package tonic --features tls-ring,server
     - run: cargo udeps --package tonic --features tls-ring,channel
@@ -144,7 +188,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -153,7 +197,10 @@ jobs:
         # Windows is the long pole of a build. Caching it avoids adding ~5 minutes of build time
         cache-targets: ${{ matrix.os == 'windows-latest' }}
     - name: Check features
-      run: cargo hack check --workspace --no-private --each-feature --no-dev-deps
+      # `_tls-any` and `_tonic-tls-any` are internal features that only compile
+      # together with a crypto backend (tls-ring / tls-aws-lc); exclude them
+      # from the per-feature check so they aren't built in isolation.
+      run: cargo hack check --workspace --no-private --each-feature --no-dev-deps --exclude-features _tls-any,_tonic-tls-any
     - name: Check tonic feature powerset
       run: cargo hack check --package tonic --feature-powerset --depth 2
     - name: Check all targets
@@ -178,7 +225,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -197,7 +244,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -222,7 +269,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -243,7 +290,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -265,7 +312,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
@@ -303,7 +350,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-rust-grpc/src/cpp_source/**', 'protoc-gen-rust-grpc/build.rs') }}
+        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
     - name: Add cached binaries to PATH
       shell: bash
       run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH

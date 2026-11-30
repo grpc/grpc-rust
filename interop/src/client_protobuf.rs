@@ -22,15 +22,17 @@
  *
  */
 
-use grpc::StatusCodeError;
-use grpc::StatusOr;
-use grpc::client::Channel;
+use std::time::Duration;
+
+use grpc::client::Invoke;
 use grpc::client::metadata_utils::AttachHeadersInterceptor;
 use grpc::client::metadata_utils::CaptureHeadersInterceptor;
 use grpc::client::metadata_utils::CaptureTrailersInterceptor;
 use grpc::metadata::MetadataMap;
 use grpc::metadata::MetadataValue;
-use grpc_protobuf::CallBuilder;
+use grpc_protobuf::StatusCodeError;
+use grpc_protobuf::StatusOr;
+use grpc_protobuf::client::CallBuilder;
 use protobuf::message_eq;
 use protobuf::proto;
 use tonic::async_trait;
@@ -38,13 +40,10 @@ use tonic::async_trait;
 use crate::TestAssertion;
 use crate::client::InteropTest;
 use crate::client::InteropTestUnimplemented;
-use crate::grpc_pb::test_service_client::*;
-use crate::grpc_pb::unimplemented_service_client::*;
+pub use crate::grpc_pb::test_service_client::TestServiceClient;
+pub use crate::grpc_pb::unimplemented_service_client::UnimplementedServiceClient;
 use crate::grpc_pb::*;
 use crate::test_assert;
-
-pub type TestClient = TestServiceClient<Channel>;
-pub type UnimplementedClient = UnimplementedServiceClient<Channel>;
 
 const LARGE_REQ_SIZE: usize = 271_828;
 const LARGE_RSP_SIZE: i32 = 314_159;
@@ -53,9 +52,10 @@ const RESPONSE_LENGTHS: &[i32] = &[31415, 9, 2653, 58979];
 const TEST_STATUS_MESSAGE: &str = "test status message";
 const SPECIAL_TEST_STATUS_MESSAGE: &str =
     "\t\ntest with whitespace\r\nand Unicode BMP ☺ and non-BMP 😈\t\n";
+const SAFETY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[async_trait]
-impl InteropTest for TestClient {
+impl<I: Invoke> InteropTest for TestServiceClient<I> {
     async fn empty_unary(&mut self, assertions: &mut Vec<TestAssertion>) {
         let result = self.empty_call(proto!(Empty {})).await;
 
@@ -111,7 +111,7 @@ impl InteropTest for TestClient {
         let mut stream = self.streaming_input_call().await;
 
         for request in REQUEST_LENGTHS.iter().map(make_streaming_input_request) {
-            let _ = stream.send(&request).await;
+            let _ = stream.send(request).await;
         }
 
         let result = stream.close_and_recv().await;
@@ -407,10 +407,34 @@ impl InteropTest for TestClient {
             format!("result={:?}", response_trailers.get_bin(key1))
         ));
     }
+
+    async fn timeout_on_sleeping_server(&mut self, assertions: &mut Vec<TestAssertion>) {
+        let req = proto!(StreamingOutputCallRequest {
+            payload: crate::grpc_utils::client_payload(27182),
+        });
+
+        let (mut tx, rx) = self
+            .full_duplex_call()
+            .with_timeout(Duration::from_millis(1))
+            .await;
+        let _ = tx.send(req).await;
+
+        let result = tokio::time::timeout(SAFETY_TIMEOUT, rx.status()).await;
+        drop(tx);
+
+        assertions.push(test_assert!(
+            "call must fail with deadline_exceeded status code",
+            matches!(
+                &result,
+                Ok(Err(status)) if status.code() == StatusCodeError::DeadlineExceeded
+            ),
+            format!("result={result:?}")
+        ));
+    }
 }
 
 #[async_trait]
-impl InteropTestUnimplemented for UnimplementedClient {
+impl<I: Invoke> InteropTestUnimplemented for UnimplementedServiceClient<I> {
     async fn unimplemented_service(&mut self, assertions: &mut Vec<TestAssertion>) {
         let result = self.unimplemented_call(Empty::default()).await;
         assertions.push(test_assert!(

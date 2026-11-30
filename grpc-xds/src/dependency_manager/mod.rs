@@ -51,8 +51,8 @@ mod watches;
 use std::fmt;
 use std::sync::Arc;
 
-use grpc::__unstable::rt::BoxedTaskHandle;
-use grpc::__unstable::rt::GrpcRuntime;
+use grpc::rt::BoxedTaskHandle;
+use grpc::rt::GrpcRuntime;
 use xds_client::XdsClient;
 
 use crate::xds_config::XdsConfig;
@@ -264,7 +264,7 @@ mod tests {
             Node::new("test", "0"),
             format!("dns:///{}", control_plane.addr()),
         );
-        let runtime = GrpcRuntime::default();
+        let runtime = grpc_tokio::runtime();
         let transport = GrpcTransportBuilder::new(runtime.clone());
         XdsClient::builder(config, transport, ProstCodec, XdsRuntime::new(runtime)).build()
     }
@@ -281,7 +281,7 @@ mod tests {
             listener_name: LISTENER.to_owned(),
             data_plane_authority: "example.com".to_owned(),
             node_id: None,
-            runtime: GrpcRuntime::default(),
+            runtime: grpc_tokio::runtime(),
             watcher: Box::new(Sender(tx)),
         });
         (dependency_manager, rx)

@@ -40,7 +40,7 @@ use crate::generated::envoy_type_v3_percent_proto::FractionalPercentView;
 use crate::generated::envoy_type_v3_percent_proto::fractional_percent::DenominatorType;
 
 /// Validated ClusterLoadAssignment (EDS resource).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct EndpointsResource {
     pub(crate) cluster_name: String,
     pub(crate) localities: Vec<LocalityLbEndpoints>,
@@ -48,7 +48,7 @@ pub(crate) struct EndpointsResource {
 }
 
 /// An EDS drop overload category and rate (gRFC A27).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct DropOverload {
     pub(crate) category: String,
     /// Number of requests to drop per million (`0..=1_000_000`).
@@ -56,7 +56,7 @@ pub(crate) struct DropOverload {
 }
 
 /// Endpoints within a single locality.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct LocalityLbEndpoints {
     pub(crate) locality: Locality,
     pub(crate) endpoints: Vec<LbEndpoint>,
@@ -90,7 +90,7 @@ impl fmt::Display for Locality {
 }
 
 /// A single validated endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct LbEndpoint {
     pub(crate) address: EndpointAddress,
     pub(crate) health_status: HealthStatus,

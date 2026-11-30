@@ -50,7 +50,7 @@ const AGGREGATE_CLUSTER_CONFIG_TYPE_URL: &str =
 ///
 /// Models the discovery mechanism (gRFC A27/A37) and circuit-breaking
 /// limits (gRFC A32).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ClusterResource {
     pub(crate) name: String,
     pub(crate) discovery: ClusterDiscovery,
@@ -64,7 +64,7 @@ pub(crate) struct ClusterResource {
 ///
 /// `STATIC`, `STRICT_DNS`, and `ORIGINAL_DST` are not supported: they have no
 /// gRPC xDS use case.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum ClusterDiscovery {
     /// Endpoints are discovered via EDS.
     Eds {

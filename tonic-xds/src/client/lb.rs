@@ -22,13 +22,15 @@
  *
  */
 
-use crate::client::cluster::{ClusterChannel, ClusterChannelFactory, ConnectSignal};
+use crate::client::cluster::{
+    ClusterChannel, ClusterChannelFactory, ClusterClient, ClusterRef, ConnectSignal,
+};
+use crate::client::pre_lb::{PreLbAction, PreLbHook};
 use crate::client::route::RouteDecision;
 use crate::common::async_util::BoxFuture;
 use crate::xds::cache::{ClusterError, ClusterWatches};
-use http::Request;
+use http::{Request, Response};
 use std::hash::Hash;
-use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -79,31 +81,30 @@ impl LoadBalancingError {
 }
 
 /// A Tower Service that sends each request to the cluster client carried by its
-/// [`RouteDecision`], or fails it with the error carried instead.
-pub(crate) struct XdsLbService<Req, Resp> {
-    _types: PhantomData<fn(Req) -> Resp>,
+/// [`RouteDecision`], or fails it with the error carried instead. A pre-LB
+/// interceptor, if installed, runs first and may complete the attempt instead.
+pub(crate) struct XdsLbService<ReqBody, ResBody> {
+    pre_lb: Option<Arc<PreLbHook<ReqBody, ResBody>>>,
 }
 
-impl<Req, Resp> XdsLbService<Req, Resp> {
-    pub(crate) fn new() -> Self {
-        Self {
-            _types: PhantomData,
-        }
+impl<ReqBody, ResBody> XdsLbService<ReqBody, ResBody> {
+    pub(crate) fn new(pre_lb: Option<Arc<PreLbHook<ReqBody, ResBody>>>) -> Self {
+        Self { pre_lb }
     }
 }
 
-impl<Req, Resp> Clone for XdsLbService<Req, Resp> {
+impl<ReqBody, ResBody> Clone for XdsLbService<ReqBody, ResBody> {
     fn clone(&self) -> Self {
-        Self::new()
+        Self::new(self.pre_lb.clone())
     }
 }
 
-impl<B, Resp> Service<Request<B>> for XdsLbService<Request<B>, Resp>
+impl<ReqBody, ResBody> Service<Request<ReqBody>> for XdsLbService<ReqBody, ResBody>
 where
-    Request<B>: Send + 'static,
-    Resp: Send + 'static,
+    ReqBody: Send + 'static,
+    ResBody: Send + 'static,
 {
-    type Response = Resp;
+    type Response = Response<ResBody>;
     type Error = BoxError;
     type Future = BoxFuture<Result<Self::Response, Self::Error>>;
 
@@ -114,36 +115,59 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, mut request: Request<B>) -> Self::Future {
+    fn call(&mut self, mut request: Request<ReqBody>) -> Self::Future {
         let Some(decision) = request.extensions_mut().get_mut::<RouteDecision>() else {
             return Box::pin(async move { Err(LoadBalancingError::NoRoutingDecision.into()) });
         };
         // Taken rather than cloned so the request, once queued in the cluster's
         // channel, does not keep that channel's client alive. Each retry attempt
         // starts from the retry layer's copy of the request, which still has it.
-        let cluster_ref = match decision.cluster_ref.take().transpose() {
-            Ok(cluster_ref) => cluster_ref,
-            Err(err) => {
-                let err = LoadBalancingError::cluster_unavailable(&decision.cluster, &err);
-                return Box::pin(async move { Err(err.into()) });
+        let cluster_ref = decision.cluster_ref.take();
+        // The interceptor runs only for a cluster whose CDS resource resolved.
+        let channel = match (&self.pre_lb, decision.cluster_cds.take()) {
+            (Some(pre_lb), Some(cds)) => {
+                let cluster = pre_lb.routed_cluster(cds);
+                match pre_lb.on_attempt(request, &cluster) {
+                    PreLbAction::Continue(continued) => {
+                        request = continued;
+                        cluster_channel(cluster_ref, cluster.name())
+                    }
+                    PreLbAction::Override(response) => return response,
+                }
             }
+            _ => cluster_channel(cluster_ref, &decision.cluster),
         };
-        let Some(cluster_client) = cluster_ref
-            .as_ref()
-            .and_then(|cluster| cluster.client::<Request<B>, Resp>())
-        else {
-            let err = LoadBalancingError::NoClusterClient(decision.cluster.clone());
-            return Box::pin(async move { Err(err.into()) });
+        let mut channel = match channel {
+            Ok(channel) => channel,
+            Err(err) => return Box::pin(async move { Err(err.into()) }),
         };
 
         // The actual load-balancing will be performed by the cluster's balancer.
-        let mut channel = cluster_client.channel();
-
         Box::pin(async move {
             // This will block until the first endpoint is available.
             channel.ready().await?;
             channel.call(request).await
         })
+    }
+}
+
+/// The channel of `cluster`'s client in `cluster_ref`, or the error to fail the
+/// attempt with.
+fn cluster_channel<ReqBody, ResBody>(
+    cluster_ref: Option<Result<ClusterRef, ClusterError>>,
+    cluster: &str,
+) -> Result<ClusterChannel<Request<ReqBody>, Response<ResBody>>, LoadBalancingError>
+where
+    ReqBody: Send + 'static,
+    ResBody: 'static,
+{
+    match cluster_ref {
+        Some(Ok(cluster_ref)) => cluster_ref
+            .client::<Request<ReqBody>, Response<ResBody>>()
+            .map(ClusterClient::channel)
+            .ok_or_else(|| LoadBalancingError::NoClusterClient(cluster.to_owned())),
+        Some(Err(err)) => Err(LoadBalancingError::cluster_unavailable(cluster, &err)),
+        None => Err(LoadBalancingError::NoClusterClient(cluster.to_owned())),
     }
 }
 
@@ -186,32 +210,96 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::pre_lb::RoutedCluster;
     use crate::client::retry::{GrpcRetryClassifier, RetryConfig, RetryLayer, RetrySharedConfig};
+    use crate::xds::resource::ClusterResource;
+    use crate::xds::resource::cluster::LbPolicy;
     use shared_http_body::SharedBody;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tonic::body::Body as TonicBody;
 
-    #[tokio::test]
-    async fn failed_cluster_fails_the_attempt_with_its_error() {
+    type Lb = XdsLbService<(), &'static str>;
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    const EDS_ERROR: &str = "EDS resource 'c': does not exist";
+
+    fn cds() -> Arc<ClusterResource> {
+        Arc::new(ClusterResource {
+            name: "c".into(),
+            eds_service_name: None,
+            lb_policy: LbPolicy::RoundRobin,
+            security: None,
+            circuit_breaking: Default::default(),
+            outlier_detection: Default::default(),
+        })
+    }
+
+    /// A client for cluster `c` that answers "lb" and counts its calls.
+    fn counting_client(calls: &Arc<AtomicUsize>) -> ClusterRef {
+        let calls = Arc::clone(calls);
+        let svc = tower::service_fn(
+            move |_: Request<()>| -> BoxFuture<Result<Response<&'static str>, BoxError>> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Response::new("lb")) })
+            },
+        );
+        ClusterRef::from_channel(
+            "c",
+            ClusterChannel::from_service(svc, ConnectSignal::default()),
+        )
+    }
+
+    fn request(
+        cluster_ref: Option<Result<ClusterRef, ClusterError>>,
+        cluster_cds: Option<Arc<ClusterResource>>,
+    ) -> Request<()> {
         let mut request = Request::new(());
         request.extensions_mut().insert(RouteDecision {
             cluster: "c".into(),
             request_hash: None,
             retry_config: None,
             max_stream_duration: None,
-            cluster_ref: Some(Err(ClusterError("EDS resource 'c': does not exist".into()))),
+            cluster_ref,
+            cluster_cds,
         });
+        request
+    }
 
-        let err = XdsLbService::<Request<()>, http::Response<()>>::new()
-            .oneshot(request)
-            .await
-            .unwrap_err();
+    /// An interceptor that records each attempt's cluster, then overrides the
+    /// attempt with "override" or continues it.
+    fn interceptor(seen: &Seen, overrides: bool) -> Option<Arc<PreLbHook<(), &'static str>>> {
+        let seen = Arc::clone(seen);
+        let hook = PreLbHook::for_test(move |request: Request<()>, cluster: &RoutedCluster| {
+            seen.lock().unwrap().push(cluster.name().to_owned());
+            if overrides {
+                PreLbAction::Override(Box::pin(async { Ok(Response::new("override")) }))
+            } else {
+                PreLbAction::Continue(request)
+            }
+        });
+        Some(Arc::new(hook))
+    }
+
+    fn assert_unavailable(err: BoxError, cluster_error: &str) {
         let status = tonic::Status::from_error(err);
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(
             status.message(),
-            "cluster 'c' unavailable: EDS resource 'c': does not exist"
+            format!("cluster 'c' unavailable: {cluster_error}")
         );
+    }
+
+    #[tokio::test]
+    async fn failed_cluster_fails_the_attempt_with_its_error() {
+        let err = Lb::new(None)
+            .oneshot(request(
+                Some(Err(ClusterError(EDS_ERROR.into()))),
+                Some(cds()),
+            ))
+            .await
+            .unwrap_err();
+        assert_unavailable(err, EDS_ERROR);
     }
 
     /// Routing runs once per call, so every retry attempt would carry the same
@@ -229,23 +317,82 @@ mod tests {
             request_hash: None,
             retry_config: Some(Arc::new(retry_unavailable)),
             max_stream_duration: None,
-            cluster_ref: Some(Err(ClusterError("EDS resource 'c': does not exist".into()))),
+            cluster_ref: Some(Err(ClusterError(EDS_ERROR.into()))),
+            cluster_cds: Some(cds()),
         });
-        let attempts = Arc::new(AtomicU32::new(0));
-        let counter = attempts.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
         let service = tower::ServiceBuilder::new()
             .layer(RetryLayer::new(Arc::new(RetrySharedConfig::grpc_default())))
             .map_request(move |request: Request<SharedBody<TonicBody>>| {
-                counter.fetch_add(1, Ordering::Relaxed);
+                counter.fetch_add(1, Ordering::SeqCst);
                 request
             })
-            .service(XdsLbService::<_, http::Response<TonicBody>>::new());
+            .service(XdsLbService::<_, TonicBody>::new(None));
 
         let err = service.oneshot(request).await.unwrap_err();
-        assert_eq!(
-            tonic::Status::from_error(err).code(),
-            tonic::Code::Unavailable
-        );
-        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_unavailable(err, EDS_ERROR);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn interceptor_continue_reaches_the_cluster_client() {
+        let (seen, calls) = (Seen::default(), Arc::default());
+
+        let response = Lb::new(interceptor(&seen, false))
+            .oneshot(request(Some(Ok(counting_client(&calls))), Some(cds())))
+            .await
+            .unwrap();
+        assert_eq!(*response.body(), "lb");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*seen.lock().unwrap(), ["c"]);
+    }
+
+    #[tokio::test]
+    async fn interceptor_override_bypasses_the_cluster_client() {
+        let (seen, calls) = (Seen::default(), Arc::default());
+
+        let response = Lb::new(interceptor(&seen, true))
+            .oneshot(request(Some(Ok(counting_client(&calls))), Some(cds())))
+            .await
+            .unwrap();
+        assert_eq!(*response.body(), "override");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The interceptor runs for a cluster whose CDS resource resolved but whose
+    /// endpoints failed: continuing fails with the cluster's error, while
+    /// overriding still completes the attempt.
+    #[tokio::test]
+    async fn interceptor_runs_for_a_cluster_whose_eds_failed() {
+        let seen = Seen::default();
+        let eds_failed = || request(Some(Err(ClusterError(EDS_ERROR.into()))), Some(cds()));
+
+        let err = Lb::new(interceptor(&seen, false))
+            .oneshot(eds_failed())
+            .await
+            .unwrap_err();
+        assert_unavailable(err, EDS_ERROR);
+
+        let response = Lb::new(interceptor(&seen, true))
+            .oneshot(eds_failed())
+            .await
+            .unwrap();
+        assert_eq!(*response.body(), "override");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn interceptor_skips_a_cluster_whose_cds_failed() {
+        const CDS_ERROR: &str = "CDS resource 'c': does not exist";
+        let seen = Seen::default();
+
+        let err = Lb::new(interceptor(&seen, true))
+            .oneshot(request(Some(Err(ClusterError(CDS_ERROR.into()))), None))
+            .await
+            .unwrap_err();
+        assert_unavailable(err, CDS_ERROR);
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

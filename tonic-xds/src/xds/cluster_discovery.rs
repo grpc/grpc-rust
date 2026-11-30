@@ -455,6 +455,43 @@ mod tests {
 
     #[cfg(feature = "_tls-any")]
     #[test]
+    fn cluster_tls_views_compare_by_registry_and_settings() {
+        fn tls<'a>(
+            cluster: &'a ClusterResource,
+            registry: &'a CertProviderRegistry,
+        ) -> Option<ClusterTlsConfig<'a>> {
+            ClusterConfig::from_resource(cluster, registry).tls()
+        }
+        let (registry, other_registry) = (empty_registry(), empty_registry());
+        let mtls = tls_cluster(security("ca", Some("id")));
+
+        assert_eq!(tls(&mtls, &registry), tls(&mtls, &registry));
+        assert_eq!(
+            tls(&mtls, &registry),
+            tls(&tls_cluster(security("ca", Some("id"))), &registry),
+            "equal settings compare equal across resources"
+        );
+        assert_ne!(
+            tls(&mtls, &registry),
+            tls(&mtls, &other_registry),
+            "views from different channels never compare equal"
+        );
+        for differs in [
+            security("other-ca", Some("id")),
+            security("ca", Some("other-id")),
+            security("ca", None),
+        ] {
+            assert_ne!(tls(&mtls, &registry), tls(&tls_cluster(differs), &registry));
+        }
+        assert_eq!(
+            tls(&plaintext_cluster(), &registry),
+            tls(&plaintext_cluster(), &registry)
+        );
+        assert_ne!(tls(&plaintext_cluster(), &registry), tls(&mtls, &registry));
+    }
+
+    #[cfg(feature = "_tls-any")]
+    #[test]
     fn cluster_tls_build_verifier() {
         let registry = registry_with(&[("ca", static_roots_provider())]);
 

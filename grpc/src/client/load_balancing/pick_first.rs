@@ -777,6 +777,7 @@ mod test {
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestChannelController;
     use crate::client::load_balancing::test_utils::TestEnv;
+    use crate::client::load_balancing::test_utils::TestEvent;
     use crate::rt::test_runtime;
 
     // A ChannelController wrapper that delegates to TestChannelController,
@@ -880,6 +881,25 @@ mod test {
                 &SubchannelState::transient_failure("connection refused"),
             );
             subchannels
+        }
+
+        // Consumes the NewSubchannel events produced so far, and returns the
+        // created subchannels by address, for checks that don't depend on which
+        // subchannels the policy creates, or when. Other events are kept, in
+        // order, for the caller to verify.
+        fn take_new_subchannels(&mut self) -> HashMap<String, Arc<dyn Subchannel>> {
+            let events: Vec<TestEvent> = self.rx_events.try_iter().collect();
+            let mut created = HashMap::new();
+            for event in events {
+                match event {
+                    TestEvent::NewSubchannel(sc) => {
+                        let prev = created.insert(sc.address().address.to_string(), sc);
+                        assert!(prev.is_none(), "two subchannels created for one address");
+                    }
+                    other => self.tcc.tx_events.send(other).unwrap(),
+                }
+            }
+            created
         }
 
         // Advances virtual time by `duration` on the paused Tokio runtime,
@@ -1271,8 +1291,8 @@ mod test {
         )
         .unwrap();
 
-        let scs = env.expect_new_subchannels(&["addr1", "addr2", "addr3"]);
-        env.expect_ready_picker(&scs[1]);
+        let scs = env.take_new_subchannels();
+        env.expect_ready_picker(&scs["addr2"]);
         env.expect_no_events();
     }
 

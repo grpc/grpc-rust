@@ -179,18 +179,17 @@ impl PickFirstPolicy {
                 // Get a new subchannel handle from the controller if we don't
                 // have an existing one.  Updates for it are delivered to our
                 // work method via our work scheduler.
-                let (sc, state) =
-                    channel_controller.new_subchannel(&addr, self.work_scheduler.clone());
-                // A shared subchannel may already be failing; its error is the
-                // latest one. Reused subchannels' errors were recorded when
-                // they arrived.
-                if state.connectivity_state == ConnectivityState::TransientFailure
-                    && let Some(err) = &state.last_connection_error
-                {
-                    self.last_connection_error = Some(err.clone());
-                }
-                (sc, state)
+                channel_controller.new_subchannel(&addr, self.work_scheduler.clone())
             };
+            // A shared subchannel may already be failing. Reused subchannels'
+            // errors were recorded when they arrived. This may result in an
+            // error that is not the latest if multiple subchannels are failing,
+            // but any of these errors are valid.
+            if state.connectivity_state == ConnectivityState::TransientFailure
+                && let Some(err) = &state.last_connection_error
+            {
+                self.last_connection_error = Some(err.clone());
+            }
 
             // Track the best candidate for immediate activation:
             // 1. Priority: The currently selected subchannel if still READY.
@@ -1381,10 +1380,11 @@ mod test {
         env.expect_no_events();
     }
 
-    // A new address list that reorders failing subchannels keeps the latest
-    // error, not the error of the subchannel that is now last.
+    // A new address list takes the reported error from its own failing
+    // subchannels, in list order: after a reorder, the error of the failing
+    // subchannel that is now last.
     #[tokio::test(start_paused = true)]
-    async fn test_pick_first_reordered_failing_subchannels_keep_latest_error() {
+    async fn test_pick_first_reordered_failing_subchannels_report_last_error() {
         let mut env = new_env();
         let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
         env.expect_connect_to("addr2");
@@ -1394,8 +1394,27 @@ mod test {
 
         env.send_resolver_update(create_endpoints(&["addr2", "addr1"]))
             .unwrap();
-        // addr1 is now last, but its error is older.
+        // addr1 is now last.
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
+
+    // A new address list that removes a failing address no longer reports
+    // that address's error.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_removed_address_error_not_reported() {
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
+        env.expect_connect_to("addr2");
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
         env.expect_failing_picker("addr2 failed");
+        env.expect_request_resolution();
+
+        // addr2 is removed while addr1 is still failing.
+        env.send_resolver_update(create_endpoints(&["addr1"]))
+            .unwrap();
+        env.expect_failing_picker("connection refused");
         env.expect_request_resolution();
         env.expect_no_events();
     }

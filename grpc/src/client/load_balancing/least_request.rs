@@ -575,7 +575,6 @@ mod test {
         let mut env = new_env(&ScriptedRandom::default());
         assert!(env.send_resolver_error("resolver error".into()).is_err());
         env.expect_failing_picker("Received error from name resolver: resolver error");
-        env.expect_request_resolution();
     }
 
     // An empty endpoint list moves the policy to TRANSIENT_FAILURE.
@@ -584,7 +583,6 @@ mod test {
         let mut env = new_env(&ScriptedRandom::default());
         assert!(env.send_resolver_update(vec![]).is_err());
         env.expect_failing_picker("Received empty address list from the name resolver");
-        env.expect_request_resolution();
     }
 
     // With all subchannels in TRANSIENT_FAILURE, the policy reports

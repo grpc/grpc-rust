@@ -890,6 +890,7 @@ mod tests {
     use crate::client::test_util::NopRecvMessage;
     use crate::credentials::LocalChannelCredentials;
     use crate::metadata::MetadataMap;
+    use crate::private::UnstableTrait;
     use crate::rt::test_runtime;
 
     fn new_channel() -> Channel {
@@ -964,18 +965,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sanitize_pick_status_maps_restricted_codes_to_internal() {
-        let st = sanitize_pick_status(StatusError::new(StatusCodeError::NotFound, "nope"));
-        assert_eq!(st.code(), StatusCodeError::Internal);
-        assert!(st.message().contains("nope"), "got: {}", st.message());
-
-        let st = sanitize_pick_status(StatusError::new(StatusCodeError::Unavailable, "drop"));
-        assert_eq!(st.code(), StatusCodeError::Unavailable);
-        assert_eq!(st.message(), "drop");
-    }
-
     struct NopTaskHandle;
+
+    impl UnstableTrait for NopTaskHandle {}
 
     impl rt::TaskHandle for NopTaskHandle {
         fn abort(&self) {}

@@ -772,25 +772,23 @@ mod tests {
         cla.set_policy(policy);
 
         let validated = EndpointsResource::validate(cla).unwrap();
+        let got: Vec<_> = validated
+            .drop_overloads
+            .iter()
+            .map(
+                |DropOverload {
+                     category,
+                     requests_per_million,
+                 }| (category.as_str(), *requests_per_million),
+            )
+            .collect();
         assert_eq!(
-            validated.drop_overloads,
+            got,
             vec![
-                DropOverload {
-                    category: "hundred".to_string(),
-                    requests_per_million: 250_000,
-                },
-                DropOverload {
-                    category: "ten_thousand".to_string(),
-                    requests_per_million: 50_000,
-                },
-                DropOverload {
-                    category: "million".to_string(),
-                    requests_per_million: 123_456,
-                },
-                DropOverload {
-                    category: "capped".to_string(),
-                    requests_per_million: 1_000_000,
-                },
+                ("hundred", 250_000),
+                ("ten_thousand", 50_000),
+                ("million", 123_456),
+                ("capped", 1_000_000),
             ]
         );
     }

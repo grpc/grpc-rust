@@ -579,8 +579,7 @@ mod tests {
     use grpc::__unstable::client::load_balancing::round_robin::POLICY_NAME as RR_POLICY_NAME;
     use grpc::__unstable::client::load_balancing::subchannel::ForwardingSubchannel;
     use grpc::__unstable::client::name_resolution::Endpoint;
-    use grpc::__unstable::rt::default_runtime;
-    use grpc::attributes::Attributes;
+    use grpc::__unstable::client::name_resolution::ResolverUpdateAttributes;
     use grpc::client::CallOptions;
     use grpc::client::RequestHeaders;
     use grpc::metadata::MetadataMap;
@@ -1389,7 +1388,7 @@ mod tests {
         let scheduler = Arc::new(MockScheduler::default());
         let policy = ClusterImplBuilder.build(LbPolicyOptions {
             work_scheduler: Arc::clone(&scheduler) as Arc<dyn WorkScheduler>,
-            runtime: default_runtime(),
+            runtime: grpc_tokio::runtime(),
         });
         let controller = MockChannelController { latest_state: None };
         (policy, scheduler, controller)
@@ -1427,7 +1426,7 @@ mod tests {
 
         let mut update = ResolverUpdate::default();
         update.endpoints = Ok(vec![Endpoint::default()]);
-        update.attributes = Attributes::new().add(xds_config);
+        update.attributes = ResolverUpdateAttributes::new().add(xds_config);
         update
     }
 

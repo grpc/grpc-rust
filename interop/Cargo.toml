@@ -29,6 +29,7 @@ tower = "0.5"
 tracing-subscriber = {version = "0.3"}
 grpc = {path = "../grpc"}
 grpc-rustls = {path = "../grpc-rustls"}
+grpc-tokio = {path = "../grpc-tokio"}
 # TODO: Remove once the protobuf-codegen crate supports configuring the path to
 # the protobuf crate used in the generated message code, instead of defaulting
 # to `::protobuf`.
@@ -43,3 +44,5 @@ protoc-gen-grpc-rust = ["dep:protoc-gen-grpc-rust", "grpc-protobuf-build/protoc-
 tonic-prost-build = {path = "../tonic-prost-build"}
 grpc-protobuf-build = {path = "../grpc-protobuf-build", default-features = false}
 protoc-gen-grpc-rust = { path = "../protoc-gen-grpc-rust", optional = true }
+
+[lints]

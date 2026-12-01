@@ -1201,6 +1201,49 @@ mod test {
         env.expect_no_events();
     }
 
+    // Tests that once reporting TRANSIENT_FAILURE after all addresses fail,
+    // the policy keeps reporting it across resolver updates and new first
+    // passes until a subchannel becomes READY (sticky-TF, gRFC A62).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_sticky_transient_failure_across_resolver_updates() {
+        let mut env = new_env();
+        env.simulate_failed_connection(&["addr1"]);
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+
+        // Re-resolution returns [addr1, addr2]. A new pass starts without
+        // reporting CONNECTING. addr1 already failed, so addr2 is attempted.
+        let endpoints = create_endpoints(&["addr1", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let sc2 = env.expect_new_subchannel_for("addr2");
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
+        env.send_subchannel_update(&sc2, &SubchannelState::connecting());
+        env.expect_no_events();
+
+        // Another update during the pass also leaves the reported state
+        // unchanged. The new pass starts at addr3.
+        let endpoints = create_endpoints(&["addr3", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let sc3 = env.expect_new_subchannel_for("addr3");
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
+
+        // addr2 and then addr3 fail, ending the pass. TRANSIENT_FAILURE is
+        // reported again with the latest error.
+        env.send_subchannel_update(&sc2, &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_no_events();
+        env.send_subchannel_update(&sc3, &SubchannelState::transient_failure("addr3 failed"));
+        env.expect_failing_picker("addr3 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+
+        // A READY subchannel ends sticky TRANSIENT_FAILURE.
+        env.send_subchannel_update(&sc3, &SubchannelState::ready());
+        env.expect_ready_picker(&sc3);
+        env.expect_no_events();
+    }
+
     // Out-of-Order Failure Detection
     // Ensures the policy waits for all parallel connection attempts to drop
     // before failing the channel.

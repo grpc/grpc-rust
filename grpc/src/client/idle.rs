@@ -291,6 +291,7 @@ mod tests {
     use super::*;
     use crate::client::Trailers;
     use crate::client::test_util::NopRecvMessage;
+    use crate::rt::test_runtime;
 
     const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -324,7 +325,7 @@ mod tests {
 
     fn setup(timeout: Duration) -> (Arc<IdleManager<State>>, Arc<AtomicUsize>) {
         (
-            IdleManager::new(GrpcRuntime::default(), timeout),
+            IdleManager::new(test_runtime(), timeout),
             Arc::new(AtomicUsize::new(0)),
         )
     }

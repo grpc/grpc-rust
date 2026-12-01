@@ -899,6 +899,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use parking_lot::Mutex;
+
     use super::*;
     use crate::StatusCodeError;
     use crate::client::load_balancing::Pick;
@@ -968,6 +970,7 @@ mod tests {
         let mut channel = Channel::builder(
             "dns:///localhost:1234",
             Arc::new(LocalChannelCredentials::new()),
+            test_runtime(),
         )
         .idle_timeout(TIMEOUT)
         .build();

@@ -88,7 +88,6 @@ impl LbPolicyBuilder for PickFirstBuilder {
             frontier_index: 0,
             last_connection_error: None,
             resolution_note: None,
-            addresses: Vec::new(),
             shuffler: build_shuffler(),
             timer: None,
             steady_state: None,
@@ -127,10 +126,6 @@ pub(crate) struct PickFirstPolicy {
     // status of every TRANSIENT_FAILURE this policy reports.
     resolution_note: Option<String>,
 
-    /// The address list from the latest resolver update. `exit_idle`
-    /// connects using it, since no subchannels remain after a disconnect.
-    addresses: Vec<Address>,
-
     // Injectable shuffler for deterministic testing.
     shuffler: Arc<ShufflerFn>,
 
@@ -155,7 +150,6 @@ impl Debug for PickFirstPolicy {
             .field("connectivity_state", &self.connectivity_state)
             .field("last_connection_error", &self.last_connection_error)
             .field("resolution_note", &self.resolution_note)
-            .field("addresses", &self.addresses)
             .finish()
     }
 }
@@ -221,12 +215,9 @@ impl PickFirstPolicy {
     }
 
     /// Call when the selected subchannel loses connection.
-    // This causes the LB to go IDLE, dropping all subchannels.
+    // This causes the LB to go IDLE.
     fn subchannel_drop(&mut self, channel_controller: &mut dyn ChannelController) {
         self.selected = None;
-        self.subchannels.clear();
-        // The connection was lost, so the addresses may be stale.
-        channel_controller.request_resolution();
         self.update_picker(
             ConnectivityState::Idle,
             Arc::new(IdlePicker::new(self.work_scheduler.clone())),
@@ -321,13 +312,9 @@ impl PickFirstPolicy {
         if let Some(attempting) = self.subchannels.get(self.frontier_index)
             && attempting.address() == subchannel.address()
             && state.connectivity_state == ConnectivityState::TransientFailure
+            && let Some(next_sc) = self.advance_frontier(false)
         {
-            // The current attempt failed: cancel its timer, even if no
-            // subchannel is left to attempt (gRFC A61).
-            self.timer = None;
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            self.trigger_subchannel_connection(next_sc, channel_controller);
         }
 
         // Check if First Pass is fully exhausted (frontier exhausted AND zero connecting).
@@ -414,9 +401,6 @@ impl PickFirstPolicy {
     /// Triggers a connection on the subchannel, and starts the 250ms timer.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
-    ///
-    /// `sc` must be the subchannel at the frontier. No timer is started if it
-    /// is the last subchannel in the list (gRFC A61).
     fn trigger_subchannel_connection(
         &mut self,
         sc: Arc<dyn Subchannel>,
@@ -431,11 +415,11 @@ impl PickFirstPolicy {
         );
         sc.connect();
 
-        // Start happy eyeballs timer unless sc is the last subchannel in the
-        // list, replacing any pre-existing timer.
-        let is_last = self.frontier_index + 1 >= self.subchannels.len();
-        self.timer =
-            (!is_last).then(|| Timer::start(self.runtime.clone(), self.work_scheduler.clone()));
+        // Start happy eyeballs timer; replacing any pre-existing timer.
+        self.timer = Some(Timer::start(
+            self.runtime.clone(),
+            self.work_scheduler.clone(),
+        ));
     }
 
     // Converts the update endpoints to an address list.
@@ -516,7 +500,12 @@ impl PickFirstPolicy {
             .last_connection_error
             .clone()
             .expect("no last connection error set");
-        let err = self.format_error(&err);
+        // Include the resolver's note, which may explain the failure (e.g. why
+        // the address list is empty).
+        let err = match self.resolution_note.as_deref() {
+            Some(note) if !note.is_empty() => format!("{err} ({note})"),
+            _ => err,
+        };
         self.update_picker(
             ConnectivityState::TransientFailure,
             Arc::new(FailingPicker { error: err.clone() }),
@@ -524,15 +513,6 @@ impl PickFirstPolicy {
         );
         channel_controller.request_resolution();
         Err(err.clone())
-    }
-
-    /// Returns `err` followed by the resolver's note, if there is one. The note
-    /// may explain the failure (e.g. why the address list is empty).
-    fn format_error(&self, err: &str) -> String {
-        match self.resolution_note.as_deref() {
-            Some(note) if !note.is_empty() => format!("{err} ({note})"),
-            _ => err.to_string(),
-        }
     }
 
     fn subchannel_update(
@@ -602,20 +582,16 @@ impl LbPolicy for PickFirstPolicy {
         config: &Self::LbConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String> {
+        self.timer = None;
+
+        // Reset steady state on new update
+        self.steady_state = None;
+
         self.resolution_note = update.resolution_note;
 
         match update.endpoints {
             Ok(endpoints) => {
-                // A new address list stops the Connection Attempt Delay timer
-                // and resets steady state; a resolver error does neither.
-                self.timer = None;
-                self.steady_state = None;
-
-                // Whether this list arrives while IDLE after a disconnect.
-                let idle_after_disconnect = self.connectivity_state == ConnectivityState::Idle
-                    && !self.addresses.is_empty();
                 let new_addresses = self.compile_address(endpoints, config, channel_controller);
-                self.addresses = new_addresses.clone();
                 // If we have no addresses, clear subchannels and set TRANSIENT_FAILURE.
                 if new_addresses.is_empty() {
                     self.subchannels.clear();
@@ -624,13 +600,6 @@ impl LbPolicy for PickFirstPolicy {
                         channel_controller,
                         Some("empty address list".to_string()),
                     )?;
-                }
-
-                // While IDLE after a disconnect, don't connect until asked to
-                // (see pick_first in gRPC's load-balancing doc). 'exit_idle()'
-                // connects using this list.
-                if idle_after_disconnect {
-                    return Ok(());
                 }
 
                 if let Some(ready_subchannel) =
@@ -643,23 +612,11 @@ impl LbPolicy for PickFirstPolicy {
             }
             Err(e) => {
                 let error = e.to_string();
-                if self.addresses.is_empty() {
-                    return self.set_transient_failure(channel_controller, Some(error));
+                if self.subchannels.is_empty()
+                    || self.connectivity_state == ConnectivityState::TransientFailure
+                {
+                    self.set_transient_failure(channel_controller, Some(error))?;
                 }
-                // Keep using the current addresses. If already failing, report
-                // the resolver error. Returning the error makes the resolver
-                // retry, so don't request re-resolution.
-                let error = self.format_error(&error);
-                if self.connectivity_state == ConnectivityState::TransientFailure {
-                    self.update_picker(
-                        ConnectivityState::TransientFailure,
-                        Arc::new(FailingPicker {
-                            error: error.clone(),
-                        }),
-                        channel_controller,
-                    );
-                }
-                return Err(error);
             }
         }
 
@@ -668,23 +625,23 @@ impl LbPolicy for PickFirstPolicy {
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
         if let Some(data) = data {
-            // If data is set, it should be a subchannel update, or the IDLE
-            // picker's request to leave IDLE.
+            // If data is set, it should be a subchannel update.
             match data.downcast::<SubchannelUpdate>() {
                 Ok(update) => {
                     self.subchannel_update(update.subchannel, &update.state, channel_controller);
                 }
-                Err(data) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
                 Err(data) => debug_assert!(
                     false,
-                    "work called with {data:?}; expected a SubchannelUpdate or ExitIdleWork"
+                    "work called with {data:?}; expected a SubchannelUpdate"
                 ),
             }
             return;
         }
-        // Work without data comes from a Connection Attempt Delay timer, maybe
-        // one from an earlier pass. Act only if the current timer has expired.
-        if self.timer.as_ref().is_some_and(|t| t.expired()) {
+        if self.connectivity_state == ConnectivityState::Idle {
+            // TODO: is it safe to assume any call to work() while idle means we
+            // should connect?
+            self.exit_idle(channel_controller);
+        } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
             // Advance frontier and trigger next connection.
             if let Some(next_sc) = self.advance_frontier(false) {
                 self.trigger_subchannel_connection(next_sc, channel_controller);
@@ -694,18 +651,11 @@ impl LbPolicy for PickFirstPolicy {
 
     fn exit_idle(&mut self, channel_controller: &mut dyn ChannelController) {
         // Only start a connection pass when in Idle and have already
-        // received a non-empty resolver update. Before the first resolver
-        // update, `connectivity_state` is Idle with no address list.
-        if self.connectivity_state == ConnectivityState::Idle && !self.addresses.is_empty() {
-            // No subchannels remain after a disconnect: create them for the
-            // whole address list.
-            if let Some(ready_subchannel) =
-                self.rebuild_subchannels(self.addresses.clone(), channel_controller)
-            {
-                self.subchannel_activate(ready_subchannel, channel_controller);
-            } else {
-                self.start_connection_pass(channel_controller);
-            }
+        // received a non-empty resolver update (`subchannels` is non-empty).
+        // Before the first resolver update, `connectivity_state` is Idle while
+        // `subchannels` is empty.
+        if self.connectivity_state == ConnectivityState::Idle && !self.subchannels.is_empty() {
+            self.start_connection_pass(channel_controller);
         }
     }
 }
@@ -775,16 +725,11 @@ impl IdlePicker {
 impl Picker for IdlePicker {
     fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
-            self.work_scheduler
-                .schedule_work(Some(WorkData::new(ExitIdleWork)));
+            self.work_scheduler.schedule_work(None);
         }
         PickResult::Queue
     }
 }
-
-/// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
-#[derive(Debug)]
-struct ExitIdleWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {
@@ -1076,7 +1021,6 @@ mod test {
         // addr1 is still selected: only the selected subchannel going IDLE
         // moves the policy to IDLE.
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_request_resolution();
         env.expect_picker_state(ConnectivityState::Idle);
         env.expect_no_events();
     }
@@ -1304,11 +1248,7 @@ mod test {
 
         // Simulate resolver error arriving.
         let resolver_error = "dns resolution failed".to_string();
-        // The error is returned, so the resolver retries.
-        assert_eq!(
-            env.send_resolver_error(resolver_error.clone()),
-            Err(resolver_error)
-        );
+        env.send_resolver_error(resolver_error).unwrap();
 
         // Resolver errors received during active connection attempts should NOT
         // abort the attempt or force TransientFailure immediately if the load
@@ -1319,47 +1259,6 @@ mod test {
         // The in-progress connection attempt is still honored.
         env.send_subchannel_update(&scs[0], &SubchannelState::ready());
         env.expect_ready_picker(&scs[0]);
-        env.expect_no_events();
-    }
-
-    // Tests that a resolver error while reporting TRANSIENT_FAILURE updates the
-    // picker with the resolver error, but keeps using the current subchannels.
-    // The returned error makes the resolver retry, so no re-resolution is
-    // requested.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_resolver_error_in_transient_failure_keeps_subchannels() {
-        let mut env = new_env();
-        let scs = env.simulate_failed_connection(&["addr1"]);
-        env.expect_failing_picker("connection refused");
-        env.expect_request_resolution();
-
-        let res = env.send_resolver_error("dns failure".to_string());
-        assert_eq!(res.unwrap_err(), "dns failure");
-        env.expect_failing_picker("dns failure");
-        env.expect_no_events();
-
-        // The existing subchannel is still retried and can become READY.
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_connect_to("addr1");
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_ready_picker(&scs[0]);
-        env.expect_no_events();
-    }
-
-    // A resolver error during a connection pass doesn't stop the pass: the
-    // Connection Attempt Delay timer still moves it on to the next address
-    // (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_resolver_error_keeps_connection_attempt_timer() {
-        let mut env = new_env();
-        env.simulate_connection(&["addr1", "addr2"]);
-
-        // A resolver error arrives while addr1's attempt is in flight.
-        _ = env.send_resolver_error("dns failure".to_string());
-        env.expect_no_events();
-
-        env.fire_timer().await;
-        env.expect_connect_to("addr2");
         env.expect_no_events();
     }
 
@@ -1430,6 +1329,32 @@ mod test {
         env.expect_new_subchannels(&["addr2"]);
         // addr2's error replaces addr1's older one.
         env.expect_failing_picker("addr2 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
+
+    // When the selected subchannel fails, its error is the latest one, so a
+    // pass that then finds every subchannel in TRANSIENT_FAILURE reports it.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_selected_subchannel_error_is_latest() {
+        let mut env = new_env();
+        let scs = env.simulate_failed_connection(&["addr1"]);
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+        // addr1 finishes its backoff, is reconnected, and is selected.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_connect_to("addr1");
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+
+        env.send_subchannel_update(
+            &scs[0],
+            &SubchannelState::transient_failure("addr1 failed again"),
+        );
+        env.expect_idle_picker_after_disconnect();
+        env.policy.exit_idle(&mut env.tcc);
+        // The selected subchannel's error replaces the older one.
+        env.expect_failing_picker("addr1 failed again");
         env.expect_request_resolution();
         env.expect_no_events();
     }
@@ -1559,9 +1484,7 @@ mod test {
         // Simulate the subchannel disconnecting (transitioning to Idle).
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
-        // Verify the policy requests re-resolution, and updates the picker to
-        // Idle state.
-        env.expect_request_resolution();
+        // Verify the policy updates the picker to Idle state.
         let idle_picker = env.expect_picker_state(ConnectivityState::Idle);
 
         // At this point, there should be no more events, as we are waiting for
@@ -1579,100 +1502,10 @@ mod test {
         // connection attempt.
         env.run_work();
 
-        // Verify that the policy reconnects with a new subchannel for every
-        // address, starting with addr1, and the picker goes to Connecting.
-        let new_scs = env.expect_new_subchannels(&["addr1", "addr2"]);
+        // Verify that the policy initiates a reconnection to addr1, and the
+        // picker goes to Connecting.
         env.expect_connect_to("addr1");
         env.expect_queuing_picker();
-
-        // The reconnect is a new pass over the whole list: when addr1 fails,
-        // the policy moves on to addr2.
-        env.send_subchannel_update(
-            &new_scs[0],
-            &SubchannelState::transient_failure("connection refused"),
-        );
-        env.expect_connect_to("addr2");
-        env.expect_no_events();
-    }
-
-    // After a disconnect, a resolver update leaves the policy IDLE without
-    // creating subchannels until exit_idle is called, which connects to the
-    // new address list.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_resolver_update_after_disconnect_stays_idle() {
-        let mut env = new_env();
-        let scs = env.simulate_successful_connection(&["addr1", "addr2"]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_idle_picker_after_disconnect();
-
-        // The update creates no subchannels and connects nothing: the policy
-        // stays IDLE.
-        let endpoints = create_endpoints(&["addr3", "addr4"]);
-        env.send_resolver_update(endpoints).unwrap();
-        env.expect_no_events();
-
-        // exit_idle creates subchannels for the new list, connects to its first
-        // address, and reports CONNECTING.
-        env.policy.exit_idle(&mut env.tcc);
-        env.expect_new_subchannels(&["addr3", "addr4"]);
-        env.expect_connect_to("addr3");
-        env.expect_queuing_picker();
-        env.expect_no_events();
-    }
-
-    // While IDLE after a disconnect, updates from the old subchannels are
-    // ignored. A resolver error is ignored too, and a further list replaces
-    // the stored one, still without connecting. exit_idle connects to the
-    // latest list.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_idle_ignores_old_subchannels_and_uses_latest_list() {
-        let mut env = new_env();
-        let scs = env.simulate_successful_connection(&["addr1", "addr2"]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_idle_picker_after_disconnect();
-        env.send_resolver_update(create_endpoints(&["addr3"]))
-            .unwrap();
-        env.expect_no_events();
-
-        // addr1's subchannel was dropped: its READY report doesn't select it.
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_no_events();
-
-        // A resolver error changes nothing the policy reports.
-        _ = env.send_resolver_error("resolver unavailable".to_string());
-        env.expect_no_events();
-
-        env.send_resolver_update(create_endpoints(&["addr4"]))
-            .unwrap();
-        env.expect_no_events();
-
-        env.policy.exit_idle(&mut env.tcc);
-        env.expect_new_subchannels(&["addr4"]);
-        env.expect_connect_to("addr4");
-        env.expect_queuing_picker();
-        env.expect_no_events();
-    }
-
-    // When exit_idle switches to a list received while IDLE, a subchannel that
-    // is already READY is selected without asking any subchannel to connect.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_exit_idle_selects_ready_subchannel_from_new_list() {
-        let mut env = new_env();
-        let scs = env.simulate_successful_connection(&["addr1"]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_idle_picker_after_disconnect();
-        env.send_resolver_update(create_endpoints(&["addr2", "addr3"]))
-            .unwrap();
-        env.expect_no_events();
-
-        // addr3's new subchannel is already READY.
-        let mut controller = InitialStateController {
-            tcc: &mut env.tcc,
-            initial_states: HashMap::from([("addr3", SubchannelState::ready())]),
-        };
-        env.policy.exit_idle(&mut controller);
-        let scs = env.expect_new_subchannels(&["addr2", "addr3"]);
-        env.expect_ready_picker(&scs[1]);
         env.expect_no_events();
     }
 
@@ -1749,65 +1582,6 @@ mod test {
             .await;
         env.run_work();
         env.expect_connect_to("addr3");
-        env.expect_no_events();
-    }
-
-    // When the current connection attempt fails and no subchannel is left to
-    // attempt, the pass cancels the Connection Attempt Delay timer and waits
-    // for the earlier attempts to finish (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_attempt_failure_with_nothing_left_cancels_timer() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
-
-        env.fire_timer().await;
-        env.expect_connect_to("addr2");
-
-        // addr3 fails before the pass reaches it, then addr2 fails while addr1
-        // is still connecting.
-        env.send_subchannel_update(&scs[2], &SubchannelState::transient_failure("addr3 failed"));
-        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
-        env.expect_no_events();
-
-        env.advance_past_timer().await;
-        env.expect_no_events();
-
-        // addr1 fails, ending the pass.
-        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
-        env.expect_failing_picker("addr1 failed");
-        env.expect_request_resolution();
-        env.expect_no_events();
-    }
-
-    // With a single address, the only connection attempt is on the last
-    // subchannel, so no timer is started (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_no_timer_for_single_address() {
-        let mut env = new_env();
-        env.simulate_connection(&["addr1"]);
-
-        env.advance_past_timer().await;
-        env.expect_no_events();
-    }
-
-    // Timer work queued behind a READY and then IDLE update is delivered after
-    // the LB has returned to Idle. It must not be treated as a connection
-    // request.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2"]);
-
-        // Hold the timer's work, as if READY and IDLE were queued before it.
-        env.advance_past_timer().await;
-        let timer_work = env.expect_schedule_work();
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_ready_picker(&scs[0]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_request_resolution();
-        env.expect_picker_state(ConnectivityState::Idle);
-
-        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 

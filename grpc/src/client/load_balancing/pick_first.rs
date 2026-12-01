@@ -23,6 +23,7 @@
  */
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -178,32 +179,33 @@ impl PickFirstPolicy {
             (self.shuffler)(&mut endpoints);
         }
 
-        // Flatten and de-duplicate unique addresses in order, grouping them by
-        // address family. Families are kept in order of first appearance.
+        // Flatten and de-duplicate unique addresses in order.
         let mut seen = HashSet::new();
-        let mut families: Vec<(AddressFamily, Vec<Address>)> = Vec::new();
-        for addr in endpoints.into_iter().flat_map(|ep| ep.addresses) {
-            if !seen.insert(addr.clone()) {
-                continue;
-            }
+        let unique_addresses: Vec<Address> = endpoints
+            .into_iter()
+            .flat_map(|ep| ep.addresses)
+            .filter(|addr| seen.insert(addr.clone()))
+            .collect();
+
+        // Group the addresses by address family. Families are kept in order of
+        // first appearance.
+        let total = unique_addresses.len();
+        let mut families: Vec<(AddressFamily, VecDeque<Address>)> = Vec::new();
+        for addr in unique_addresses {
             let family = AddressFamily::from(&addr);
             match families.iter_mut().find(|(f, _)| *f == family) {
-                Some((_, addrs)) => addrs.push(addr),
-                None => families.push((family, vec![addr])),
+                Some((_, addrs)) => addrs.push_back(addr),
+                None => families.push((family, VecDeque::from([addr]))),
             }
         }
 
         // Interleave the families as per RFC 8305 section 4: take one address
         // from each family in turn, starting with the family of the first
         // address.
-        let mut families: Vec<_> = families
-            .into_iter()
-            .map(|(_, addrs)| addrs.into_iter())
-            .collect();
-        let mut interleaved = Vec::with_capacity(seen.len());
-        while interleaved.len() < seen.len() {
-            for addrs in &mut families {
-                if let Some(addr) = addrs.next() {
+        let mut interleaved = Vec::with_capacity(total);
+        while interleaved.len() < total {
+            for (_, addrs) in &mut families {
+                if let Some(addr) = addrs.pop_front() {
                     interleaved.push(addr);
                 }
             }

@@ -544,10 +544,9 @@ impl PickFirstPolicy {
 
                 // Track progress based on whether we are in a connection pass.
                 if let Some(steady) = self.steady_state.as_mut() {
-                    if steady.subchannel_nonready(subchannel, state) {
+                    if steady.handle_non_ready_check_threshold(subchannel, state) {
                         // Report the latest error and request re-resolution.
-                        // gRFC A61 requires only the re-resolution; reporting
-                        // the error follows C++ and Go.
+                        // gRFC A61 requires the re-resolution.
                         _ = self.set_transient_failure(channel_controller, None);
                     }
                 } else {
@@ -749,7 +748,7 @@ impl SteadyState {
     /// Handles non-ready subchannel updates when the LB is in 'steady state'
     /// connection mode. Returns true each time the number of failures reaches
     /// the failure threshold; the count then starts over.
-    fn subchannel_nonready(
+    fn handle_non_ready_check_threshold(
         &mut self,
         subchannel: Arc<dyn Subchannel>,
         state: &SubchannelState,

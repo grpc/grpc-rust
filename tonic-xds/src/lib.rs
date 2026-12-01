@@ -333,6 +333,7 @@ pub use client::endpoint::{
     EndpointChannel, MakeConnector, XdsEndpoint,
 };
 pub use client::pool::{XdsClientPool, XdsClientPoolBuilder};
+pub use client::pre_lb::{PreLbAction, PreLbInterceptor, RoutedCluster};
 pub use client::retry::{
     GrpcRetryClassifierFactory, RetryClassifier, RetryClassifierFactory, RetryOutcome,
     is_retryable_connection_error,

@@ -48,7 +48,7 @@ const TLS_TRANSPORT_SOCKET_NAME: &str = "envoy.transport_sockets.tls";
 /// providers. Resolving a name to a provider happens later, at
 /// connection-building time, so that this type can be derived during CDS
 /// resource validation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterSecurityConfig {
     /// Bootstrap instance name for the CA trust bundle. Required.
     ca_instance_name: String,

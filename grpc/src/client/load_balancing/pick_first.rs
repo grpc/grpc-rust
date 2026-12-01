@@ -136,13 +136,14 @@ impl Debug for PickFirstPolicy {
     }
 }
 
-// An address family, for interleaving addresses as per RFC 8305 section 4
-// (gRFC A61).
+/// An address family, for interleaving addresses as per RFC 8305 section 4
+/// (gRFC A61).
 #[derive(PartialEq)]
 enum AddressFamily {
     Ipv4,
     Ipv6,
-    // Not an IP address and port, e.g. a hostname or a Unix socket path.
+    /// Not an IP address and port of the TCP network type, e.g. a hostname or
+    /// a Unix socket path.
     // Neither gRFC A61 nor RFC 8305 specifies how to handle non-IP addresses;
     // grouping them into a third family that participates in interleaving is
     // intentional and matches Go.
@@ -1091,6 +1092,18 @@ mod test {
         env
     }
 
+    // Sends one single-address endpoint per entry in `addrs`, as the DNS
+    // resolver does, and verifies that the policy creates subchannels and
+    // connects in `want` order.
+    fn check_address_order(addrs: &[&str], want: &[&str]) {
+        let mut env = new_env();
+        env.send_resolver_update(create_endpoints(addrs)).unwrap();
+        env.expect_new_subchannels(want);
+        env.expect_connect_to(want[0]);
+        env.expect_queuing_picker();
+        env.expect_no_events();
+    }
+
     impl TestEnv<PickFirstPolicy> {
         // Sends a resolver update for `addrs`, and verifies that the policy
         // creates their subchannels, asks the first one to connect, and
@@ -1308,18 +1321,6 @@ mod test {
         // [127.0.0.2, ::2, 127.0.0.1, ::1]
         env.expect_new_subchannels(&["127.0.0.2:80", "[::2]:80", "127.0.0.1:80", "[::1]:80"]);
         env.expect_connect_to("127.0.0.2:80");
-        env.expect_queuing_picker();
-        env.expect_no_events();
-    }
-
-    // Sends one single-address endpoint per entry in `addrs`, as the DNS
-    // resolver does, and verifies that the policy creates subchannels and
-    // connects in `want` order.
-    fn check_address_order(addrs: &[&str], want: &[&str]) {
-        let mut env = new_env();
-        env.send_resolver_update(create_endpoints(addrs)).unwrap();
-        env.expect_new_subchannels(want);
-        env.expect_connect_to(want[0]);
         env.expect_queuing_picker();
         env.expect_no_events();
     }

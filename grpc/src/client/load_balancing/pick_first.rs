@@ -218,6 +218,8 @@ impl PickFirstPolicy {
     // This causes the LB to go IDLE.
     fn subchannel_drop(&mut self, channel_controller: &mut dyn ChannelController) {
         self.selected = None;
+        // The connection was lost, so the addresses may be stale.
+        channel_controller.request_resolution();
         self.update_picker(
             ConnectivityState::Idle,
             Arc::new(IdlePicker::new(self.work_scheduler.clone())),
@@ -803,7 +805,6 @@ mod test {
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestChannelController;
     use crate::client::load_balancing::test_utils::TestEnv;
-    use crate::client::load_balancing::test_utils::TestEvent;
     use crate::rt::test_runtime;
 
     // A ChannelController wrapper that delegates to TestChannelController,
@@ -970,22 +971,12 @@ mod test {
             self.run_work();
         }
 
-        // Expects the IDLE picker the policy reports after its selected
-        // subchannel disconnects, and returns it. A re-resolution request may
-        // come before or after the picker; whether one comes is not checked.
+        // Expects the re-resolution request and the IDLE picker the policy
+        // reports after its selected subchannel disconnects, and returns the
+        // picker.
         fn expect_idle_picker_after_disconnect(&mut self) -> Arc<dyn Picker> {
-            let mut picker = None;
-            while let Ok(event) = self.rx_events.try_recv() {
-                match event {
-                    TestEvent::RequestResolution => {}
-                    TestEvent::UpdatePicker(update) if picker.is_none() => {
-                        assert_eq!(update.connectivity_state, ConnectivityState::Idle);
-                        picker = Some(update.picker);
-                    }
-                    other => panic!("unexpected event after disconnect: {other:?}"),
-                }
-            }
-            picker.expect("expected an IDLE picker after the disconnect")
+            self.expect_request_resolution();
+            self.expect_picker_state(ConnectivityState::Idle)
         }
     }
 
@@ -1027,6 +1018,7 @@ mod test {
         // addr1 is still selected: only the selected subchannel going IDLE
         // moves the policy to IDLE.
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_request_resolution();
         env.expect_picker_state(ConnectivityState::Idle);
         env.expect_no_events();
     }
@@ -1541,7 +1533,9 @@ mod test {
         // Simulate the subchannel disconnecting (transitioning to Idle).
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
-        // Verify the policy updates the picker to Idle state.
+        // Verify the policy requests re-resolution, and updates the picker to
+        // Idle state.
+        env.expect_request_resolution();
         let idle_picker = env.expect_picker_state(ConnectivityState::Idle);
 
         // At this point, there should be no more events, as we are waiting for

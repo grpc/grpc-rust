@@ -224,14 +224,12 @@ impl PickFirstPolicy {
     // This causes the LB to go IDLE, dropping all subchannels.
     fn subchannel_drop(&mut self, channel_controller: &mut dyn ChannelController) {
         self.selected = None;
-        self.subchannels.clear();
-        // The connection was lost, so the addresses may be stale.
-        channel_controller.request_resolution();
         self.update_picker(
             ConnectivityState::Idle,
             Arc::new(IdlePicker::new(self.work_scheduler.clone())),
             channel_controller,
         );
+        self.subchannels.clear();
     }
 
     fn update_picker(
@@ -1082,7 +1080,6 @@ mod test {
         // addr1 is still selected: only the selected subchannel going IDLE
         // moves the policy to IDLE.
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_request_resolution();
         env.expect_picker_state(ConnectivityState::Idle);
         env.expect_no_events();
     }
@@ -1616,9 +1613,7 @@ mod test {
         // Simulate the subchannel disconnecting (transitioning to Idle).
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
 
-        // Verify the policy requests re-resolution, and updates the picker to
-        // Idle state.
-        env.expect_request_resolution();
+        // Verify the policy updates the picker to Idle state.
         let idle_picker = env.expect_picker_state(ConnectivityState::Idle);
 
         // At this point, there should be no more events, as we are waiting for
@@ -1861,8 +1856,7 @@ mod test {
         env.send_subchannel_update(&scs[0], &SubchannelState::ready());
         env.expect_ready_picker(&scs[0]);
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_request_resolution();
-        env.expect_picker_state(ConnectivityState::Idle);
+        env.expect_idle_picker_after_disconnect();
 
         env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();

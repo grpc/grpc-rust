@@ -391,7 +391,7 @@ impl Actor {
 mod tests {
     use std::sync::mpsc;
 
-    use grpc::__unstable::rt::GrpcRuntime;
+    use grpc::rt::test_runtime;
 
     use super::*;
     use crate::dependency_manager::XdsConfigUpdate;
@@ -490,7 +490,7 @@ mod tests {
             listener_name: LISTENER.to_owned(),
             data_plane_authority: AUTHORITY.to_owned(),
             node_id: Some("node-1".into()),
-            runtime: GrpcRuntime::default(),
+            runtime: test_runtime(),
             watcher: Box::new(Sender(tx)),
         };
         (options, rx)

@@ -459,11 +459,27 @@ impl<'a> ClusterConfig<'a> {
 /// certificate-chain validation, and without depending on the crate-internal
 /// cert-provider registry or matcher types. The cert-provider registry is
 /// resolved internally, so callers never handle it directly.
+///
+/// Views from the same channel compare equal when their TLS settings match
+/// (CA/identity instance names and SAN matchers); views from different
+/// channels never compare equal. Identical CDS resources short-circuit via
+/// pointer equality.
 #[cfg(feature = "_tls-any")]
 pub struct ClusterTlsConfig<'a> {
     security: &'a ClusterSecurityConfig,
     registry: &'a CertProviderRegistry,
 }
+
+#[cfg(feature = "_tls-any")]
+impl PartialEq for ClusterTlsConfig<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.registry, other.registry)
+            && (std::ptr::eq(self.security, other.security) || self.security == other.security)
+    }
+}
+
+#[cfg(feature = "_tls-any")]
+impl Eq for ClusterTlsConfig<'_> {}
 
 #[cfg(feature = "_tls-any")]
 impl std::fmt::Debug for ClusterTlsConfig<'_> {

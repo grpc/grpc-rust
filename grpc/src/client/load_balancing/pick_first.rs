@@ -1952,9 +1952,10 @@ mod test {
     }
 
     // Tests that when a selected subchannel disconnects (transitions to Idle),
-    // the policy reports an Idle state and uses an IdlePicker.
-    // When an RPC occurs, the IdlePicker schedules work, and the policy
-    // reconnects when the work scheduler runs.
+    // the policy reports an Idle state and uses an IdlePicker. When an RPC
+    // occurs, the IdlePicker schedules work, and when the work runs the policy
+    // performs a full connection attempt pass over the whole address list,
+    // with a new subchannel for each address.
     #[tokio::test(start_paused = true)]
     async fn test_pick_first_disconnect_to_idle_and_reconnect() {
         let mut env = new_env();
@@ -1962,11 +1963,7 @@ mod test {
 
         // Simulate the subchannel disconnecting (transitioning to Idle).
         env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-
-        // Verify the policy requests re-resolution, and updates the picker to
-        // Idle state.
-        env.expect_request_resolution();
-        let idle_picker = env.expect_picker_state(ConnectivityState::Idle);
+        let idle_picker = env.expect_idle_picker_after_disconnect();
 
         // At this point, there should be no more events, as we are waiting for
         // an RPC.

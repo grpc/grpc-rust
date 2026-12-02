@@ -1800,6 +1800,7 @@ mod test {
         // addr2 fails and finishes backoff before the pass reaches it.
         env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
         env.send_subchannel_update(&scs[1], &SubchannelState::idle());
+        env.expect_no_events();
 
         // addr1 fails; the pass moves on and attempts addr2.
         env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));

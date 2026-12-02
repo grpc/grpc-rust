@@ -1219,22 +1219,12 @@ mod test {
             self.run_work();
         }
 
-        // Expects the IDLE picker the policy reports after its selected
-        // subchannel disconnects, and returns it. A re-resolution request may
-        // come before or after the picker; whether one comes is not checked.
+        // Expects the re-resolution request and the IDLE picker the policy
+        // reports after its selected subchannel disconnects, and returns the
+        // picker.
         fn expect_idle_picker_after_disconnect(&mut self) -> Arc<dyn Picker> {
-            let mut picker = None;
-            while let Ok(event) = self.rx_events.try_recv() {
-                match event {
-                    TestEvent::RequestResolution => {}
-                    TestEvent::UpdatePicker(update) if picker.is_none() => {
-                        assert_eq!(update.connectivity_state, ConnectivityState::Idle);
-                        picker = Some(update.picker);
-                    }
-                    other => panic!("unexpected event after disconnect: {other:?}"),
-                }
-            }
-            picker.expect("expected an IDLE picker after the disconnect")
+            self.expect_request_resolution();
+            self.expect_picker_state(ConnectivityState::Idle)
         }
     }
 

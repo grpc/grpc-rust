@@ -437,8 +437,7 @@ impl PickFirstPolicy {
         None
     }
 
-    /// Returns true if the given subchannel matches the currently selected
-    /// active subchannel.
+    /// Returns true if `subchannel` is the selected subchannel.
     fn subchannel_is_selected(&self, subchannel: &Arc<dyn Subchannel>) -> bool {
         self.selected
             .as_ref()
@@ -1136,8 +1135,8 @@ mod test {
         let endpoints_new = create_endpoints(&["addr2", "addr1", "addr3"]);
         env.send_resolver_update(endpoints_new).unwrap();
 
-        // Should NOT have any more events (no Connect, no UpdatePicker),
-        // because it stuck to the original selected subchannel.
+        // No new subchannels, connection attempts or picker updates: the policy
+        // stays on the selected subchannel.
         env.expect_no_events();
 
         // addr1 is still selected: only the selected subchannel going IDLE

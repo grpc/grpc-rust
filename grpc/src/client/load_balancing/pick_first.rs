@@ -629,23 +629,23 @@ impl LbPolicy for PickFirstPolicy {
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
         if let Some(data) = data {
-            // If data is set, it should be a subchannel update.
+            // If data is set, it should be a subchannel update, or the IDLE
+            // picker's request to leave IDLE.
             match data.downcast::<SubchannelUpdate>() {
                 Ok(update) => {
                     self.subchannel_update(update.subchannel, &update.state, channel_controller);
                 }
+                Err(data) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
                 Err(data) => debug_assert!(
                     false,
-                    "work called with {data:?}; expected a SubchannelUpdate"
+                    "work called with {data:?}; expected a SubchannelUpdate or ExitIdleWork"
                 ),
             }
             return;
         }
-        if self.connectivity_state == ConnectivityState::Idle {
-            // TODO: is it safe to assume any call to work() while idle means we
-            // should connect?
-            self.exit_idle(channel_controller);
-        } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
+        // Work without data comes from a Connection Attempt Delay timer, maybe
+        // one from an earlier pass. Act only if the current timer has expired.
+        if self.timer.as_ref().is_some_and(|t| t.expired()) {
             // Advance frontier and trigger next connection.
             if let Some(next_sc) = self.advance_frontier(false) {
                 self.trigger_subchannel_connection(next_sc, channel_controller);
@@ -729,11 +729,16 @@ impl IdlePicker {
 impl Picker for IdlePicker {
     fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
-            self.work_scheduler.schedule_work(None);
+            self.work_scheduler
+                .schedule_work(Some(WorkData::new(ExitIdleWork)));
         }
         PickResult::Queue
     }
 }
+
+/// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
+#[derive(Debug)]
+struct ExitIdleWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {
@@ -1589,6 +1594,26 @@ mod test {
         env.expect_ready_picker(&scs[0]);
 
         env.policy.exit_idle(&mut env.tcc);
+        env.expect_no_events();
+    }
+
+    // Timer work queued behind a READY and then IDLE update is delivered after
+    // the LB has returned to Idle. It must not be treated as a connection
+    // request.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+
+        // Hold the timer's work, as if READY and IDLE were queued before it.
+        env.advance_past_timer().await;
+        let timer_work = env.expect_schedule_work();
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_idle_picker_after_disconnect();
+
+        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 

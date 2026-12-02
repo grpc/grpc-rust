@@ -114,30 +114,31 @@ pub(crate) struct PickFirstPolicy {
     runtime: GrpcRuntime,
     connectivity_state: ConnectivityState,
 
-    // Subchannel information.
+    /// The subchannels for the current address list, in connection order. Once
+    /// one is selected, only it is kept.
     subchannels: Vec<Arc<dyn Subchannel>>,
     subchannel_states: HashMap<Address, SubchannelState>, // Cached states for all subchannels by address.
     selected: Option<Arc<dyn Subchannel>>,
     frontier_index: usize,
 
-    // Detailed error tracking.
+    /// The latest error, reported by the TRANSIENT_FAILURE picker.
     last_connection_error: Option<String>,
 
-    // The resolution note from the latest resolver update. It is added to the
-    // status of every TRANSIENT_FAILURE this policy reports.
+    /// The resolution note from the latest resolver update. It is added to the
+    /// status of every TRANSIENT_FAILURE this policy reports.
     resolution_note: Option<String>,
 
     /// The address list from the latest resolver update. `exit_idle`
     /// connects using it, since no subchannels remain after a disconnect.
     addresses: Vec<Address>,
 
-    // Injectable shuffler for deterministic testing.
+    /// Injectable shuffler for deterministic testing.
     shuffler: Arc<ShufflerFn>,
 
-    // Timer state tracks when the last connect attempt was started.
+    /// Timer state tracks when the last connect attempt was started.
     timer: Option<Timer>,
 
-    // Steady state tracking for continuous retries after pass exhaustion.
+    /// Steady state tracking for continuous retries after pass exhaustion.
     // TODO: should steady_state be a "mode" selector enum, e.g.:
     // - FirstPass - holds the timer above
     // - SteadyState - existing info
@@ -230,6 +231,7 @@ impl PickFirstPolicy {
             channel_controller,
         );
         self.subchannels.clear();
+        self.subchannel_states.clear();
     }
 
     fn update_picker(
@@ -1396,7 +1398,10 @@ mod test {
         env.simulate_connection(&["addr1", "addr2"]);
 
         // A resolver error arrives while addr1's attempt is in flight.
-        _ = env.send_resolver_error("dns failure".to_string());
+        assert_eq!(
+            env.send_resolver_error("dns failure".to_string()),
+            Err("dns failure".to_string())
+        );
         env.expect_no_events();
 
         env.fire_timer().await;
@@ -1679,7 +1684,10 @@ mod test {
         env.expect_no_events();
 
         // A resolver error changes nothing the policy reports.
-        _ = env.send_resolver_error("resolver unavailable".to_string());
+        assert_eq!(
+            env.send_resolver_error("resolver unavailable".to_string()),
+            Err("resolver unavailable".to_string())
+        );
         env.expect_no_events();
 
         env.send_resolver_update(create_endpoints(&["addr4"]))

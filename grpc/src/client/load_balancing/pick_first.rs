@@ -160,8 +160,8 @@ impl Debug for PickFirstPolicy {
 struct SubchannelEntry {
     /// The last state reported by the subchannel.
     state: SubchannelState,
-    /// Set when `connect()` was called and the subchannel hasn't reported a
-    /// state since.
+    /// Set when `connect()` was called by the first pass and the subchannel
+    /// hasn't reported a state since.
     connect_requested: bool,
 }
 
@@ -455,7 +455,8 @@ impl PickFirstPolicy {
             .any(|sc| sc.address() == subchannel.address())
     }
 
-    /// Triggers a connection on the subchannel, and starts the 250ms timer.
+    /// Triggers a connection on the subchannel if it last reported IDLE, and
+    /// starts the 250ms timer. A CONNECTING subchannel is waited on instead.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
     fn trigger_subchannel_connection(

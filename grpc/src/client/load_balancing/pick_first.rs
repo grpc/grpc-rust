@@ -1823,78 +1823,6 @@ mod test {
         env.expect_no_events();
     }
 
-    // Tests that when in Transient Failure, receiving a valid resolver update
-    // immediately starts connecting without waiting for exit_idle, while
-    // continuing to report TRANSIENT_FAILURE until a subchannel is READY
-    // (sticky-TF, gRFC A62).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_resolver_update_in_transient_failure_starts_connecting_immediately() {
-        let mut env = new_env();
-
-        // Initial resolution failure sets Transient Failure.
-        let res = env.send_resolver_error("resolver unavailable".to_string());
-        assert_eq!(res.unwrap_err(), "resolver unavailable");
-        env.expect_failing_picker("resolver unavailable");
-        env.expect_request_resolution();
-
-        // A valid resolver update arrives [addr1, addr2]. Subchannels are
-        // created and connection initiates immediately without exit_idle. No
-        // CONNECTING picker is reported.
-        let endpoints = create_endpoints(&["addr1", "addr2"]);
-        env.send_resolver_update(endpoints).unwrap();
-        let scs = env.expect_new_subchannels(&["addr1", "addr2"]);
-        env.expect_connect_to("addr1");
-        env.expect_no_events();
-
-        // The policy leaves TRANSIENT_FAILURE once a subchannel is READY.
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_ready_picker(&scs[0]);
-        env.expect_no_events();
-    }
-
-    // Tests that once reporting TRANSIENT_FAILURE after all addresses fail,
-    // the policy keeps reporting it across resolver updates and new first
-    // passes until a subchannel becomes READY (sticky-TF, gRFC A62).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_sticky_transient_failure_across_resolver_updates() {
-        let mut env = new_env();
-        env.simulate_failed_connection(&["addr1"]);
-        env.expect_failing_picker("connection refused");
-        env.expect_request_resolution();
-
-        // Re-resolution returns [addr1, addr2]. A new pass starts without
-        // reporting CONNECTING. addr1 already failed, so addr2 is attempted.
-        let endpoints = create_endpoints(&["addr1", "addr2"]);
-        env.send_resolver_update(endpoints).unwrap();
-        let sc2 = env.expect_new_subchannel_for("addr2");
-        env.expect_connect_to("addr2");
-        env.expect_no_events();
-        env.send_subchannel_update(&sc2, &SubchannelState::connecting());
-        env.expect_no_events();
-
-        // Another update during the pass also leaves the reported state
-        // unchanged. The new pass starts at addr3.
-        let endpoints = create_endpoints(&["addr3", "addr2"]);
-        env.send_resolver_update(endpoints).unwrap();
-        let sc3 = env.expect_new_subchannel_for("addr3");
-        env.expect_connect_to("addr3");
-        env.expect_no_events();
-
-        // addr2 and then addr3 fail, ending the pass. TRANSIENT_FAILURE is
-        // reported again with the latest error.
-        env.send_subchannel_update(&sc2, &SubchannelState::transient_failure("addr2 failed"));
-        env.expect_no_events();
-        env.send_subchannel_update(&sc3, &SubchannelState::transient_failure("addr3 failed"));
-        env.expect_failing_picker("addr3 failed");
-        env.expect_request_resolution();
-        env.expect_no_events();
-
-        // A READY subchannel ends sticky TRANSIENT_FAILURE.
-        env.send_subchannel_update(&sc3, &SubchannelState::ready());
-        env.expect_ready_picker(&sc3);
-        env.expect_no_events();
-    }
-
     // The first pass ends only when every address has failed during this pass.
     //
     // A later attempt failing while an earlier one is still in flight does not
@@ -1974,6 +1902,78 @@ mod test {
         env.expect_no_events();
     }
 
+    // Tests that when in Transient Failure, receiving a valid resolver update
+    // immediately starts connecting without waiting for exit_idle, while
+    // continuing to report TRANSIENT_FAILURE until a subchannel is READY
+    // (sticky-TF, gRFC A62).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_resolver_update_in_transient_failure_starts_connecting_immediately() {
+        let mut env = new_env();
+
+        // Initial resolution failure sets Transient Failure.
+        let res = env.send_resolver_error("resolver unavailable".to_string());
+        assert_eq!(res.unwrap_err(), "resolver unavailable");
+        env.expect_failing_picker("resolver unavailable");
+        env.expect_request_resolution();
+
+        // A valid resolver update arrives [addr1, addr2]. Subchannels are
+        // created and connection initiates immediately without exit_idle. No
+        // CONNECTING picker is reported.
+        let endpoints = create_endpoints(&["addr1", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let scs = env.expect_new_subchannels(&["addr1", "addr2"]);
+        env.expect_connect_to("addr1");
+        env.expect_no_events();
+
+        // The policy leaves TRANSIENT_FAILURE once a subchannel is READY.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.expect_no_events();
+    }
+
+    // Tests that once reporting TRANSIENT_FAILURE after all addresses fail,
+    // the policy keeps reporting it across resolver updates and new first
+    // passes until a subchannel becomes READY (sticky-TF, gRFC A62).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_sticky_transient_failure_across_resolver_updates() {
+        let mut env = new_env();
+        env.simulate_failed_connection(&["addr1"]);
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+
+        // Re-resolution returns [addr1, addr2]. A new pass starts without
+        // reporting CONNECTING. addr1 already failed, so addr2 is attempted.
+        let endpoints = create_endpoints(&["addr1", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let sc2 = env.expect_new_subchannel_for("addr2");
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
+        env.send_subchannel_update(&sc2, &SubchannelState::connecting());
+        env.expect_no_events();
+
+        // Another update during the pass also leaves the reported state
+        // unchanged. The new pass starts at addr3.
+        let endpoints = create_endpoints(&["addr3", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let sc3 = env.expect_new_subchannel_for("addr3");
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
+
+        // addr2 and then addr3 fail, ending the pass. TRANSIENT_FAILURE is
+        // reported again with the latest error.
+        env.send_subchannel_update(&sc2, &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_no_events();
+        env.send_subchannel_update(&sc3, &SubchannelState::transient_failure("addr3 failed"));
+        env.expect_failing_picker("addr3 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+
+        // A READY subchannel ends sticky TRANSIENT_FAILURE.
+        env.send_subchannel_update(&sc3, &SubchannelState::ready());
+        env.expect_ready_picker(&sc3);
+        env.expect_no_events();
+    }
+
     // Tests that a resolver error while reporting TRANSIENT_FAILURE updates the
     // picker with the resolver error, but keeps using the current subchannels.
     // The returned error makes the resolver retry, so no re-resolution is
@@ -2007,7 +2007,10 @@ mod test {
         env.simulate_connection(&["addr1", "addr2"]);
 
         // A resolver error arrives while addr1's attempt is in flight.
-        _ = env.send_resolver_error("dns failure".to_string());
+        assert_eq!(
+            env.send_resolver_error("dns failure".to_string()),
+            Err("dns failure".to_string())
+        );
         env.expect_no_events();
 
         env.fire_timer().await;
@@ -2265,7 +2268,10 @@ mod test {
         env.expect_no_events();
 
         // A resolver error changes nothing the policy reports.
-        _ = env.send_resolver_error("resolver unavailable".to_string());
+        assert_eq!(
+            env.send_resolver_error("resolver unavailable".to_string()),
+            Err("resolver unavailable".to_string())
+        );
         env.expect_no_events();
 
         env.send_resolver_update(create_endpoints(&["addr4"]))
@@ -2325,6 +2331,26 @@ mod test {
         env.expect_ready_picker(&scs[0]);
 
         env.policy.exit_idle(&mut env.tcc);
+        env.expect_no_events();
+    }
+
+    // Timer work queued behind a READY and then IDLE update is delivered after
+    // the LB has returned to Idle. It must not be treated as a connection
+    // request.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+
+        // Hold the timer's work, as if READY and IDLE were queued before it.
+        env.advance_past_timer().await;
+        let timer_work = env.expect_schedule_work();
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_idle_picker_after_disconnect();
+
+        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 
@@ -2428,27 +2454,6 @@ mod test {
         env.expect_connect_to("addr2");
 
         env.advance_past_timer().await;
-        env.expect_no_events();
-    }
-
-    // Timer work queued behind a READY and then IDLE update is delivered after
-    // the LB has returned to Idle. It must not be treated as a connection
-    // request.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2"]);
-
-        // Hold the timer's work, as if READY and IDLE were queued before it.
-        env.advance_past_timer().await;
-        let timer_work = env.expect_schedule_work();
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_ready_picker(&scs[0]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_request_resolution();
-        env.expect_picker_state(ConnectivityState::Idle);
-
-        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 

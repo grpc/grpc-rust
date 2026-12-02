@@ -22,7 +22,8 @@
  *
  */
 
-//! Cluster load-balancing policy (CDS) and ring-hash config validation.
+//! Cluster load-balancing policy (CDS) and ring-hash / least-request config
+//! validation.
 
 use envoy_types::pb::envoy::config::cluster::v3::cluster::{
     self, ring_hash_lb_config::HashFunction,
@@ -33,9 +34,67 @@ use xds_client::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LbPolicy {
     RoundRobin,
-    LeastRequest,
+    /// Least-request (gRFC A48), carrying the validated choice count.
+    LeastRequest(LeastRequestSettings),
     /// Ring-hash (gRFC A42), carrying the validated ring bounds.
     RingHash(RingHashSettings),
+}
+
+/// Validated gRFC A48 least-request config parsed from `least_request_lb_config`.
+///
+/// The field is private so a `LeastRequestSettings` can only be obtained from
+/// [`LeastRequestSettings::validate`] or [`Default`] — i.e. the choice count is
+/// always within bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeastRequestSettings {
+    choice_count: u32,
+}
+
+/// gRFC A48 `choice_count` bounds. An unset count defaults to the minimum, a
+/// smaller one is rejected and a larger one is clamped to the maximum.
+const LEAST_REQUEST_MIN_CHOICE_COUNT: u32 = 2;
+const LEAST_REQUEST_MAX_CHOICE_COUNT: u32 = 10;
+
+impl Default for LeastRequestSettings {
+    fn default() -> Self {
+        Self {
+            choice_count: LEAST_REQUEST_MIN_CHOICE_COUNT,
+        }
+    }
+}
+
+impl LeastRequestSettings {
+    pub(crate) fn choice_count(&self) -> u32 {
+        self.choice_count
+    }
+
+    /// Validate a Cluster's `lb_config` oneof as `least_request_lb_config`
+    /// (gRFC A48).
+    ///
+    /// An unset `choice_count` takes the default of 2, a value below 2 is
+    /// rejected and a value above 10 is clamped to 10. `active_request_bias`
+    /// and `slow_start_config` only apply to Envoy's weighted algorithm, which
+    /// A48 leaves out, so they are ignored.
+    pub(crate) fn validate(lb_config: Option<cluster::LbConfig>) -> xds_client::Result<Self> {
+        let choice_count = match lb_config {
+            Some(cluster::LbConfig::LeastRequestLbConfig(c)) => c
+                .choice_count
+                .map_or(LEAST_REQUEST_MIN_CHOICE_COUNT, |v| v.value),
+            // No least_request_lb_config → defaults.
+            _ => LEAST_REQUEST_MIN_CHOICE_COUNT,
+        };
+
+        if choice_count < LEAST_REQUEST_MIN_CHOICE_COUNT {
+            return Err(Error::Validation(format!(
+                "least_request choice_count ({choice_count}) is below the minimum of \
+                 {LEAST_REQUEST_MIN_CHOICE_COUNT}"
+            )));
+        }
+
+        Ok(LeastRequestSettings {
+            choice_count: choice_count.min(LEAST_REQUEST_MAX_CHOICE_COUNT),
+        })
+    }
 }
 
 /// Validated gRFC A42 ring-hash sizing parsed from `ring_hash_lb_config`.
@@ -123,7 +182,8 @@ impl RingHashSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use envoy_types::pb::google::protobuf::UInt64Value;
+    use envoy_types::pb::envoy::config::core::v3::RuntimeDouble;
+    use envoy_types::pb::google::protobuf::{UInt32Value, UInt64Value};
 
     fn ring_size(value: u64) -> UInt64Value {
         UInt64Value { value }
@@ -131,6 +191,72 @@ mod tests {
 
     fn lb_config(config: cluster::RingHashLbConfig) -> Option<cluster::LbConfig> {
         Some(cluster::LbConfig::RingHashLbConfig(config))
+    }
+
+    fn least_request_config(choice_count: Option<u32>) -> Option<cluster::LbConfig> {
+        Some(cluster::LbConfig::LeastRequestLbConfig(
+            cluster::LeastRequestLbConfig {
+                choice_count: choice_count.map(|value| UInt32Value { value }),
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn choice_count(config: Option<cluster::LbConfig>) -> u32 {
+        LeastRequestSettings::validate(config)
+            .unwrap()
+            .choice_count()
+    }
+
+    #[test]
+    fn least_request_defaults_to_two_choices() {
+        assert_eq!(choice_count(None), 2);
+        assert_eq!(choice_count(least_request_config(None)), 2);
+        assert_eq!(LeastRequestSettings::default().choice_count(), 2);
+        // A config for another policy is not a least_request_lb_config.
+        assert_eq!(
+            choice_count(lb_config(cluster::RingHashLbConfig::default())),
+            2
+        );
+    }
+
+    #[test]
+    fn least_request_accepts_choice_count_within_bounds() {
+        for count in [2, 5, 10] {
+            assert_eq!(choice_count(least_request_config(Some(count))), count);
+        }
+    }
+
+    #[test]
+    fn least_request_clamps_choice_count_to_ten() {
+        for count in [11, 1000, u32::MAX] {
+            assert_eq!(choice_count(least_request_config(Some(count))), 10);
+        }
+    }
+
+    #[test]
+    fn least_request_rejects_choice_count_below_two() {
+        for count in [0, 1] {
+            let err =
+                LeastRequestSettings::validate(least_request_config(Some(count))).unwrap_err();
+            assert!(err.to_string().contains("below the minimum"), "{err}");
+        }
+    }
+
+    #[test]
+    fn least_request_ignores_weighted_algorithm_fields() {
+        let settings = LeastRequestSettings::validate(Some(
+            cluster::LbConfig::LeastRequestLbConfig(cluster::LeastRequestLbConfig {
+                choice_count: Some(UInt32Value { value: 4 }),
+                active_request_bias: Some(RuntimeDouble {
+                    default_value: 2.0,
+                    runtime_key: String::new(),
+                }),
+                slow_start_config: Some(Default::default()),
+            }),
+        ))
+        .unwrap();
+        assert_eq!(settings.choice_count(), 4);
     }
 
     #[test]

@@ -403,6 +403,7 @@ mod test {
         let resolver_error = String::from("resolver error");
         assert!(env.send_resolver_error(resolver_error.clone()).is_err());
         env.expect_failing_picker(&resolver_error);
+        env.expect_no_events();
     }
 
     // The resolver's resolution note is passed to each child, so it appears in

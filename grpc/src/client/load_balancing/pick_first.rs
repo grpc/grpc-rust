@@ -118,7 +118,7 @@ pub(crate) struct PickFirstPolicy {
 
     // Subchannel information.
     subchannels: Vec<Arc<dyn Subchannel>>,
-    subchannel_states: HashMap<Address, SubchannelState>, // Cached states for all subchannels by address.
+    subchannel_states: HashMap<Address, SubchannelEntry>, // Cached states for all subchannels by address.
     selected: Option<Arc<dyn Subchannel>>,
     frontier_index: usize,
 
@@ -154,6 +154,20 @@ impl Debug for PickFirstPolicy {
             .field("last_connection_error", &self.last_connection_error)
             .field("resolution_note", &self.resolution_note)
             .finish()
+    }
+}
+
+struct SubchannelEntry {
+    /// The last state reported by the subchannel.
+    state: SubchannelState,
+    /// Set when `connect()` was called by the first pass and the subchannel
+    /// hasn't reported a state since.
+    connect_requested: bool,
+}
+
+impl SubchannelEntry {
+    fn is_connecting(&self) -> bool {
+        self.connect_requested || self.state.connectivity_state == ConnectivityState::Connecting
     }
 }
 
@@ -203,15 +217,22 @@ impl PickFirstPolicy {
         let mut ready_subchannel = None;
 
         for addr in new_addresses {
-            let (sc, state) = if let Some(sc) = existing_subchannels.remove(&addr) {
-                let state = self.subchannel_states.get(&addr).unwrap().clone();
-                (sc, state)
+            let (sc, entry) = if let Some(sc) = existing_subchannels.remove(&addr) {
+                let entry = self.subchannel_states.remove(&addr).unwrap();
+                (sc, entry)
             } else {
                 // Get a new subchannel handle from the controller if we don't
                 // have an existing one.  Updates for it are delivered to our
                 // work method via our work scheduler.
-                channel_controller.new_subchannel(&addr, self.work_scheduler.clone())
+                let (sc, state) =
+                    channel_controller.new_subchannel(&addr, self.work_scheduler.clone());
+                let entry = SubchannelEntry {
+                    state,
+                    connect_requested: false,
+                };
+                (sc, entry)
             };
+            let state = &entry.state;
             // A shared subchannel may already be failing. This may result in an
             // error that is not the latest if multiple subchannels are failing,
             // but any of these errors are valid.
@@ -237,7 +258,7 @@ impl PickFirstPolicy {
             }
 
             new_subchannels.push(sc);
-            new_states.insert(addr, state);
+            new_states.insert(addr, entry);
         }
 
         self.subchannels = new_subchannels;
@@ -303,6 +324,9 @@ impl PickFirstPolicy {
     // This clears the selected subchannel.
     fn start_connection_pass(&mut self, channel_controller: &mut dyn ChannelController) {
         self.selected = None;
+        for entry in self.subchannel_states.values_mut() {
+            entry.connect_requested = false;
+        }
 
         // If there is a viable subchannel at the frontier, connect to it and
         // update picker to CONNECTING.
@@ -356,7 +380,7 @@ impl PickFirstPolicy {
             let any_connecting = self.subchannels.iter().any(|sc| {
                 self.subchannel_states
                     .get(&sc.address())
-                    .is_some_and(|s| s.connectivity_state == ConnectivityState::Connecting)
+                    .is_some_and(|e| e.is_connecting())
             });
 
             if !any_connecting {
@@ -374,7 +398,7 @@ impl PickFirstPolicy {
                     let is_idle = self
                         .subchannel_states
                         .get(&sc.address())
-                        .is_some_and(|s| s.connectivity_state == ConnectivityState::Idle);
+                        .is_some_and(|e| e.state.connectivity_state == ConnectivityState::Idle);
                     if is_idle {
                         sc.connect();
                     }
@@ -400,7 +424,7 @@ impl PickFirstPolicy {
             let state = self
                 .subchannel_states
                 .get(&addr)
-                .map(|s| s.connectivity_state)
+                .map(|e| e.state.connectivity_state)
                 .expect("Expected non-None subchannel state");
 
             match state {
@@ -432,7 +456,8 @@ impl PickFirstPolicy {
             .any(|sc| sc.address() == subchannel.address())
     }
 
-    /// Triggers a connection on the subchannel, and starts the 250ms timer.
+    /// Triggers a connection on the subchannel if it last reported IDLE, and
+    /// starts the 250ms timer. A CONNECTING subchannel is waited on instead.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
     ///
@@ -443,14 +468,15 @@ impl PickFirstPolicy {
         sc: Arc<dyn Subchannel>,
         channel_controller: &mut dyn ChannelController,
     ) {
-        self.subchannel_states.insert(
-            sc.address(),
-            SubchannelState {
-                connectivity_state: ConnectivityState::Connecting,
-                last_connection_error: None,
-            },
-        );
-        sc.connect();
+        // Only a subchannel that last reported IDLE is asked to connect. One
+        // that is already CONNECTING is waited on without a new request
+        // (gRFC A61).
+        if let Some(entry) = self.subchannel_states.get_mut(&sc.address())
+            && entry.state.connectivity_state == ConnectivityState::Idle
+        {
+            sc.connect();
+            entry.connect_requested = true;
+        }
 
         // Start happy eyeballs timer unless sc is the last subchannel in the
         // list, replacing any pre-existing timer.
@@ -565,8 +591,13 @@ impl PickFirstPolicy {
         }
 
         // Update the cache for all updates.
-        self.subchannel_states
-            .insert(subchannel.address(), state.clone());
+        self.subchannel_states.insert(
+            subchannel.address(),
+            SubchannelEntry {
+                state: state.clone(),
+                connect_requested: false,
+            },
+        );
 
         match (
             // Does the load balancer have an active subchannel already?
@@ -1962,6 +1993,49 @@ mod test {
         // The new pass's own timer moves it on to addr2.
         env.fire_timer().await;
         env.expect_connect_to("addr2");
+        env.expect_no_events();
+    }
+
+    // If new_subchannel returns a subchannel already in CONNECTING, the first
+    // pass waits on it without calling connect(), and advances when the
+    // Connection Attempt Delay timer fires (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_new_subchannel_initially_connecting() {
+        let mut env = new_env();
+        env.send_resolver_update_with_initial_states(
+            &["addr1", "addr2"],
+            &[("addr1", SubchannelState::connecting())],
+        )
+        .unwrap();
+
+        env.expect_new_subchannels(&["addr1", "addr2"]);
+        env.expect_queuing_picker();
+        env.expect_no_events();
+
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
+    }
+
+    // When a new address list starts a new pass at a subchannel that already
+    // reported CONNECTING, the pass waits on it without asking it to connect
+    // again, and advances when the Connection Attempt Delay timer fires
+    // (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_new_pass_waits_on_connecting_subchannel() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+        env.send_subchannel_update(&scs[0], &SubchannelState::connecting());
+        env.expect_no_events();
+
+        env.send_resolver_update(create_endpoints(&["addr1", "addr3"]))
+            .unwrap();
+        env.expect_new_subchannel_for("addr3");
+        // addr1 is still connecting, so it is not asked to connect again.
+        env.expect_no_events();
+
+        env.fire_timer().await;
+        env.expect_connect_to("addr3");
         env.expect_no_events();
     }
 }

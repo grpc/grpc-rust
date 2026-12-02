@@ -1120,14 +1120,17 @@ fn grpc_make_connector<MC>(
 #[non_exhaustive]
 pub enum LbBackend {
     /// Tower's power-of-two-choices `Balance` over already-connected endpoints.
+    ///
+    /// It picks by power-of-two-choices whatever the cluster's `lb_policy`.
     #[default]
     TowerP2c,
     /// This crate's own balancer, which owns the endpoint connection lifecycle
     /// and so can eject outliers and run pluggable pickers.
     ///
-    /// Still maturing: outlier detection is compiled in but left disabled, and
-    /// only the power-of-two-choices picker is selected, so the two backends
-    /// behave the same today.
+    /// Picks by the cluster's CDS `lb_policy`: power-of-two-choices for
+    /// `ROUND_ROBIN`, and least-request (gRFC A48) for `LEAST_REQUEST`.
+    ///
+    /// Still maturing: outlier detection is compiled in but left disabled.
     XdsLb,
 }
 

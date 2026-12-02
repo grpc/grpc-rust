@@ -222,7 +222,7 @@
 //! | ADS TLS and mTLS credentials | [A65] | Supported |
 //! | TLS endpoint connections | [A29] | Supported |
 //! | xDS config dump via CSDS ([`CsdsService`]) | [A40] | Supported |
-//! | Least-request load balancing | [A48] | Planned |
+//! | Least-request load balancing | [A48] | Supported by [`LbBackend::XdsLb`] |
 //! | Dual-stack endpoints (multiple addresses per endpoint) | [A61] | Planned |
 //!
 //! ## Connecting ahead of traffic
@@ -263,9 +263,12 @@
 //! [`LbBackend::XdsLb`] selects this crate's own balancer instead, which
 //! receives unconnected endpoints plus a connector and so owns the connection
 //! lifecycle — the prerequisite for ejecting outliers and for pluggable
-//! pickers such as ring-hash. It is still maturing: outlier detection is
-//! compiled in but left disabled, and only the P2C picker is selected, so the
-//! two backends behave the same today.
+//! pickers such as ring-hash. Its picker follows each cluster's CDS
+//! `lb_policy`: power-of-two-choices for `ROUND_ROBIN`, and least-request
+//! ([A48]) for `LEAST_REQUEST`, which samples `choice_count` endpoints, 2 by
+//! default. The default backend picks by power-of-two-choices whatever the
+//! policy. `XdsLb` is still maturing: outlier detection is compiled in but
+//! left disabled.
 //!
 //! ```rust,no_run
 //! use tonic_xds::{LbBackend, XdsChannelBuilder, XdsChannelConfig, XdsUri};

@@ -646,28 +646,25 @@ impl LbPolicy for PickFirstPolicy {
     }
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
-        if let Some(data) = data {
-            // If data is set, it should be a subchannel update, or the IDLE
-            // picker's request to leave IDLE.
-            match data.downcast::<SubchannelUpdate>() {
-                Ok(update) => {
-                    self.subchannel_update(update.subchannel, &update.state, channel_controller);
+        match data.map(|data| data.downcast::<SubchannelUpdate>()) {
+            Some(Ok(update)) => {
+                self.subchannel_update(update.subchannel, &update.state, channel_controller);
+            }
+            Some(Err(data)) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
+            // The work may come from a timer of an earlier pass. Act only if the
+            // current timer has expired.
+            Some(Err(data)) if data.is::<TimerExpiredWork>() => {
+                if self.timer.as_ref().is_some_and(|t| t.expired()) {
+                    // Advance frontier and trigger next connection.
+                    if let Some(next_sc) = self.advance_frontier(false) {
+                        self.trigger_subchannel_connection(next_sc, channel_controller);
+                    }
                 }
-                Err(data) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
-                Err(data) => debug_assert!(
-                    false,
-                    "work called with {data:?}; expected a SubchannelUpdate or ExitIdleWork"
-                ),
             }
-            return;
-        }
-        // Work without data comes from a Connection Attempt Delay timer, maybe
-        // one from an earlier pass. Act only if the current timer has expired.
-        if self.timer.as_ref().is_some_and(|t| t.expired()) {
-            // Advance frontier and trigger next connection.
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            other => debug_assert!(
+                false,
+                "work called with {other:?}; expected a SubchannelUpdate, ExitIdleWork or TimerExpiredWork"
+            ),
         }
     }
 
@@ -682,8 +679,9 @@ impl LbPolicy for PickFirstPolicy {
     }
 }
 
-/// Implements the happy eyeballs timer task.  `expired` becomes set when it
-/// fires.  When dropped, the timer is cancelled.
+/// Implements the happy eyeballs timer task.  When it fires, `expired` becomes
+/// set and a `TimerExpiredWork` is scheduled.  When dropped, the timer is
+/// cancelled.
 struct Timer {
     expired: Arc<AtomicBool>,
     handle: BoxedTaskHandle,
@@ -697,7 +695,7 @@ impl Timer {
         let handle = runtime.clone().spawn(Box::pin(async move {
             runtime.sleep(CONNECTION_ATTEMPT_DELAY).await;
             expired_clone.store(true, Ordering::SeqCst);
-            work_scheduler.schedule_work(None);
+            work_scheduler.schedule_work(Some(WorkData::new(TimerExpiredWork)));
         }));
         Self { expired, handle }
     }
@@ -757,6 +755,10 @@ impl Picker for IdlePicker {
 /// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
 #[derive(Debug)]
 struct ExitIdleWork;
+
+/// Work scheduled by a Connection Attempt Delay timer when it fires.
+#[derive(Debug)]
+struct TimerExpiredWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {

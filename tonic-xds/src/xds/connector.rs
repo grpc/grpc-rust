@@ -36,8 +36,9 @@
 //! The same watch is where cluster-level load-balancing config is applied: the
 //! outlier-detection config and the cluster's [`LbPolicy`] are each sent over
 //! their own [`watch`] channel (the load balancer's sweep listens to the
-//! former, its picker reads the latter), and only once the connector built from
-//! the same update has been published, so they never disagree.
+//! former, its picker reads the latter). They are sent only for an update whose
+//! connector was accepted, and just before that connector is published, so a
+//! connector is never visible without the config from its own update.
 //!
 //! Construction is synchronous even though the first connector only exists
 //! once CDS arrives — `connect` awaits publication instead. That lets a load
@@ -185,7 +186,9 @@ async fn publish_connectors<MC, S>(
         );
         match make_connector.make_connector(cluster_config) {
             Ok(connector) => {
-                if tx.send(Some(connector)).is_err() {
+                // The `ClusterConnector` was dropped, so there is nobody left to
+                // apply the update to.
+                if tx.is_closed() {
                     return;
                 }
                 // Skip no-op updates so they don't wake the sweep.
@@ -197,6 +200,9 @@ async fn publish_connectors<MC, S>(
                     changed
                 });
                 lb_policy_tx.send_replace(cluster.lb_policy);
+                // Last, so whoever sees the new connector also sees the config
+                // from the same update.
+                tx.send_replace(Some(connector));
             }
             Err(e) => tracing::warn!(
                 cluster = %cluster_name,
@@ -363,7 +369,7 @@ mod tests {
         let (connector, _stopped) = spawn_connector(watch);
         let live = connector.outlier_detection();
 
-        // The config is sent right after the connector it belongs to, so a
+        // The config is sent right before the connector it belongs to, so a
         // connect that has resolved implies the first update was applied.
         let endpoint = XdsEndpoint::new(EndpointAddress::new("10.0.0.1", 8080));
         connector.connect(&endpoint).await;

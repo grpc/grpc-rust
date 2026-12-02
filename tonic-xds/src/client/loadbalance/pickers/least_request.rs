@@ -55,6 +55,11 @@ where
         if len == 0 {
             return None;
         }
+        // Sampling a lone endpoint any number of times still yields it, so skip
+        // the sampling and the load reads.
+        if len == 1 {
+            return ready.get_index(0).map(|(_, s)| s);
+        }
         let sample = || ready.get_index(fastrand::usize(..len)).map(|(_, s)| s);
 
         let mut best = sample()?;

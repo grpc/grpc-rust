@@ -120,7 +120,7 @@ pub(crate) struct PickFirstPolicy {
     /// The subchannels for the current address list, in connection order. Once
     /// one is selected, only it is kept.
     subchannels: Vec<Arc<dyn Subchannel>>,
-    subchannel_states: HashMap<Address, SubchannelState>, // Cached states for all subchannels by address.
+    subchannel_states: HashMap<Address, SubchannelEntry>, // Cached states for all subchannels by address.
     selected: Option<Arc<dyn Subchannel>>,
     frontier_index: usize,
 
@@ -161,6 +161,20 @@ impl Debug for PickFirstPolicy {
             .field("resolution_note", &self.resolution_note)
             .field("addresses", &self.addresses)
             .finish()
+    }
+}
+
+struct SubchannelEntry {
+    /// The last state reported by the subchannel.
+    state: SubchannelState,
+    /// Set when `connect()` was called by the first pass and the subchannel
+    /// hasn't reported a state since.
+    connect_requested: bool,
+}
+
+impl SubchannelEntry {
+    fn is_connecting(&self) -> bool {
+        self.connect_requested || self.state.connectivity_state == ConnectivityState::Connecting
     }
 }
 
@@ -210,15 +224,22 @@ impl PickFirstPolicy {
         let mut ready_subchannel = None;
 
         for addr in new_addresses {
-            let (sc, state) = if let Some(sc) = existing_subchannels.remove(&addr) {
-                let state = self.subchannel_states.get(&addr).unwrap().clone();
-                (sc, state)
+            let (sc, entry) = if let Some(sc) = existing_subchannels.remove(&addr) {
+                let entry = self.subchannel_states.remove(&addr).unwrap();
+                (sc, entry)
             } else {
                 // Get a new subchannel handle from the controller if we don't
                 // have an existing one.  Updates for it are delivered to our
                 // work method via our work scheduler.
-                channel_controller.new_subchannel(&addr, self.work_scheduler.clone())
+                let (sc, state) =
+                    channel_controller.new_subchannel(&addr, self.work_scheduler.clone());
+                let entry = SubchannelEntry {
+                    state,
+                    connect_requested: false,
+                };
+                (sc, entry)
             };
+            let state = &entry.state;
             // A shared subchannel may already be failing. This may result in an
             // error that is not the latest if multiple subchannels are failing,
             // but any of these errors are valid.
@@ -244,7 +265,7 @@ impl PickFirstPolicy {
             }
 
             new_subchannels.push(sc);
-            new_states.insert(addr, state);
+            new_states.insert(addr, entry);
         }
 
         self.subchannels = new_subchannels;
@@ -312,18 +333,26 @@ impl PickFirstPolicy {
     // This clears the selected subchannel.
     fn start_connection_pass(&mut self, channel_controller: &mut dyn ChannelController) {
         self.selected = None;
+        for entry in self.subchannel_states.values_mut() {
+            entry.connect_requested = false;
+        }
 
         // If there is a viable subchannel at the frontier, connect to it and
         // update picker to CONNECTING.
         if let Some(sc) = self.advance_frontier(true) {
             self.trigger_subchannel_connection(sc, channel_controller);
 
-            // TODO: avoid this update if we are in TF (i.e. sticky TF)?
-            self.update_picker(
-                ConnectivityState::Connecting,
-                Arc::new(QueuingPicker {}),
-                channel_controller,
-            );
+            // Keep reporting TRANSIENT_FAILURE until a subchannel is READY
+            // (sticky TRANSIENT_FAILURE, gRFC A62). The check uses the state
+            // the policy reports, so TRANSIENT_FAILURE stays sticky whatever
+            // caused it, including a resolver error or an empty address list.
+            if self.connectivity_state != ConnectivityState::TransientFailure {
+                self.update_picker(
+                    ConnectivityState::Connecting,
+                    Arc::new(QueuingPicker {}),
+                    channel_controller,
+                );
+            }
         } else {
             // Otherwise all addresses are in transient failure: update picker.
 
@@ -354,9 +383,10 @@ impl PickFirstPolicy {
         if let Some(attempting) = self.subchannels.get(self.frontier_index)
             && attempting.address() == subchannel.address()
             && state.connectivity_state == ConnectivityState::TransientFailure
-            && let Some(next_sc) = self.advance_frontier(false)
         {
-            self.trigger_subchannel_connection(next_sc, channel_controller);
+            // The current attempt failed: move on, cancelling its timer even if
+            // no subchannel is left to attempt (gRFC A61).
+            self.attempt_next(channel_controller);
         }
 
         // Check if First Pass is fully exhausted (frontier exhausted AND zero connecting).
@@ -364,7 +394,7 @@ impl PickFirstPolicy {
             let any_connecting = self.subchannels.iter().any(|sc| {
                 self.subchannel_states
                     .get(&sc.address())
-                    .is_some_and(|s| s.connectivity_state == ConnectivityState::Connecting)
+                    .is_some_and(|e| e.is_connecting())
             });
 
             if !any_connecting {
@@ -382,7 +412,7 @@ impl PickFirstPolicy {
                     let is_idle = self
                         .subchannel_states
                         .get(&sc.address())
-                        .is_some_and(|s| s.connectivity_state == ConnectivityState::Idle);
+                        .is_some_and(|e| e.state.connectivity_state == ConnectivityState::Idle);
                     if is_idle {
                         sc.connect();
                     }
@@ -408,7 +438,7 @@ impl PickFirstPolicy {
             let state = self
                 .subchannel_states
                 .get(&addr)
-                .map(|s| s.connectivity_state)
+                .map(|e| e.state.connectivity_state)
                 .expect("Expected non-None subchannel state");
 
             match state {
@@ -440,28 +470,48 @@ impl PickFirstPolicy {
             .any(|sc| sc.address() == subchannel.address())
     }
 
-    /// Triggers a connection on the subchannel, and starts the 250ms timer.
+    /// Triggers a connection on the subchannel if it last reported IDLE, and
+    /// starts the 250ms timer. A CONNECTING subchannel is waited on instead.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
+    ///
+    /// `sc` must be the subchannel at the frontier. No timer is started if it
+    /// is the last subchannel in the list (gRFC A61).
     fn trigger_subchannel_connection(
         &mut self,
         sc: Arc<dyn Subchannel>,
         channel_controller: &mut dyn ChannelController,
     ) {
-        self.subchannel_states.insert(
-            sc.address(),
-            SubchannelState {
-                connectivity_state: ConnectivityState::Connecting,
-                last_connection_error: None,
-            },
-        );
-        sc.connect();
+        // Only a subchannel that last reported IDLE is asked to connect. One
+        // that is already CONNECTING is waited on without a new request
+        // (gRFC A61).
+        if let Some(entry) = self.subchannel_states.get_mut(&sc.address())
+            && entry.state.connectivity_state == ConnectivityState::Idle
+        {
+            sc.connect();
+            entry.connect_requested = true;
+        }
 
-        // Start happy eyeballs timer; replacing any pre-existing timer.
-        self.timer = Some(Timer::start(
-            self.runtime.clone(),
-            self.work_scheduler.clone(),
-        ));
+        // Start happy eyeballs timer unless sc is the last subchannel in the
+        // list, replacing any pre-existing timer.
+        let is_last = self.frontier_index + 1 >= self.subchannels.len();
+        self.timer = if is_last {
+            None
+        } else {
+            Some(Timer::start(
+                self.runtime.clone(),
+                self.work_scheduler.clone(),
+            ))
+        };
+    }
+
+    /// Moves the pass on from the current attempt: cancels its timer and
+    /// starts an attempt on the next viable subchannel, if any.
+    fn attempt_next(&mut self, channel_controller: &mut dyn ChannelController) {
+        self.timer = None;
+        if let Some(next_sc) = self.advance_frontier(false) {
+            self.trigger_subchannel_connection(next_sc, channel_controller);
+        }
     }
 
     // Converts the update endpoints to an address list.
@@ -559,8 +609,13 @@ impl PickFirstPolicy {
         }
 
         // Update the cache for all updates.
-        self.subchannel_states
-            .insert(subchannel.address(), state.clone());
+        self.subchannel_states.insert(
+            subchannel.address(),
+            SubchannelEntry {
+                state: state.clone(),
+                connect_requested: false,
+            },
+        );
 
         match (
             // Does the load balancer have an active subchannel already?
@@ -682,28 +737,23 @@ impl LbPolicy for PickFirstPolicy {
     }
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
-        if let Some(data) = data {
-            // If data is set, it should be a subchannel update.
-            match data.downcast::<SubchannelUpdate>() {
-                Ok(update) => {
-                    self.subchannel_update(update.subchannel, &update.state, channel_controller);
+        match data.map(|data| data.downcast::<SubchannelUpdate>()) {
+            Some(Ok(update)) => {
+                self.subchannel_update(update.subchannel, &update.state, channel_controller);
+            }
+            Some(Err(data)) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
+            // The work may come from a timer of an earlier pass. Act only if the
+            // current timer has expired.
+            Some(Err(data)) if data.is::<TimerExpiredWork>() => {
+                if self.timer.as_ref().is_some_and(|t| t.expired()) {
+                    // Advance frontier and trigger next connection.
+                    self.attempt_next(channel_controller);
                 }
-                Err(data) => debug_assert!(
-                    false,
-                    "work called with {data:?}; expected a SubchannelUpdate"
-                ),
             }
-            return;
-        }
-        if self.connectivity_state == ConnectivityState::Idle {
-            // TODO: is it safe to assume any call to work() while idle means we
-            // should connect?
-            self.exit_idle(channel_controller);
-        } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
-            // Advance frontier and trigger next connection.
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            other => debug_assert!(
+                false,
+                "work called with {other:?}; expected a SubchannelUpdate, ExitIdleWork or TimerExpiredWork"
+            ),
         }
     }
 
@@ -725,8 +775,9 @@ impl LbPolicy for PickFirstPolicy {
     }
 }
 
-/// Implements the happy eyeballs timer task.  `expired` becomes set when it
-/// fires.  When dropped, the timer is cancelled.
+/// Implements the happy eyeballs timer task.  When it fires, `expired` becomes
+/// set and a `TimerExpiredWork` is scheduled.  When dropped, the timer is
+/// cancelled.
 struct Timer {
     expired: Arc<AtomicBool>,
     handle: BoxedTaskHandle,
@@ -740,7 +791,7 @@ impl Timer {
         let handle = runtime.clone().spawn(Box::pin(async move {
             runtime.sleep(CONNECTION_ATTEMPT_DELAY).await;
             expired_clone.store(true, Ordering::SeqCst);
-            work_scheduler.schedule_work(None);
+            work_scheduler.schedule_work(Some(WorkData::new(TimerExpiredWork)));
         }));
         Self { expired, handle }
     }
@@ -790,11 +841,20 @@ impl IdlePicker {
 impl Picker for IdlePicker {
     fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
-            self.work_scheduler.schedule_work(None);
+            self.work_scheduler
+                .schedule_work(Some(WorkData::new(ExitIdleWork)));
         }
         PickResult::Queue
     }
 }
+
+/// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
+#[derive(Debug)]
+struct ExitIdleWork;
+
+/// Work scheduled by a Connection Attempt Delay timer when it fires.
+#[derive(Debug)]
+struct TimerExpiredWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {
@@ -1590,6 +1650,78 @@ mod test {
         env.expect_no_events();
     }
 
+    // Tests that when in Transient Failure, receiving a valid resolver update
+    // immediately starts connecting without waiting for exit_idle, while
+    // continuing to report TRANSIENT_FAILURE until a subchannel is READY
+    // (sticky-TF, gRFC A62).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_resolver_update_in_transient_failure_starts_connecting_immediately() {
+        let mut env = new_env();
+
+        // Initial resolution failure sets Transient Failure.
+        let res = env.send_resolver_error("resolver unavailable".to_string());
+        assert_eq!(res.unwrap_err(), "resolver unavailable");
+        env.expect_failing_picker("resolver unavailable");
+        env.expect_request_resolution();
+
+        // A valid resolver update arrives [addr1, addr2]. Subchannels are
+        // created and connection initiates immediately without exit_idle. No
+        // CONNECTING picker is reported.
+        let endpoints = create_endpoints(&["addr1", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let scs = env.expect_new_subchannels(&["addr1", "addr2"]);
+        env.expect_connect_to("addr1");
+        env.expect_no_events();
+
+        // The policy leaves TRANSIENT_FAILURE once a subchannel is READY.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.expect_no_events();
+    }
+
+    // Tests that once reporting TRANSIENT_FAILURE after all addresses fail,
+    // the policy keeps reporting it across resolver updates and new first
+    // passes until a subchannel becomes READY (sticky-TF, gRFC A62).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_sticky_transient_failure_across_resolver_updates() {
+        let mut env = new_env();
+        env.simulate_failed_connection(&["addr1"]);
+        env.expect_failing_picker("connection refused");
+        env.expect_request_resolution();
+
+        // Re-resolution returns [addr1, addr2]. A new pass starts without
+        // reporting CONNECTING. addr1 already failed, so addr2 is attempted.
+        let endpoints = create_endpoints(&["addr1", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let sc2 = env.expect_new_subchannel_for("addr2");
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
+        env.send_subchannel_update(&sc2, &SubchannelState::connecting());
+        env.expect_no_events();
+
+        // Another update during the pass also leaves the reported state
+        // unchanged. The new pass starts at addr3.
+        let endpoints = create_endpoints(&["addr3", "addr2"]);
+        env.send_resolver_update(endpoints).unwrap();
+        let sc3 = env.expect_new_subchannel_for("addr3");
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
+
+        // addr2 and then addr3 fail, ending the pass. TRANSIENT_FAILURE is
+        // reported again with the latest error.
+        env.send_subchannel_update(&sc2, &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_no_events();
+        env.send_subchannel_update(&sc3, &SubchannelState::transient_failure("addr3 failed"));
+        env.expect_failing_picker("addr3 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+
+        // A READY subchannel ends sticky TRANSIENT_FAILURE.
+        env.send_subchannel_update(&sc3, &SubchannelState::ready());
+        env.expect_ready_picker(&sc3);
+        env.expect_no_events();
+    }
+
     // Tests that a resolver error while reporting TRANSIENT_FAILURE updates the
     // picker with the resolver error, but keeps using the current subchannels.
     // The returned error makes the resolver retry, so no re-resolution is
@@ -1977,6 +2109,26 @@ mod test {
         env.expect_no_events();
     }
 
+    // Timer work queued behind a READY and then IDLE update is delivered after
+    // the LB has returned to Idle. It must not be treated as a connection
+    // request.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+
+        // Hold the timer's work, as if READY and IDLE were queued before it.
+        env.advance_past_timer().await;
+        let timer_work = env.expect_schedule_work();
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_idle_picker_after_disconnect();
+
+        env.policy.work(timer_work, &mut env.tcc);
+        env.expect_no_events();
+    }
+
     // An earlier connection attempt that succeeds after the timer moved the
     // pass on is selected, and the running timer is cancelled (gRFC A61).
     #[tokio::test(start_paused = true)]
@@ -2027,6 +2179,59 @@ mod test {
         env.expect_no_events();
     }
 
+    // When the current connection attempt fails and no subchannel is left to
+    // attempt, the pass cancels the Connection Attempt Delay timer and waits
+    // for the earlier attempts to finish (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_attempt_failure_with_nothing_left_cancels_timer() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
+
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+
+        // addr3 fails before the pass reaches it, then addr2 fails while addr1
+        // is still connecting.
+        env.send_subchannel_update(&scs[2], &SubchannelState::transient_failure("addr3 failed"));
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_no_events();
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+
+        // addr1 fails, ending the pass.
+        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
+        env.expect_failing_picker("addr1 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
+
+    // With a single address, the only connection attempt is on the last
+    // subchannel, so no timer is started (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_no_timer_for_single_address() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1"]);
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+    }
+
+    // When the pass reaches the last address of a multi-address list, no
+    // timer is started for it (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_no_timer_for_last_address() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1", "addr2"]);
+
+        // addr1's timer moves the pass on to addr2, the last address.
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+    }
+
     // Timer work from an earlier first pass, delivered after a resolver update
     // started a new pass, does not move the new pass on.
     #[tokio::test(start_paused = true)]
@@ -2050,6 +2255,49 @@ mod test {
         // The new pass's own timer moves it on to addr2.
         env.fire_timer().await;
         env.expect_connect_to("addr2");
+        env.expect_no_events();
+    }
+
+    // If new_subchannel returns a subchannel already in CONNECTING, the first
+    // pass waits on it without calling connect(), and advances when the
+    // Connection Attempt Delay timer fires (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_new_subchannel_initially_connecting() {
+        let mut env = new_env();
+        env.send_resolver_update_with_initial_states(
+            &["addr1", "addr2"],
+            &[("addr1", SubchannelState::connecting())],
+        )
+        .unwrap();
+
+        env.expect_new_subchannels(&["addr1", "addr2"]);
+        env.expect_queuing_picker();
+        env.expect_no_events();
+
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
+    }
+
+    // When a new address list starts a new pass at a subchannel that already
+    // reported CONNECTING, the pass waits on it without asking it to connect
+    // again, and advances when the Connection Attempt Delay timer fires
+    // (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_new_pass_waits_on_connecting_subchannel() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+        env.send_subchannel_update(&scs[0], &SubchannelState::connecting());
+        env.expect_no_events();
+
+        env.send_resolver_update(create_endpoints(&["addr1", "addr3"]))
+            .unwrap();
+        env.expect_new_subchannel_for("addr3");
+        // addr1 is still connecting, so it is not asked to connect again.
+        env.expect_no_events();
+
+        env.fire_timer().await;
+        env.expect_connect_to("addr3");
         env.expect_no_events();
     }
 }

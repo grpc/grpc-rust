@@ -56,9 +56,7 @@ where
     fn pick<'a>(&self, req: &Req, ready: &'a IndexMap<EndpointAddress, S>) -> Option<&'a S> {
         let policy = *self.policy.borrow();
         match policy {
-            LbPolicy::LeastRequest(settings) => {
-                LeastRequestPicker::new(settings.choice_count()).pick(req, ready)
-            }
+            LbPolicy::LeastRequest(settings) => LeastRequestPicker::new(settings).pick(req, ready),
             // Ring-hash is rejected at CDS until its picker is wired in here.
             LbPolicy::RoundRobin | LbPolicy::RingHash(_) => P2cPicker.pick(req, ready),
         }

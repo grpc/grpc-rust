@@ -29,19 +29,21 @@ use tower::load::Load;
 
 use crate::client::endpoint::EndpointAddress;
 use crate::client::loadbalance::pickers::ChannelPicker;
+use crate::xds::resource::cluster::LeastRequestSettings;
 
 /// Picks the least-loaded of `choice_count` randomly sampled endpoints.
 ///
 /// Endpoints are sampled with replacement. The first sample is the candidate
 /// and a later one replaces it only if it has strictly fewer active requests,
-/// so ties keep the earlier sample.
+/// so ties keep the earlier sample. The `choice_count` comes from the validated
+/// [`LeastRequestSettings`], which keeps it within gRFC A48's range of 2 to 10.
 pub(crate) struct LeastRequestPicker {
-    choice_count: u32,
+    settings: LeastRequestSettings,
 }
 
 impl LeastRequestPicker {
-    pub(crate) fn new(choice_count: u32) -> Self {
-        Self { choice_count }
+    pub(crate) fn new(settings: LeastRequestSettings) -> Self {
+        Self { settings }
     }
 }
 
@@ -64,7 +66,7 @@ where
 
         let mut best = sample()?;
         let mut best_load = best.load();
-        for _ in 1..self.choice_count {
+        for _ in 1..self.settings.choice_count() {
             let candidate = sample()?;
             let load = candidate.load();
             if load < best_load {
@@ -79,6 +81,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use envoy_types::pb::envoy::config::cluster::v3::cluster;
+    use envoy_types::pb::google::protobuf::UInt32Value;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -106,6 +110,17 @@ mod tests {
         EndpointAddress::new("127.0.0.1", port)
     }
 
+    /// Settings with the given `choice_count`, validated the way CDS does.
+    fn settings(choice_count: u32) -> LeastRequestSettings {
+        let config = cluster::LbConfig::LeastRequestLbConfig(cluster::LeastRequestLbConfig {
+            choice_count: Some(UInt32Value {
+                value: choice_count,
+            }),
+            ..Default::default()
+        });
+        LeastRequestSettings::validate(Some(config)).unwrap()
+    }
+
     /// Two endpoints: one with load 100 and one idle.
     fn busy_and_idle() -> IndexMap<EndpointAddress, MockChannel> {
         let mut ready = IndexMap::new();
@@ -127,7 +142,11 @@ mod tests {
     #[test]
     fn test_pick_empty_returns_none() {
         let ready: IndexMap<EndpointAddress, MockChannel> = IndexMap::new();
-        assert!(LeastRequestPicker::new(2).pick(&(), &ready).is_none());
+        assert!(
+            LeastRequestPicker::new(settings(2))
+                .pick(&(), &ready)
+                .is_none()
+        );
     }
 
     #[test]
@@ -135,7 +154,9 @@ mod tests {
         let mut ready = IndexMap::new();
         ready.insert(addr(8080), MockChannel::new(42));
 
-        let picked = LeastRequestPicker::new(4).pick(&(), &ready).unwrap();
+        let picked = LeastRequestPicker::new(settings(4))
+            .pick(&(), &ready)
+            .unwrap();
         assert_eq!(picked.load(), 42);
     }
 
@@ -144,14 +165,22 @@ mod tests {
         // The busy endpoint is picked only when every sample lands on it:
         // (1/2)^2 of the time. Sampling without replacement (as P2C does) would
         // never pick it.
-        let busy = busy_pick_count(&LeastRequestPicker::new(2), &busy_and_idle(), 10_000);
+        let busy = busy_pick_count(
+            &LeastRequestPicker::new(settings(2)),
+            &busy_and_idle(),
+            10_000,
+        );
         assert!((1_500..3_500).contains(&busy), "busy picked {busy}/10000");
     }
 
     #[test]
     fn test_pick_larger_choice_count_avoids_busy_endpoint() {
         // (1/2)^10 of the time, i.e. about once per 1000 picks.
-        let busy = busy_pick_count(&LeastRequestPicker::new(10), &busy_and_idle(), 1_000);
+        let busy = busy_pick_count(
+            &LeastRequestPicker::new(settings(10)),
+            &busy_and_idle(),
+            1_000,
+        );
         assert!(busy <= 50, "busy picked {busy}/1000");
     }
 
@@ -163,7 +192,7 @@ mod tests {
         }
 
         let mean_load = |choice_count| {
-            let picker = LeastRequestPicker::new(choice_count);
+            let picker = LeastRequestPicker::new(settings(choice_count));
             let total: u64 = (0..2_000)
                 .map(|_| picker.pick(&(), &ready).unwrap().load())
                 .sum();
@@ -181,7 +210,7 @@ mod tests {
             ready.insert(addr(port), MockChannel::new(5));
         }
 
-        let picker = LeastRequestPicker::new(2);
+        let picker = LeastRequestPicker::new(settings(2));
         let seen: HashSet<usize> = (0..1_000)
             .map(|_| {
                 let picked = picker.pick(&(), &ready).unwrap();

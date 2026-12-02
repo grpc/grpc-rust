@@ -35,7 +35,7 @@ use super::outlier_detection::OutlierDetectionConfig;
 use super::security::{ClusterSecurityConfig, parse_transport_socket};
 
 // Re-exported so other modules keep using the `cluster::LbPolicy` path.
-pub(crate) use super::lb_policy::{LbPolicy, RingHashSettings};
+pub(crate) use super::lb_policy::{LbPolicy, LeastRequestSettings, RingHashSettings};
 
 /// Gate for accepting RING_HASH clusters. Flip to `true` once ring-hash is wired
 /// into the client; until then such clusters are NACKed.
@@ -88,7 +88,9 @@ impl Resource for ClusterResource {
 
         let lb_policy = match cluster::LbPolicy::try_from(message.lb_policy) {
             Ok(cluster::LbPolicy::RoundRobin) => LbPolicy::RoundRobin,
-            Ok(cluster::LbPolicy::LeastRequest) => LbPolicy::LeastRequest,
+            Ok(cluster::LbPolicy::LeastRequest) => {
+                LbPolicy::LeastRequest(LeastRequestSettings::validate(message.lb_config)?)
+            }
             Ok(cluster::LbPolicy::RingHash) => {
                 let settings = RingHashSettings::validate(message.lb_config)?;
                 if !RING_HASH_ENABLED {
@@ -239,7 +241,41 @@ mod tests {
             ..Default::default()
         };
         let validated = ClusterResource::validate(cluster).unwrap();
-        assert_eq!(validated.lb_policy, LbPolicy::LeastRequest);
+        assert_eq!(
+            validated.lb_policy,
+            LbPolicy::LeastRequest(LeastRequestSettings::default())
+        );
+    }
+
+    #[test]
+    fn test_least_request_choice_count() {
+        use envoy_types::pb::google::protobuf::UInt32Value;
+
+        // Detailed config validation is covered in `lb_policy`.
+        let least_request = |choice_count| Cluster {
+            name: "lr-cluster".to_string(),
+            lb_policy: cluster::LbPolicy::LeastRequest as i32,
+            lb_config: Some(cluster::LbConfig::LeastRequestLbConfig(
+                cluster::LeastRequestLbConfig {
+                    choice_count: Some(UInt32Value {
+                        value: choice_count,
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+
+        let LbPolicy::LeastRequest(settings) = ClusterResource::validate(least_request(5))
+            .unwrap()
+            .lb_policy
+        else {
+            panic!("expected a least-request policy");
+        };
+        assert_eq!(settings.choice_count(), 5);
+
+        let err = ClusterResource::validate(least_request(1)).unwrap_err();
+        assert!(err.to_string().contains("choice_count"));
     }
 
     #[test]

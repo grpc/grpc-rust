@@ -34,9 +34,10 @@
 //! is kept and a warning is logged.
 //!
 //! The same watch is where cluster-level load-balancing config is applied: the
-//! outlier-detection config is sent over a [`watch`] channel the load
-//! balancer's sweep listens to, and only once the connector built from the same
-//! update has been published, so the two never disagree.
+//! outlier-detection config and the cluster's [`LbPolicy`] are each sent over
+//! their own [`watch`] channel (the load balancer's sweep listens to the
+//! former, its picker reads the latter), and only once the connector built from
+//! the same update has been published, so they never disagree.
 //!
 //! Construction is synchronous even though the first connector only exists
 //! once CDS arrives — `connect` awaits publication instead. That lets a load
@@ -53,6 +54,7 @@ use crate::xds::cache::CacheWatch;
 #[cfg(feature = "_tls-any")]
 use crate::xds::cert_provider::CertProviderRegistry;
 use crate::xds::resource::ClusterResource;
+use crate::xds::resource::cluster::LbPolicy;
 use crate::xds::resource::outlier_detection::OutlierDetectionConfig;
 
 /// A type-erased per-cluster connector, as published by CDS.
@@ -67,6 +69,7 @@ pub(crate) struct ClusterConnector<S> {
     cluster_name: Arc<str>,
     rx: watch::Receiver<Option<SharedConnector<S>>>,
     outlier_detection: watch::Receiver<OutlierDetectionConfig>,
+    lb_policy: watch::Receiver<LbPolicy>,
     _task: AbortOnDrop,
 }
 
@@ -84,11 +87,13 @@ impl<S: Send + 'static> ClusterConnector<S> {
     {
         let (tx, rx) = watch::channel(None);
         let (outlier_tx, outlier_rx) = watch::channel(OutlierDetectionConfig::default());
+        let (lb_policy_tx, lb_policy_rx) = watch::channel(LbPolicy::RoundRobin);
         let task = tokio::spawn(publish_connectors(
             cluster_watch,
             cluster_name.clone(),
             make_connector,
             outlier_tx,
+            lb_policy_tx,
             #[cfg(feature = "_tls-any")]
             registry,
             tx,
@@ -97,6 +102,7 @@ impl<S: Send + 'static> ClusterConnector<S> {
             cluster_name: Arc::from(cluster_name),
             rx,
             outlier_detection: outlier_rx,
+            lb_policy: lb_policy_rx,
             _task: AbortOnDrop(task),
         }
     }
@@ -107,6 +113,12 @@ impl<S: Send + 'static> ClusterConnector<S> {
     /// [`discover_cluster`](crate::xds::cluster_discovery) path ignores it.
     pub(crate) fn outlier_detection(&self) -> watch::Receiver<OutlierDetectionConfig> {
         self.outlier_detection.clone()
+    }
+
+    /// Handle to the cluster's live load-balancing policy, seeded round-robin
+    /// until the first CDS update lands.
+    pub(crate) fn lb_policy(&self) -> watch::Receiver<LbPolicy> {
+        self.lb_policy.clone()
     }
 }
 
@@ -152,12 +164,14 @@ impl<S: Send + 'static> Connector for ClusterConnector<S> {
 }
 
 /// Background task: applies every accepted CDS update by republishing the
-/// connector and the cluster's outlier-detection config.
+/// connector, the cluster's outlier-detection config and its load-balancing
+/// policy.
 async fn publish_connectors<MC, S>(
     mut cluster_watch: CacheWatch<Arc<ClusterResource>>,
     cluster_name: String,
     make_connector: Arc<MC>,
     outlier_tx: watch::Sender<OutlierDetectionConfig>,
+    lb_policy_tx: watch::Sender<LbPolicy>,
     #[cfg(feature = "_tls-any")] registry: Arc<CertProviderRegistry>,
     tx: watch::Sender<Option<SharedConnector<S>>>,
 ) where
@@ -182,6 +196,7 @@ async fn publish_connectors<MC, S>(
                     }
                     changed
                 });
+                lb_policy_tx.send_replace(cluster.lb_policy);
             }
             Err(e) => tracing::warn!(
                 cluster = %cluster_name,
@@ -239,6 +254,12 @@ mod tests {
 
     fn cluster() -> Arc<ClusterResource> {
         cluster_with_outlier_detection(OutlierDetectionConfig::default())
+    }
+
+    fn cluster_with_lb_policy(lb_policy: LbPolicy) -> Arc<ClusterResource> {
+        let mut cluster = (*cluster()).clone();
+        cluster.lb_policy = lb_policy;
+        Arc::new(cluster)
     }
 
     fn cluster_with_outlier_detection(
@@ -399,6 +420,47 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!live.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cds_updates_republish_the_lb_policy() {
+        let least_request = LbPolicy::LeastRequest(Default::default());
+        let (tx, watch) = CacheWatch::channel(Some(cluster_with_lb_policy(least_request)));
+        let (connector, _stopped) = spawn_connector(watch);
+        let live = connector.lb_policy();
+
+        // Round-robin until the first CDS update lands.
+        assert!(eventually(|| *live.borrow() == least_request).await);
+
+        tx.send(cluster());
+        assert!(eventually(|| *live.borrow() == LbPolicy::RoundRobin).await);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_cds_update_keeps_the_previous_lb_policy() {
+        let (tx, watch) = CacheWatch::channel(Some(cluster()));
+        let make = Arc::new(ScriptedMakeConnector::default());
+        let connector = spawn_with(watch, make.clone());
+        let live = connector.lb_policy();
+        let endpoint = XdsEndpoint::new(EndpointAddress::new("10.0.0.1", 8080));
+        connector.connect(&endpoint).await;
+
+        let least_request = LbPolicy::LeastRequest(Default::default());
+        make.fail.store(true, Ordering::SeqCst);
+        tx.send(cluster_with_lb_policy(least_request));
+        assert!(eventually(|| make.calls.load(Ordering::SeqCst) == 2).await);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *live.borrow(),
+            LbPolicy::RoundRobin,
+            "a rejected update must not change the policy"
+        );
+
+        make.fail.store(false, Ordering::SeqCst);
+        tx.send(cluster_with_lb_policy(least_request));
+        assert!(eventually(|| *live.borrow() == least_request).await);
     }
 
     #[tokio::test]

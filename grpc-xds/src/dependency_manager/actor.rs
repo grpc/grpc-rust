@@ -488,26 +488,9 @@ mod tests {
             }
         }
 
-        /// Flushes any pending subscription change into the actor, and returns
-        /// what it published.
-        fn sync_subscriptions(&mut self) -> Vec<XdsConfigUpdate> {
-            self.batch_with_subscriptions([])
-        }
-
-        /// Flushes a subscription change that must publish a snapshot.
-        fn sync_config(&mut self) -> Arc<XdsConfig> {
-            match <[_; 1]>::try_from(self.sync_subscriptions()) {
-                Ok([Ok(config)]) => config,
-                updates => panic!("expected one snapshot, got {updates:?}"),
-            }
-        }
-
         /// Handles `events` alongside any pending subscription change in one
         /// batch, and returns what it published.
-        fn batch_with_subscriptions(
-            &mut self,
-            events: impl IntoIterator<Item = WatchEvent>,
-        ) -> Vec<XdsConfigUpdate> {
+        fn batch(&mut self, events: impl IntoIterator<Item = WatchEvent>) -> Vec<XdsConfigUpdate> {
             let events: Vec<_> = events.into_iter().collect();
             let roots_changed = self
                 .actor
@@ -515,12 +498,6 @@ mod tests {
             if !events.is_empty() || roots_changed {
                 self.actor.handle_batch(events);
             }
-            self.updates.try_iter().collect()
-        }
-
-        /// Handles `events` as one batch, and returns what it published.
-        fn batch(&mut self, events: impl IntoIterator<Item = WatchEvent>) -> Vec<XdsConfigUpdate> {
-            self.actor.handle_batch(events);
             self.updates.try_iter().collect()
         }
 
@@ -881,7 +858,7 @@ mod tests {
         let mut harness = Harness::resolved(&["a"]);
 
         let sub = harness.subscriber.subscribe_to_cluster("dyn");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert_eq!(harness.watched_clusters(), ["a", "dyn"]);
 
         assert!(harness.batch([cds_eds("dyn")]).is_empty());
@@ -892,7 +869,7 @@ mod tests {
         assert!(config.clusters.values().all(Result::is_ok));
 
         drop(sub);
-        let config = harness.sync_config();
+        let config = harness.config([]);
         assert_eq!(cluster_names(&config), ["a"]);
         assert_eq!(harness.watched_clusters(), ["a"]);
         assert_eq!(harness.watched_endpoints(), ["a-eds"]);
@@ -905,21 +882,21 @@ mod tests {
         // Subscribing and unsubscribing while the route still references "b"
         // does not change the root cluster set and must not re-publish.
         let sub_b = harness.subscriber.subscribe_to_cluster("b");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         drop(sub_b);
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
 
         // Holding a subscription to "a" is initially a no-op, then keeps "a"
         // alive when the route drops it (gRFC A31 cluster draining).
         let sub_a = harness.subscriber.subscribe_to_cluster("a");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
 
         let config = harness.config([rds("routes", &["b"])]);
         assert_eq!(cluster_names(&config), ["a", "b"]);
         assert_eq!(harness.watched_clusters(), ["a", "b"]);
 
         drop(sub_a);
-        let config = harness.sync_config();
+        let config = harness.config([]);
         assert_eq!(cluster_names(&config), ["b"]);
         assert_eq!(harness.watched_clusters(), ["b"]);
         assert_eq!(harness.watched_endpoints(), ["b-eds"]);
@@ -933,18 +910,18 @@ mod tests {
         let sub1 = harness.subscriber.subscribe_to_cluster("dyn");
         let sub2 = harness.subscriber.subscribe_to_cluster("dyn");
         let sub3 = sub1.clone();
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert!(harness.batch([cds_eds("dyn")]).is_empty());
         let config = harness.config([eds("dyn-eds")]);
         assert_eq!(cluster_names(&config), ["dyn"]);
 
         drop(sub1);
         drop(sub2);
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert_eq!(harness.watched_clusters(), ["dyn"]);
 
         drop(sub3);
-        let config = harness.sync_config();
+        let config = harness.config([]);
         assert!(config.clusters.is_empty());
         assert!(harness.watched_clusters().is_empty());
         assert!(harness.watched_endpoints().is_empty());
@@ -956,7 +933,7 @@ mod tests {
         harness.config([lds_inline(route_config("inline", &[]))]);
 
         let sub = harness.subscriber.subscribe_to_cluster("agg");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert_eq!(harness.watched_clusters(), ["agg"]);
 
         let aggregate = ClusterDiscovery::Aggregate {
@@ -975,7 +952,7 @@ mod tests {
         assert_eq!(cluster_names(&config), ["agg", "leaf-1", "leaf-2"]);
 
         drop(sub);
-        let config = harness.sync_config();
+        let config = harness.config([]);
         assert!(config.clusters.is_empty());
         assert!(harness.watched_clusters().is_empty());
         assert!(harness.watched_endpoints().is_empty());
@@ -986,7 +963,7 @@ mod tests {
         let mut harness = Harness::resolved(&["a"]);
 
         let _sub = harness.subscriber.subscribe_to_cluster("missing");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert_eq!(harness.watched_clusters(), ["a", "missing"]);
 
         let failure = ClusterGraphEvent::Cluster("missing".to_owned(), does_not_exist());
@@ -1003,7 +980,7 @@ mod tests {
     fn subscription_before_listener_resolves_is_watched_once_ready() {
         let mut harness = Harness::new();
         let _sub = harness.subscriber.subscribe_to_cluster("dyn");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert!(harness.watched_clusters().is_empty());
 
         // Once LDS provides an inline route with no route clusters, the queued
@@ -1025,7 +1002,7 @@ mod tests {
         let mut harness = Harness::resolved(&["a"]);
 
         let slow_sub = harness.subscriber.subscribe_to_cluster("slow");
-        assert!(harness.sync_subscriptions().is_empty());
+        assert!(harness.batch([]).is_empty());
         assert_eq!(harness.watched_clusters(), ["a", "slow"]);
 
         // Route switches to "b" and "b" resolves, but "slow" is still pending.
@@ -1035,7 +1012,7 @@ mod tests {
 
         // Dropping the pending subscription drops its watch and unblocks "b".
         drop(slow_sub);
-        let config = harness.sync_config();
+        let config = harness.config([]);
         assert_eq!(cluster_names(&config), ["b"]);
         assert_eq!(harness.watched_clusters(), ["b"]);
     }
@@ -1047,11 +1024,7 @@ mod tests {
         // Initial LDS naming RDS "routes" arrives in the same batch as a
         // dynamic subscription before `route_config` watch exists.
         let sub_1 = harness.subscriber.subscribe_to_cluster("dyn-1");
-        assert!(
-            harness
-                .batch_with_subscriptions([lds_rds("routes")])
-                .is_empty()
-        );
+        assert!(harness.batch([lds_rds("routes")]).is_empty());
         assert_eq!(harness.route_config_watch(), Some("routes"));
 
         assert!(harness.batch([rds("routes", &["a"])]).is_empty());
@@ -1064,11 +1037,7 @@ mod tests {
         // together with a second subscription change also reconciles cleanly.
         let _sub_2 = harness.subscriber.subscribe_to_cluster("dyn-2");
         drop(sub_1);
-        assert!(
-            harness
-                .batch_with_subscriptions([lds_rds("routes-2")])
-                .is_empty()
-        );
+        assert!(harness.batch([lds_rds("routes-2")]).is_empty());
         assert_eq!(harness.route_config_watch(), Some("routes-2"));
 
         assert!(harness.batch([rds("routes-2", &["a"])]).is_empty());
@@ -1094,7 +1063,7 @@ mod tests {
         // "leaf-1" is already reachable through "agg", but subscribing to it
         // changes the roots, so the same clusters are published again.
         let _sub_leaf = harness.subscriber.subscribe_to_cluster("leaf-1");
-        let config = harness.sync_config();
+        let config = harness.config([]);
         assert_eq!(cluster_names(&config), ["agg", "leaf-1", "leaf-2"]);
 
         let shrunk = ClusterDiscovery::Aggregate {

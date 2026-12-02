@@ -154,10 +154,10 @@ impl fmt::Debug for ClusterSubscriber {
 /// subscription; the cluster stays watched only while the selected virtual
 /// host's routes or an aggregate cluster still reference it.
 ///
-/// Keep a handle for as long as the cluster is needed, rather than
-/// subscribing again on each update: the dependency manager may publish
-/// whenever a cluster gains its first handle or loses its last, so
-/// resubscribing on every update could keep it publishing forever.
+/// When replacing a handle for the same cluster (for example, when installing
+/// a new config selector), subscribe before dropping the old handle. If the
+/// manager observes a gap with no handles, it may publish an extra snapshot.
+/// Repeating that on every update can cause a publish loop.
 ///
 /// [`XdsDependencyManager`]: super::XdsDependencyManager
 #[derive(Clone)]

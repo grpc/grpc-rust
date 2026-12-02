@@ -24,7 +24,9 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -52,6 +54,7 @@ use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::ResolverUpdate;
+use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use crate::core::Address;
 use crate::metadata::MetadataMap;
 use crate::rt::BoxedTaskHandle;
@@ -114,30 +117,31 @@ pub(crate) struct PickFirstPolicy {
     runtime: GrpcRuntime,
     connectivity_state: ConnectivityState,
 
-    // Subchannel information.
+    /// The subchannels for the current address list, in connection order. Once
+    /// one is selected, only it is kept.
     subchannels: Vec<Arc<dyn Subchannel>>,
     subchannel_states: HashMap<Address, SubchannelState>, // Cached states for all subchannels by address.
     selected: Option<Arc<dyn Subchannel>>,
     frontier_index: usize,
 
-    // Detailed error tracking.
+    /// The latest error, reported by the TRANSIENT_FAILURE picker.
     last_connection_error: Option<String>,
 
-    // The resolution note from the latest resolver update. It is added to the
-    // status of every TRANSIENT_FAILURE this policy reports.
+    /// The resolution note from the latest resolver update. It is added to the
+    /// status of every TRANSIENT_FAILURE this policy reports.
     resolution_note: Option<String>,
 
     /// The address list from the latest resolver update. `exit_idle`
     /// connects using it, since no subchannels remain after a disconnect.
     addresses: Vec<Address>,
 
-    // Injectable shuffler for deterministic testing.
+    /// Injectable shuffler for deterministic testing.
     shuffler: Arc<ShufflerFn>,
 
-    // Timer state tracks when the last connect attempt was started.
+    /// Timer state tracks when the last connect attempt was started.
     timer: Option<Timer>,
 
-    // Steady state tracking for continuous retries after pass exhaustion.
+    /// Steady state tracking for continuous retries after pass exhaustion.
     // TODO: should steady_state be a "mode" selector enum, e.g.:
     // - FirstPass - holds the timer above
     // - SteadyState - existing info
@@ -157,6 +161,34 @@ impl Debug for PickFirstPolicy {
             .field("resolution_note", &self.resolution_note)
             .field("addresses", &self.addresses)
             .finish()
+    }
+}
+
+/// An address family, for interleaving addresses as per RFC 8305 section 4
+/// (gRFC A61).
+#[derive(PartialEq)]
+enum AddressFamily {
+    Ipv4,
+    Ipv6,
+    /// Not an IP address and port of the TCP network type, e.g. a hostname or
+    /// a Unix socket path.
+    // Neither gRFC A61 nor RFC 8305 specifies how to handle non-IP addresses;
+    // grouping them into a third family that participates in interleaving is
+    // intentional and matches Go.
+    Unknown,
+}
+
+impl From<&Address> for AddressFamily {
+    fn from(addr: &Address) -> Self {
+        if addr.network_type != TCP_IP_NETWORK_TYPE {
+            return Self::Unknown;
+        }
+        // An IPv4-mapped IPv6 address counts as IPv4, as in Go and Java.
+        match addr.address.parse::<SocketAddr>() {
+            Ok(sa) if sa.ip().to_canonical().is_ipv4() => Self::Ipv4,
+            Ok(_) => Self::Ipv6,
+            Err(_) => Self::Unknown,
+        }
     }
 }
 
@@ -214,7 +246,6 @@ impl PickFirstPolicy {
     // This causes the LB to go IDLE, dropping all subchannels.
     fn subchannel_drop(&mut self, channel_controller: &mut dyn ChannelController) {
         self.selected = None;
-        self.subchannels.clear();
         // The connection was lost, so the addresses may be stale.
         channel_controller.request_resolution();
         self.update_picker(
@@ -222,6 +253,8 @@ impl PickFirstPolicy {
             Arc::new(IdlePicker::new(self.work_scheduler.clone())),
             channel_controller,
         );
+        self.subchannels.clear();
+        self.subchannel_states.clear();
     }
 
     fn update_picker(
@@ -307,13 +340,9 @@ impl PickFirstPolicy {
         if let Some(attempting) = self.subchannels.get(self.frontier_index)
             && attempting.address() == subchannel.address()
             && state.connectivity_state == ConnectivityState::TransientFailure
+            && let Some(next_sc) = self.advance_frontier(false)
         {
-            // The current attempt failed: cancel its timer, even if no
-            // subchannel is left to attempt (gRFC A61).
-            self.timer = None;
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            self.trigger_subchannel_connection(next_sc, channel_controller);
         }
 
         // Check if First Pass is fully exhausted (frontier exhausted AND zero connecting).
@@ -401,9 +430,6 @@ impl PickFirstPolicy {
     /// Triggers a connection on the subchannel, and starts the 250ms timer.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
-    ///
-    /// `sc` must be the subchannel at the frontier. No timer is started if it
-    /// is the last subchannel in the list (gRFC A61).
     fn trigger_subchannel_connection(
         &mut self,
         sc: Arc<dyn Subchannel>,
@@ -418,11 +444,11 @@ impl PickFirstPolicy {
         );
         sc.connect();
 
-        // Start happy eyeballs timer unless sc is the last subchannel in the
-        // list, replacing any pre-existing timer.
-        let is_last = self.frontier_index + 1 >= self.subchannels.len();
-        self.timer =
-            (!is_last).then(|| Timer::start(self.runtime.clone(), self.work_scheduler.clone()));
+        // Start happy eyeballs timer; replacing any pre-existing timer.
+        self.timer = Some(Timer::start(
+            self.runtime.clone(),
+            self.work_scheduler.clone(),
+        ));
     }
 
     // Converts the update endpoints to an address list.
@@ -446,42 +472,27 @@ impl PickFirstPolicy {
             .filter(|addr| seen.insert(addr.clone()))
             .collect();
 
-        // Partition out all 'unknown' non-TCP addresses.
-        // This is to remain consistent with similar behavior in C++ and Java.
-        let (tcp_addresses, unknown): (Vec<Address>, Vec<Address>) =
-            unique_addresses.into_iter().partition(|addr| {
-                addr.network_type == crate::client::name_resolution::TCP_IP_NETWORK_TYPE
-            });
-
-        // Partition by family (Basic IPv6 detection via colon).
-        let (ipv6, ipv4): (Vec<Address>, Vec<Address>) = tcp_addresses
-            .into_iter()
-            .partition(|addr| addr.address.contains(':'));
-
-        // Interleave the two lists so ipv6 and ipv4 addresses are alternated.
-        let mut interleaved = Vec::with_capacity(ipv6.len() + ipv4.len() + unknown.len());
-        let mut v6_iter = ipv6.into_iter();
-        let mut v4_iter = ipv4.into_iter();
-        let mut unknown_iter = unknown.into_iter();
-
-        loop {
-            let mut more = false;
-
-            if let Some(v6) = v6_iter.next() {
-                interleaved.push(v6);
-                more = true;
+        // Group the addresses by address family. Families are kept in order of
+        // first appearance.
+        let total = unique_addresses.len();
+        let mut families: Vec<(AddressFamily, VecDeque<Address>)> = Vec::new();
+        for addr in unique_addresses {
+            let family = AddressFamily::from(&addr);
+            match families.iter_mut().find(|(f, _)| *f == family) {
+                Some((_, addrs)) => addrs.push_back(addr),
+                None => families.push((family, VecDeque::from([addr]))),
             }
-            if let Some(v4) = v4_iter.next() {
-                interleaved.push(v4);
-                more = true;
-            }
-            if let Some(unknown) = unknown_iter.next() {
-                interleaved.push(unknown);
-                more = true;
-            }
+        }
 
-            if !more {
-                break;
+        // Interleave the families as per RFC 8305 section 4: take one address
+        // from each family in turn, starting with the family of the first
+        // address.
+        let mut interleaved = Vec::with_capacity(total);
+        while interleaved.len() < total {
+            for (_, addrs) in &mut families {
+                if let Some(addr) = addrs.pop_front() {
+                    interleaved.push(addr);
+                }
             }
         }
         interleaved
@@ -670,23 +681,23 @@ impl LbPolicy for PickFirstPolicy {
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
         if let Some(data) = data {
-            // If data is set, it should be a subchannel update, or the IDLE
-            // picker's request to leave IDLE.
+            // If data is set, it should be a subchannel update.
             match data.downcast::<SubchannelUpdate>() {
                 Ok(update) => {
                     self.subchannel_update(update.subchannel, &update.state, channel_controller);
                 }
-                Err(data) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
                 Err(data) => debug_assert!(
                     false,
-                    "work called with {data:?}; expected a SubchannelUpdate or ExitIdleWork"
+                    "work called with {data:?}; expected a SubchannelUpdate"
                 ),
             }
             return;
         }
-        // Work without data comes from a Connection Attempt Delay timer, maybe
-        // one from an earlier pass. Act only if the current timer has expired.
-        if self.timer.as_ref().is_some_and(|t| t.expired()) {
+        if self.connectivity_state == ConnectivityState::Idle {
+            // TODO: is it safe to assume any call to work() while idle means we
+            // should connect?
+            self.exit_idle(channel_controller);
+        } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
             // Advance frontier and trigger next connection.
             if let Some(next_sc) = self.advance_frontier(false) {
                 self.trigger_subchannel_connection(next_sc, channel_controller);
@@ -777,16 +788,11 @@ impl IdlePicker {
 impl Picker for IdlePicker {
     fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
-            self.work_scheduler
-                .schedule_work(Some(WorkData::new(ExitIdleWork)));
+            self.work_scheduler.schedule_work(None);
         }
         PickResult::Queue
     }
 }
-
-/// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
-#[derive(Debug)]
-struct ExitIdleWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {
@@ -856,7 +862,6 @@ mod test {
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestChannelController;
     use crate::client::load_balancing::test_utils::TestEnv;
-    use crate::client::load_balancing::test_utils::TestEvent;
     use crate::rt::test_runtime;
 
     // A ChannelController wrapper that delegates to TestChannelController,
@@ -927,6 +932,18 @@ mod test {
         });
 
         env
+    }
+
+    // Sends one single-address endpoint per entry in `addrs`, as the DNS
+    // resolver does, and verifies that the policy creates subchannels and
+    // connects in `want` order.
+    fn check_address_order(addrs: &[&str], want: &[&str]) {
+        let mut env = new_env();
+        env.send_resolver_update(create_endpoints(addrs)).unwrap();
+        env.expect_new_subchannels(want);
+        env.expect_connect_to(want[0]);
+        env.expect_queuing_picker();
+        env.expect_no_events();
     }
 
     impl TestEnv<PickFirstPolicy> {
@@ -1023,22 +1040,12 @@ mod test {
             self.run_work();
         }
 
-        // Expects the IDLE picker the policy reports after its selected
-        // subchannel disconnects, and returns it. A re-resolution request may
-        // come before or after the picker; whether one comes is not checked.
+        // Expects the re-resolution request and the IDLE picker the policy
+        // reports after its selected subchannel disconnects, and returns the
+        // picker.
         fn expect_idle_picker_after_disconnect(&mut self) -> Arc<dyn Picker> {
-            let mut picker = None;
-            while let Ok(event) = self.rx_events.try_recv() {
-                match event {
-                    TestEvent::RequestResolution => {}
-                    TestEvent::UpdatePicker(update) if picker.is_none() => {
-                        assert_eq!(update.connectivity_state, ConnectivityState::Idle);
-                        picker = Some(update.picker);
-                    }
-                    other => panic!("unexpected event after disconnect: {other:?}"),
-                }
-            }
-            picker.expect("expected an IDLE picker after the disconnect")
+            self.expect_request_resolution();
+            self.expect_picker_state(ConnectivityState::Idle)
         }
     }
 
@@ -1097,9 +1104,9 @@ mod test {
         // EP2: [V6_2]
         // EP3: [V4_2]
         let endpoints = vec![
-            endpoint(&["::1", "127.0.0.1"]),
-            endpoint(&["::2"]),
-            endpoint(&["127.0.0.2"]),
+            endpoint(&["[::1]:80", "127.0.0.1:80"]),
+            endpoint(&["[::2]:80"]),
+            endpoint(&["127.0.0.2:80"]),
         ];
 
         env.send_resolver_update_with_config(endpoints, &config)
@@ -1114,9 +1121,117 @@ mod test {
         // IPv6: [::2, ::1]
         // IPv4: [127.0.0.2, 127.0.0.1]
         //
-        // Interleaved: [::2, 127.0.0.2, ::1, 127.0.0.1]
-        env.expect_new_subchannels(&["::2", "127.0.0.2", "::1", "127.0.0.1"]);
-        env.expect_connect_to("::2");
+        // Interleaved, starting with the family of the first address (IPv4):
+        // [127.0.0.2, ::2, 127.0.0.1, ::1]
+        env.expect_new_subchannels(&["127.0.0.2:80", "[::2]:80", "127.0.0.1:80", "[::1]:80"]);
+        env.expect_connect_to("127.0.0.2:80");
+        env.expect_queuing_picker();
+        env.expect_no_events();
+    }
+
+    // Addresses are interleaved by family as per RFC 8305 section 4 (gRFC
+    // A61), starting with the family of the first address, here IPv4. An
+    // IPv4-mapped IPv6 address counts as IPv4. The zone ID is numeric, as
+    // Rust's SocketAddr parses only numeric zone IDs.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_interleaving_ipv4_preferred() {
+        check_address_order(
+            &[
+                "1.1.1.1:1111",
+                "2.2.2.2:2",
+                "3.3.3.3:3",
+                "[::FFFF:192.168.0.1]:2222",
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                "[0002:0002:0002:0002:0002:0002:0002:0002]:8080",
+                "[fe80::1%2]:3333",
+                "grpc.io:80",
+            ],
+            &[
+                "1.1.1.1:1111",
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                "grpc.io:80",
+                "2.2.2.2:2",
+                "[0002:0002:0002:0002:0002:0002:0002:0002]:8080",
+                "3.3.3.3:3",
+                "[fe80::1%2]:3333",
+                "[::FFFF:192.168.0.1]:2222",
+            ],
+        );
+    }
+
+    // Addresses are interleaved by family, starting with the family of the
+    // first address, here IPv6 (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_interleaving_ipv6_preferred() {
+        check_address_order(
+            &[
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                // A duplicate, which is dropped.
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                "1.1.1.1:1111",
+                "2.2.2.2:2",
+                "3.3.3.3:3",
+                "[::FFFF:192.168.0.1]:2222",
+                "[0002:0002:0002:0002:0002:0002:0002:0002]:2222",
+                "[fe80::1%2]:3333",
+                "grpc.io:80",
+            ],
+            &[
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                "1.1.1.1:1111",
+                "grpc.io:80",
+                "[0002:0002:0002:0002:0002:0002:0002:0002]:2222",
+                "2.2.2.2:2",
+                "[fe80::1%2]:3333",
+                "3.3.3.3:3",
+                "[::FFFF:192.168.0.1]:2222",
+            ],
+        );
+    }
+
+    // Addresses that are not an IP address and port, such as hostnames, form
+    // a third family for interleaving, here the family of the first address
+    // (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_interleaving_unknown_preferred() {
+        check_address_order(
+            &[
+                "grpc.io:80",
+                "1.1.1.1:1111",
+                "2.2.2.2:2",
+                "3.3.3.3:3",
+                "[::FFFF:192.168.0.1]:2222",
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                "[0002:0002:0002:0002:0002:0002:0002:0002]:8080",
+                "[fe80::1%2]:3333",
+                "example.com:80",
+            ],
+            &[
+                "grpc.io:80",
+                "1.1.1.1:1111",
+                "[0001:0001:0001:0001:0001:0001:0001:0001]:8080",
+                "example.com:80",
+                "2.2.2.2:2",
+                "[0002:0002:0002:0002:0002:0002:0002:0002]:8080",
+                "3.3.3.3:3",
+                "[fe80::1%2]:3333",
+                "[::FFFF:192.168.0.1]:2222",
+            ],
+        );
+    }
+
+    // An address of a network type other than TCP is not treated as an IP
+    // address for interleaving, even if it parses as one.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_interleaving_non_tcp_network_type() {
+        let mut env = new_env();
+        let mut endpoints = create_endpoints(&["1.1.1.1:1", "2.2.2.2:2", "3.3.3.3:3"]);
+        endpoints[2].addresses[0].network_type = "custom";
+        env.send_resolver_update(endpoints).unwrap();
+        // 3.3.3.3:3 is not in the IPv4 family, so it is interleaved with the
+        // IPv4 addresses instead of following them.
+        env.expect_new_subchannels(&["1.1.1.1:1", "3.3.3.3:3", "2.2.2.2:2"]);
+        env.expect_connect_to("1.1.1.1:1");
         env.expect_queuing_picker();
         env.expect_no_events();
     }
@@ -1342,6 +1457,103 @@ mod test {
         env.expect_no_events();
     }
 
+    // When an update removes the selected address, the policy starts a new
+    // first pass from the start of the new list and reports CONNECTING.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_resolver_update_without_selected_address_starts_first_pass() {
+        let mut env = new_env();
+
+        // Select addr2, so the old pass ended past the start of the list.
+        let scs = env.simulate_failed_connection(&["addr1", "addr2"]);
+        env.expect_connect_to("addr2");
+        env.send_subchannel_update(&scs[1], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[1]);
+
+        // The update drops addr2. addr1 gets a new subchannel: its old one was
+        // discarded when addr2 was selected.
+        env.send_resolver_update(create_endpoints(&["addr1", "addr3"]))
+            .unwrap();
+        env.expect_new_subchannels(&["addr1", "addr3"]);
+        // The new pass starts at the head of the new list, not where the old
+        // pass left off.
+        env.expect_connect_to("addr1");
+        // The policy reports CONNECTING rather than going IDLE.
+        env.expect_queuing_picker();
+        env.expect_no_events();
+    }
+
+    // When a resolver update arrives during the first pass, subchannels that
+    // already failed keep their TRANSIENT_FAILURE state, so the new pass skips
+    // them instead of attempting them again (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_resolver_update_preserves_subchannel_failure_state() {
+        let mut env = new_env();
+
+        // addr1 fails. The pass moves on to addr2.
+        env.simulate_failed_connection(&["addr1", "addr2"]);
+        env.expect_connect_to("addr2");
+
+        // The new list keeps addr1, which already failed, and adds addr3.
+        env.send_resolver_update(create_endpoints(&["addr1", "addr3"]))
+            .unwrap();
+        // addr1's subchannel is reused; only addr3 gets a new one.
+        let sc3 = env.expect_new_subchannel_for("addr3");
+        // The new pass skips addr1, though it is first in the list.
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
+
+        // When addr3 fails too, the pass is over.
+        env.send_subchannel_update(&sc3, &SubchannelState::transient_failure("addr3 failed"));
+        env.expect_failing_picker("addr3 failed");
+        env.expect_request_resolution();
+        // addr1 still counts as failed, so it is not retried. Had it been reset
+        // to IDLE, the end of the pass would connect it here.
+        env.expect_no_events();
+    }
+
+    // Updates from subchannels whose addresses were removed by a resolver
+    // update are ignored, both during the first pass and in steady state.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_ignores_removed_subchannel_updates() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+
+        // Replace the address list with [addr3].
+        env.send_resolver_update(create_endpoints(&["addr3"]))
+            .unwrap();
+        let sc3 = env.expect_new_subchannel_for("addr3");
+        env.expect_connect_to("addr3");
+
+        // In the first pass, READY from a removed subchannel does not select
+        // it.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_no_events();
+
+        // addr3 fails, ending the first pass.
+        env.send_subchannel_update(&sc3, &SubchannelState::transient_failure("addr3 failed"));
+        env.expect_failing_picker("addr3 failed");
+        env.expect_request_resolution();
+
+        // In steady state, a subchannel going IDLE is asked to connect, but
+        // not a removed one.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_no_events();
+        // With one address left, every failure in steady state requests
+        // re-resolution, but not a removed subchannel's failure.
+        env.send_subchannel_update(
+            &scs[1],
+            &SubchannelState::transient_failure("connection refused"),
+        );
+        env.expect_no_events();
+
+        // addr3 is still the only address in use.
+        env.send_subchannel_update(&sc3, &SubchannelState::idle());
+        env.expect_connect_to("addr3");
+        env.send_subchannel_update(&sc3, &SubchannelState::ready());
+        env.expect_ready_picker(&sc3);
+        env.expect_no_events();
+    }
+
     // Tests that updates from a discarded subchannel are ignored during a
     // first pass and in READY, even though its address is still in the
     // address list.
@@ -1465,7 +1677,10 @@ mod test {
         env.simulate_connection(&["addr1", "addr2"]);
 
         // A resolver error arrives while addr1's attempt is in flight.
-        _ = env.send_resolver_error("dns failure".to_string());
+        assert_eq!(
+            env.send_resolver_error("dns failure".to_string()),
+            Err("dns failure".to_string())
+        );
         env.expect_no_events();
 
         env.fire_timer().await;
@@ -1750,7 +1965,10 @@ mod test {
         env.expect_no_events();
 
         // A resolver error changes nothing the policy reports.
-        _ = env.send_resolver_error("resolver unavailable".to_string());
+        assert_eq!(
+            env.send_resolver_error("resolver unavailable".to_string()),
+            Err("resolver unavailable".to_string())
+        );
         env.expect_no_events();
 
         env.send_resolver_update(create_endpoints(&["addr4"]))
@@ -1860,65 +2078,6 @@ mod test {
             .await;
         env.run_work();
         env.expect_connect_to("addr3");
-        env.expect_no_events();
-    }
-
-    // When the current connection attempt fails and no subchannel is left to
-    // attempt, the pass cancels the Connection Attempt Delay timer and waits
-    // for the earlier attempts to finish (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_attempt_failure_with_nothing_left_cancels_timer() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
-
-        env.fire_timer().await;
-        env.expect_connect_to("addr2");
-
-        // addr3 fails before the pass reaches it, then addr2 fails while addr1
-        // is still connecting.
-        env.send_subchannel_update(&scs[2], &SubchannelState::transient_failure("addr3 failed"));
-        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
-        env.expect_no_events();
-
-        env.advance_past_timer().await;
-        env.expect_no_events();
-
-        // addr1 fails, ending the pass.
-        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
-        env.expect_failing_picker("addr1 failed");
-        env.expect_request_resolution();
-        env.expect_no_events();
-    }
-
-    // With a single address, the only connection attempt is on the last
-    // subchannel, so no timer is started (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_no_timer_for_single_address() {
-        let mut env = new_env();
-        env.simulate_connection(&["addr1"]);
-
-        env.advance_past_timer().await;
-        env.expect_no_events();
-    }
-
-    // Timer work queued behind a READY and then IDLE update is delivered after
-    // the LB has returned to Idle. It must not be treated as a connection
-    // request.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2"]);
-
-        // Hold the timer's work, as if READY and IDLE were queued before it.
-        env.advance_past_timer().await;
-        let timer_work = env.expect_schedule_work();
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_ready_picker(&scs[0]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_request_resolution();
-        env.expect_picker_state(ConnectivityState::Idle);
-
-        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 

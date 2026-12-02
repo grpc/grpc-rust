@@ -310,7 +310,9 @@ impl PickFirstPolicy {
             self.trigger_subchannel_connection(sc, channel_controller);
 
             // Keep reporting TRANSIENT_FAILURE until a subchannel is READY
-            // (sticky TRANSIENT_FAILURE, gRFC A62).
+            // (sticky TRANSIENT_FAILURE, gRFC A62). The check uses the state
+            // the policy reports, so TRANSIENT_FAILURE stays sticky whatever
+            // caused it, including a resolver error or an empty address list.
             if self.connectivity_state != ConnectivityState::TransientFailure {
                 self.update_picker(
                     ConnectivityState::Connecting,

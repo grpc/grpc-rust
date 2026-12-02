@@ -2416,6 +2416,21 @@ mod test {
         env.expect_no_events();
     }
 
+    // When the pass reaches the last address of a multi-address list, no
+    // timer is started for it (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_no_timer_for_last_address() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1", "addr2"]);
+
+        // addr1's timer moves the pass on to addr2, the last address.
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+    }
+
     // Timer work queued behind a READY and then IDLE update is delivered after
     // the LB has returned to Idle. It must not be treated as a connection
     // request.

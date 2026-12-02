@@ -345,9 +345,10 @@ impl PickFirstPolicy {
         if let Some(attempting) = self.subchannels.get(self.frontier_index)
             && attempting.address() == subchannel.address()
             && state.connectivity_state == ConnectivityState::TransientFailure
-            && let Some(next_sc) = self.advance_frontier(false)
         {
-            self.trigger_subchannel_connection(next_sc, channel_controller);
+            // The current attempt failed: move on, cancelling its timer even if
+            // no subchannel is left to attempt (gRFC A61).
+            self.attempt_next(channel_controller);
         }
 
         // Check if First Pass is fully exhausted (frontier exhausted AND zero connecting).
@@ -434,6 +435,9 @@ impl PickFirstPolicy {
     /// Triggers a connection on the subchannel, and starts the 250ms timer.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
+    ///
+    /// `sc` must be the subchannel at the frontier. No timer is started if it
+    /// is the last subchannel in the list (gRFC A61).
     fn trigger_subchannel_connection(
         &mut self,
         sc: Arc<dyn Subchannel>,
@@ -448,11 +452,26 @@ impl PickFirstPolicy {
         );
         sc.connect();
 
-        // Start happy eyeballs timer; replacing any pre-existing timer.
-        self.timer = Some(Timer::start(
-            self.runtime.clone(),
-            self.work_scheduler.clone(),
-        ));
+        // Start happy eyeballs timer unless sc is the last subchannel in the
+        // list, replacing any pre-existing timer.
+        let is_last = self.frontier_index + 1 >= self.subchannels.len();
+        self.timer = if is_last {
+            None
+        } else {
+            Some(Timer::start(
+                self.runtime.clone(),
+                self.work_scheduler.clone(),
+            ))
+        };
+    }
+
+    /// Moves the pass on from the current attempt: cancels its timer and
+    /// starts an attempt on the next viable subchannel, if any.
+    fn attempt_next(&mut self, channel_controller: &mut dyn ChannelController) {
+        self.timer = None;
+        if let Some(next_sc) = self.advance_frontier(false) {
+            self.trigger_subchannel_connection(next_sc, channel_controller);
+        }
     }
 
     // Converts the update endpoints to an address list.
@@ -665,9 +684,7 @@ impl LbPolicy for PickFirstPolicy {
             self.exit_idle(channel_controller);
         } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
             // Advance frontier and trigger next connection.
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            self.attempt_next(channel_controller);
         }
     }
 
@@ -1866,6 +1883,59 @@ mod test {
             .await;
         env.run_work();
         env.expect_connect_to("addr3");
+        env.expect_no_events();
+    }
+
+    // When the current connection attempt fails and no subchannel is left to
+    // attempt, the pass cancels the Connection Attempt Delay timer and waits
+    // for the earlier attempts to finish (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_attempt_failure_with_nothing_left_cancels_timer() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
+
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+
+        // addr3 fails before the pass reaches it, then addr2 fails while addr1
+        // is still connecting.
+        env.send_subchannel_update(&scs[2], &SubchannelState::transient_failure("addr3 failed"));
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_no_events();
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+
+        // addr1 fails, ending the pass.
+        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
+        env.expect_failing_picker("addr1 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+    }
+
+    // With a single address, the only connection attempt is on the last
+    // subchannel, so no timer is started (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_no_timer_for_single_address() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1"]);
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+    }
+
+    // When the pass reaches the last address of a multi-address list, no
+    // timer is started for it (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_no_timer_for_last_address() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1", "addr2"]);
+
+        // addr1's timer moves the pass on to addr2, the last address.
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
+
+        env.advance_past_timer().await;
         env.expect_no_events();
     }
 

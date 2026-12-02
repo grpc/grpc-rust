@@ -87,6 +87,10 @@ impl Connection {
             settings.max_header_list_size(val);
         }
 
+        if let Some(val) = endpoint.http2_initial_max_send_streams {
+            settings.initial_max_send_streams(val);
+        }
+
         if let Some(val) = endpoint.http2_max_concurrent_reset_streams {
             settings.max_concurrent_reset_streams(val);
         }

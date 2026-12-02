@@ -346,12 +346,9 @@ impl PickFirstPolicy {
             && attempting.address() == subchannel.address()
             && state.connectivity_state == ConnectivityState::TransientFailure
         {
-            // The current attempt failed: cancel its timer, even if no
-            // subchannel is left to attempt (gRFC A61).
-            self.timer = None;
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            // The current attempt failed: move on, cancelling its timer even if
+            // no subchannel is left to attempt (gRFC A61).
+            self.attempt_next(channel_controller);
         }
 
         // Check if First Pass is fully exhausted (frontier exhausted AND zero connecting).
@@ -466,6 +463,15 @@ impl PickFirstPolicy {
                 self.work_scheduler.clone(),
             ))
         };
+    }
+
+    /// Moves the pass on from the current attempt: cancels its timer and
+    /// starts an attempt on the next viable subchannel, if any.
+    fn attempt_next(&mut self, channel_controller: &mut dyn ChannelController) {
+        self.timer = None;
+        if let Some(next_sc) = self.advance_frontier(false) {
+            self.trigger_subchannel_connection(next_sc, channel_controller);
+        }
     }
 
     // Converts the update endpoints to an address list.
@@ -678,9 +684,7 @@ impl LbPolicy for PickFirstPolicy {
             self.exit_idle(channel_controller);
         } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
             // Advance frontier and trigger next connection.
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            self.attempt_next(channel_controller);
         }
     }
 
@@ -1915,6 +1919,21 @@ mod test {
     async fn test_pick_first_no_timer_for_single_address() {
         let mut env = new_env();
         env.simulate_connection(&["addr1"]);
+
+        env.advance_past_timer().await;
+        env.expect_no_events();
+    }
+
+    // When the pass reaches the last address of a multi-address list, no
+    // timer is started for it (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_no_timer_for_last_address() {
+        let mut env = new_env();
+        env.simulate_connection(&["addr1", "addr2"]);
+
+        // addr1's timer moves the pass on to addr2, the last address.
+        env.fire_timer().await;
+        env.expect_connect_to("addr2");
 
         env.advance_past_timer().await;
         env.expect_no_events();

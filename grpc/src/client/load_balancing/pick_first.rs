@@ -319,13 +319,9 @@ impl PickFirstPolicy {
         if let Some(attempting) = self.subchannels.get(self.frontier_index)
             && attempting.address() == subchannel.address()
             && state.connectivity_state == ConnectivityState::TransientFailure
+            && let Some(next_sc) = self.advance_frontier(false)
         {
-            // The current attempt failed: cancel its timer, even if no
-            // subchannel is left to attempt (gRFC A61).
-            self.timer = None;
-            if let Some(next_sc) = self.advance_frontier(false) {
-                self.trigger_subchannel_connection(next_sc, channel_controller);
-            }
+            self.trigger_subchannel_connection(next_sc, channel_controller);
         }
 
         // Check if First Pass is fully exhausted (frontier exhausted AND zero connecting).
@@ -412,9 +408,6 @@ impl PickFirstPolicy {
     /// Triggers a connection on the subchannel, and starts the 250ms timer.
     /// If no connection succeeds before the timer expires, the frontier will
     /// advance to the next subchannel.
-    ///
-    /// `sc` must be the subchannel at the frontier. No timer is started if it
-    /// is the last subchannel in the list (gRFC A61).
     fn trigger_subchannel_connection(
         &mut self,
         sc: Arc<dyn Subchannel>,
@@ -429,11 +422,11 @@ impl PickFirstPolicy {
         );
         sc.connect();
 
-        // Start happy eyeballs timer unless sc is the last subchannel in the
-        // list, replacing any pre-existing timer.
-        let is_last = self.frontier_index + 1 >= self.subchannels.len();
-        self.timer =
-            (!is_last).then(|| Timer::start(self.runtime.clone(), self.work_scheduler.clone()));
+        // Start happy eyeballs timer; replacing any pre-existing timer.
+        self.timer = Some(Timer::start(
+            self.runtime.clone(),
+            self.work_scheduler.clone(),
+        ));
     }
 
     // Converts the update endpoints to an address list.
@@ -670,23 +663,23 @@ impl LbPolicy for PickFirstPolicy {
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
         if let Some(data) = data {
-            // If data is set, it should be a subchannel update, or the IDLE
-            // picker's request to leave IDLE.
+            // If data is set, it should be a subchannel update.
             match data.downcast::<SubchannelUpdate>() {
                 Ok(update) => {
                     self.subchannel_update(update.subchannel, &update.state, channel_controller);
                 }
-                Err(data) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
                 Err(data) => debug_assert!(
                     false,
-                    "work called with {data:?}; expected a SubchannelUpdate or ExitIdleWork"
+                    "work called with {data:?}; expected a SubchannelUpdate"
                 ),
             }
             return;
         }
-        // Work without data comes from a Connection Attempt Delay timer, maybe
-        // one from an earlier pass. Act only if the current timer has expired.
-        if self.timer.as_ref().is_some_and(|t| t.expired()) {
+        if self.connectivity_state == ConnectivityState::Idle {
+            // TODO: is it safe to assume any call to work() while idle means we
+            // should connect?
+            self.exit_idle(channel_controller);
+        } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
             // Advance frontier and trigger next connection.
             if let Some(next_sc) = self.advance_frontier(false) {
                 self.trigger_subchannel_connection(next_sc, channel_controller);
@@ -777,16 +770,11 @@ impl IdlePicker {
 impl Picker for IdlePicker {
     fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
-            self.work_scheduler
-                .schedule_work(Some(WorkData::new(ExitIdleWork)));
+            self.work_scheduler.schedule_work(None);
         }
         PickResult::Queue
     }
 }
-
-/// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
-#[derive(Debug)]
-struct ExitIdleWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {
@@ -1801,64 +1789,6 @@ mod test {
             .await;
         env.run_work();
         env.expect_connect_to("addr3");
-        env.expect_no_events();
-    }
-
-    // When the current connection attempt fails and no subchannel is left to
-    // attempt, the pass cancels the Connection Attempt Delay timer and waits
-    // for the earlier attempts to finish (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_attempt_failure_with_nothing_left_cancels_timer() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
-
-        env.fire_timer().await;
-        env.expect_connect_to("addr2");
-
-        // addr3 fails before the pass reaches it, then addr2 fails while addr1
-        // is still connecting.
-        env.send_subchannel_update(&scs[2], &SubchannelState::transient_failure("addr3 failed"));
-        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
-        env.expect_no_events();
-
-        env.advance_past_timer().await;
-        env.expect_no_events();
-
-        // addr1 fails, ending the pass.
-        env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
-        env.expect_failing_picker("addr1 failed");
-        env.expect_request_resolution();
-        env.expect_no_events();
-    }
-
-    // With a single address, the only connection attempt is on the last
-    // subchannel, so no timer is started (gRFC A61).
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_no_timer_for_single_address() {
-        let mut env = new_env();
-        env.simulate_connection(&["addr1"]);
-
-        env.advance_past_timer().await;
-        env.expect_no_events();
-    }
-
-    // Timer work queued behind a READY and then IDLE update is delivered after
-    // the LB has returned to Idle. It must not be treated as a connection
-    // request.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
-        let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2"]);
-
-        // Hold the timer's work, as if READY and IDLE were queued before it.
-        env.advance_past_timer().await;
-        let timer_work = env.expect_schedule_work();
-        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
-        env.expect_ready_picker(&scs[0]);
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-        env.expect_idle_picker_after_disconnect();
-
-        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 

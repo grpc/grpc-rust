@@ -696,26 +696,23 @@ impl LbPolicy for PickFirstPolicy {
     }
 
     fn work(&mut self, data: Option<WorkData>, channel_controller: &mut dyn ChannelController) {
-        if let Some(data) = data {
-            // If data is set, it should be a subchannel update.
-            match data.downcast::<SubchannelUpdate>() {
-                Ok(update) => {
-                    self.subchannel_update(update.subchannel, &update.state, channel_controller);
-                }
-                Err(data) => debug_assert!(
-                    false,
-                    "work called with {data:?}; expected a SubchannelUpdate"
-                ),
+        match data.map(|data| data.downcast::<SubchannelUpdate>()) {
+            Some(Ok(update)) => {
+                self.subchannel_update(update.subchannel, &update.state, channel_controller);
             }
-            return;
-        }
-        if self.connectivity_state == ConnectivityState::Idle {
-            // TODO: is it safe to assume any call to work() while idle means we
-            // should connect?
-            self.exit_idle(channel_controller);
-        } else if self.timer.as_ref().is_some_and(|t| t.expired()) {
-            // Advance frontier and trigger next connection.
-            self.attempt_next(channel_controller);
+            Some(Err(data)) if data.is::<ExitIdleWork>() => self.exit_idle(channel_controller),
+            // The work may come from a timer of an earlier pass. Act only if the
+            // current timer has expired.
+            Some(Err(data)) if data.is::<TimerExpiredWork>() => {
+                if self.timer.as_ref().is_some_and(|t| t.expired()) {
+                    // Advance frontier and trigger next connection.
+                    self.attempt_next(channel_controller);
+                }
+            }
+            other => debug_assert!(
+                false,
+                "work called with {other:?}; expected a SubchannelUpdate, ExitIdleWork or TimerExpiredWork"
+            ),
         }
     }
 
@@ -730,8 +727,9 @@ impl LbPolicy for PickFirstPolicy {
     }
 }
 
-/// Implements the happy eyeballs timer task.  `expired` becomes set when it
-/// fires.  When dropped, the timer is cancelled.
+/// Implements the happy eyeballs timer task.  When it fires, `expired` becomes
+/// set and a `TimerExpiredWork` is scheduled.  When dropped, the timer is
+/// cancelled.
 struct Timer {
     expired: Arc<AtomicBool>,
     handle: BoxedTaskHandle,
@@ -745,7 +743,7 @@ impl Timer {
         let handle = runtime.clone().spawn(Box::pin(async move {
             runtime.sleep(CONNECTION_ATTEMPT_DELAY).await;
             expired_clone.store(true, Ordering::SeqCst);
-            work_scheduler.schedule_work(None);
+            work_scheduler.schedule_work(Some(WorkData::new(TimerExpiredWork)));
         }));
         Self { expired, handle }
     }
@@ -795,11 +793,20 @@ impl IdlePicker {
 impl Picker for IdlePicker {
     fn pick(&self, _: PickOptions<'_>) -> PickResult {
         if !self.triggered_work.swap(true, Ordering::Relaxed) {
-            self.work_scheduler.schedule_work(None);
+            self.work_scheduler
+                .schedule_work(Some(WorkData::new(ExitIdleWork)));
         }
         PickResult::Queue
     }
 }
+
+/// Work scheduled by the IDLE picker, asking the policy to leave IDLE.
+#[derive(Debug)]
+struct ExitIdleWork;
+
+/// Work scheduled by a Connection Attempt Delay timer when it fires.
+#[derive(Debug)]
+struct TimerExpiredWork;
 
 fn build_shuffler() -> Arc<ShufflerFn> {
     Arc::new(|endpoints| {
@@ -1864,6 +1871,26 @@ mod test {
         env.expect_ready_picker(&scs[0]);
 
         env.policy.exit_idle(&mut env.tcc);
+        env.expect_no_events();
+    }
+
+    // Timer work queued behind a READY and then IDLE update is delivered after
+    // the LB has returned to Idle. It must not be treated as a connection
+    // request.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_stale_timer_work_ignored_in_idle() {
+        let mut env = new_env();
+        let scs = env.simulate_connection(&["addr1", "addr2"]);
+
+        // Hold the timer's work, as if READY and IDLE were queued before it.
+        env.advance_past_timer().await;
+        let timer_work = env.expect_schedule_work();
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_ready_picker(&scs[0]);
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_idle_picker_after_disconnect();
+
+        env.policy.work(timer_work, &mut env.tcc);
         env.expect_no_events();
     }
 

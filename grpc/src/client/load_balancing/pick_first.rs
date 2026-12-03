@@ -249,19 +249,9 @@ impl PickFirstPolicy {
                 self.last_connection_error = Some(err.clone());
             }
 
-            // Track the best candidate for immediate activation:
-            // 1. Priority: The currently selected subchannel if still READY.
-            // 2. Fallback: The first generic READY subchannel encountered.
-            if state.connectivity_state == ConnectivityState::Ready {
-                if self.subchannel_is_selected(&sc) {
-                    // Sticky channel wins immediately and overrides any
-                    // fallback candidates.
-                    ready_subchannel = Some(sc.clone());
-                } else if ready_subchannel.is_none() {
-                    // Capture fallback candidate, but does not overwrite if a
-                    //sticky channel was already found.
-                    ready_subchannel = Some(sc.clone());
-                }
+            // The first READY subchannel is returned, for immediate activation.
+            if state.connectivity_state == ConnectivityState::Ready && ready_subchannel.is_none() {
+                ready_subchannel = Some(sc.clone());
             }
 
             new_subchannels.push(sc);
@@ -313,10 +303,6 @@ impl PickFirstPolicy {
         subchannel: Arc<dyn Subchannel>,
         channel_controller: &mut dyn ChannelController,
     ) {
-        if self.subchannel_is_selected(&subchannel) {
-            // Already selected; skip activation.
-            return;
-        }
         self.selected = Some(subchannel.clone());
         self.subchannels = vec![subchannel.clone()]; // Keep only the winner.
         self.steady_state = None; // Reset mode to First Pass.
@@ -700,6 +686,17 @@ impl LbPolicy for PickFirstPolicy {
                 // (see pick_first in gRPC's load-balancing doc). 'exit_idle()'
                 // connects using this list.
                 if idle_after_disconnect {
+                    return Ok(());
+                }
+
+                // A selected subchannel that is still listed stays selected,
+                // with no subchannels for the other addresses. The list is
+                // kept for exit_idle.
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|sel| new_addresses.contains(&sel.address()))
+                {
                     return Ok(());
                 }
 
@@ -1158,12 +1155,8 @@ mod test {
         let endpoints_new = create_endpoints(&["addr2", "addr1", "addr3"]);
         env.send_resolver_update(endpoints_new).unwrap();
 
-        // Should create new subchannels for addr2 (was cleared by cleanup) and
-        // addr3 (was not in previous list).
-        env.expect_new_subchannels(&["addr2", "addr3"]);
-
-        // Should NOT have any more events (no Connect, no UpdatePicker),
-        // because it stuck to the original selected subchannel.
+        // No new subchannels, connection attempts or picker updates: the policy
+        // stays on the selected subchannel.
         env.expect_no_events();
 
         // addr1 is still selected: only the selected subchannel going IDLE

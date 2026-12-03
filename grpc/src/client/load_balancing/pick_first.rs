@@ -1974,6 +1974,16 @@ mod test {
         env.expect_failing_picker("addr2 again");
         env.expect_request_resolution();
         env.expect_no_events();
+
+        // With the pass over, each subchannel that finishes its backoff is
+        // asked to connect again, unlike addr2's IDLE during the pass.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_connect_to("addr1");
+        env.send_subchannel_update(&scs[1], &SubchannelState::idle());
+        env.expect_connect_to("addr2");
+        env.send_subchannel_update(&scs[2], &SubchannelState::idle());
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
     }
 
     // If new_subchannel returns a subchannel that is already READY, the policy
@@ -2016,6 +2026,12 @@ mod test {
         env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
         env.expect_failing_picker("addr2 failed");
         env.expect_request_resolution();
+        env.expect_no_events();
+
+        // With the pass over, addr1, which the pass skipped, is asked to
+        // connect once it finishes its backoff.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_connect_to("addr1");
         env.expect_no_events();
     }
 

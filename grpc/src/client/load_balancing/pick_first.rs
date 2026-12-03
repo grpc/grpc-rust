@@ -1793,6 +1793,30 @@ mod test {
         env.expect_no_events();
     }
 
+    // Tests that a failure from a discarded subchannel does not end the
+    // attempt to connect to its address in a new pass.
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_ignores_stale_subchannel_failure_during_pass() {
+        let mut env = new_env();
+        // Selecting addr1 discards the addr2 subchannel.
+        let old = env.simulate_successful_connection(&["addr1", "addr2"]);
+
+        // A list without addr1 starts a new pass with a new addr2 subchannel.
+        env.send_resolver_update(create_endpoints(&["addr2", "addr3"]))
+            .unwrap();
+        env.expect_new_subchannels(&["addr2", "addr3"]);
+        env.expect_connect_to("addr2");
+        env.expect_queuing_picker();
+
+        // A late failure from the discarded addr2 subchannel does not move the
+        // pass on to addr3.
+        env.send_subchannel_update(
+            &old[1],
+            &SubchannelState::transient_failure("connection refused"),
+        );
+        env.expect_no_events();
+    }
+
     // If a resolver error is received while the LB is in the process of
     // connecting to addresses, it should not abort the connection attempt or
     // clear the existing addresses, as long as there are still valid addresses

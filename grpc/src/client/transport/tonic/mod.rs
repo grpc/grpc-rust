@@ -494,7 +494,7 @@ impl Transport for TransportBuilder {
             }
         }));
         let authority = &security_info.authority.host_port_string();
-        // Follows grpc-go: only TLS connections use the "https" :scheme.
+        // Only TLS connections use the "https" :scheme.
         let scheme = if handshake_ouput.security_info.security_protocol() == "tls" {
             "https"
         } else {

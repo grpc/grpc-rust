@@ -29,7 +29,7 @@ use std::sync::Once;
 
 use rustls::HandshakeKind;
 use rustls::ServerConfig;
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::PrivateKeyDer;
 use tempfile::NamedTempFile;
@@ -72,7 +72,7 @@ async fn connect_endpoint(addr: SocketAddr) -> BoxEndpoint {
 
 fn init_provider() {
     INIT.call_once(|| {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -401,7 +401,7 @@ async fn check_client_resumption_disabled(
     // Server setup: Support resumption
     let certs = load_certs("server.pem");
     let key = load_private_key("server.key");
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&versions)
         .expect("invalid versions")

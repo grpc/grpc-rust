@@ -569,6 +569,7 @@ mod tests {
             routes: clusters
                 .iter()
                 .map(|c| RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![],

@@ -1128,7 +1128,8 @@ pub enum LbBackend {
     /// and so can eject outliers and run pluggable pickers.
     ///
     /// Picks by the cluster's CDS `lb_policy`: power-of-two-choices for
-    /// `ROUND_ROBIN`, and least-request (gRFC A48) for `LEAST_REQUEST`.
+    /// `ROUND_ROBIN`, least-request (gRFC A48) for `LEAST_REQUEST`, and
+    /// header-based ring hash (gRFC A42) for `RING_HASH`.
     ///
     /// Still maturing: outlier detection is compiled in but left disabled.
     XdsLb,
@@ -1662,6 +1663,7 @@ mod tests {
                 name: "default".to_string(),
                 domains: vec!["*".to_string()],
                 routes: vec![RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix(String::new()),
                         headers: vec![],

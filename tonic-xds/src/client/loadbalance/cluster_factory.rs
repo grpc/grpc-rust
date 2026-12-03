@@ -34,15 +34,14 @@
 
 use std::sync::Arc;
 
+use http::Request;
 use tower::{BoxError, Service, load::Load};
 
 use crate::client::cluster::{ClusterChannel, ClusterChannelFactory, ConnectSignal};
 use crate::client::endpoint::MakeConnector;
 use crate::client::loadbalance::adapter::ClusterChannelAdapter;
-use crate::client::loadbalance::channel_state::ReadyChannel;
 use crate::client::loadbalance::loadbalancer::LoadBalancer;
 use crate::client::loadbalance::outcome::{OutcomeClassifier, OutcomeSource};
-use crate::client::loadbalance::pickers::ChannelPicker;
 use crate::client::loadbalance::pickers::lb_policy::LbPolicyPicker;
 use crate::xds::cache::ClusterWatches;
 #[cfg(feature = "_tls-any")]
@@ -83,23 +82,20 @@ impl<MC> XdsLbClusterChannelFactory<MC> {
     }
 }
 
-impl<MC, Req> ClusterChannelFactory<Req, <MC::Service as Service<Req>>::Response>
-    for XdsLbClusterChannelFactory<MC>
+impl<MC, B, Resp> ClusterChannelFactory<Request<B>, Resp> for XdsLbClusterChannelFactory<MC>
 where
     MC: MakeConnector,
-    MC::Service: Service<Req> + Load + Send + 'static,
-    <MC::Service as Load>::Metric: PartialOrd,
-    <MC::Service as Service<Req>>::Response: Send + 'static + OutcomeSource,
-    <MC::Service as Service<Req>>::Error: Into<BoxError>,
-    <MC::Service as Service<Req>>::Future: Send + 'static,
-    Req: Send + 'static,
+    MC::Service: Service<Request<B>, Response = Resp, Error: Into<BoxError>, Future: Send + 'static>
+        + Load<Metric: PartialOrd>,
+    Resp: Send + 'static + OutcomeSource,
+    B: Send + 'static,
 {
     fn make(
         &self,
         cluster_name: &str,
         watches: ClusterWatches,
         connect: ConnectSignal,
-    ) -> ClusterChannel<Req, <MC::Service as Service<Req>>::Response> {
+    ) -> ClusterChannel<Request<B>, Resp> {
         let connector = Arc::new(ClusterConnector::spawn(
             watches.cluster,
             cluster_name.to_string(),
@@ -118,16 +114,10 @@ where
         // `Change::Insert`s. The connector's CDS watch feeds the
         // outlier-detection config to the sweep and the load-balancing policy
         // to the picker.
-        // TODO: ring-hash builds its ring from the member set, so switching to
-        // it in place also needs the picker seeded via
-        // `on_members_changed(&members)`.
-        let picker: Arc<dyn ChannelPicker<ReadyChannel<MC::Service>, Req> + Send + Sync> =
-            Arc::new(LbPolicyPicker::new(lb_policy));
-
         let lb = LoadBalancer::new(
             discovery,
             connector,
-            picker,
+            Arc::new(LbPolicyPicker::new(lb_policy)),
             outlier_detection,
             self.outcome_classifier.clone(),
         );

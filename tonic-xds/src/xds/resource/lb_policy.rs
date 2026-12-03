@@ -159,6 +159,11 @@ impl RingHashSettings {
 
         let min = min_field.map_or(RING_HASH_DEFAULT_MIN_SIZE, |v| v.value);
         let max = max_field.map_or(RING_HASH_SIZE_CEILING, |v| v.value);
+        if min == 0 || max == 0 {
+            return Err(Error::Validation(
+                "ring_hash ring sizes must be greater than zero".into(),
+            ));
+        }
         if min > RING_HASH_SIZE_CEILING || max > RING_HASH_SIZE_CEILING {
             return Err(Error::Validation(format!(
                 "ring_hash ring size exceeds the maximum of {RING_HASH_SIZE_CEILING} \
@@ -316,6 +321,19 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("hash function"));
+    }
+
+    #[test]
+    fn ring_hash_rejects_zero_size() {
+        for (min, max) in [(0, 1024), (0, 0), (1024, 0)] {
+            let err = RingHashSettings::validate(lb_config(cluster::RingHashLbConfig {
+                minimum_ring_size: Some(ring_size(min)),
+                maximum_ring_size: Some(ring_size(max)),
+                ..Default::default()
+            }))
+            .unwrap_err();
+            assert!(matches!(err, Error::Validation(_)));
+        }
     }
 
     #[test]

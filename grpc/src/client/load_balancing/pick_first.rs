@@ -924,6 +924,7 @@ mod test {
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestChannelController;
     use crate::client::load_balancing::test_utils::TestEnv;
+    use crate::client::load_balancing::test_utils::TestEvent;
     use crate::rt::test_runtime;
 
     // A ChannelController wrapper that delegates to TestChannelController,
@@ -1039,6 +1040,25 @@ mod test {
                 &SubchannelState::transient_failure("connection refused"),
             );
             subchannels
+        }
+
+        // Consumes the NewSubchannel events produced so far, and returns the
+        // created subchannels by address, for checks that don't depend on which
+        // subchannels the policy creates, or when. Other events are kept, in
+        // order, for the caller to verify.
+        fn take_new_subchannels(&mut self) -> HashMap<String, Arc<dyn Subchannel>> {
+            let events: Vec<TestEvent> = self.rx_events.try_iter().collect();
+            let mut created = HashMap::new();
+            for event in events {
+                match event {
+                    TestEvent::NewSubchannel(sc) => {
+                        let prev = created.insert(sc.address().address.to_string(), sc);
+                        assert!(prev.is_none(), "two subchannels created for one address");
+                    }
+                    other => self.tcc.tx_events.send(other).unwrap(),
+                }
+            }
+            created
         }
 
         // Advances virtual time by `duration` on the paused Tokio runtime,
@@ -1331,7 +1351,7 @@ mod test {
     #[tokio::test(start_paused = true)]
     async fn test_pick_first_empty_update_clears_state() {
         let mut env = new_env();
-        env.simulate_successful_connection(&["addr1", "addr2"]);
+        let scs = env.simulate_successful_connection(&["addr1", "addr2"]);
 
         // Send empty update.
         let res = env.send_resolver_update(vec![]);
@@ -1343,6 +1363,25 @@ mod test {
 
         // Check that re-resolution was requested.
         env.expect_request_resolution();
+        env.expect_no_events();
+
+        // The subchannels were cleared, so updates from them are ignored. The
+        // old selected subchannel going IDLE does not move the policy to IDLE.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_no_events();
+        // Nor is it selected when it becomes READY again.
+        env.send_subchannel_update(&scs[0], &SubchannelState::ready());
+        env.expect_no_events();
+
+        // The selection was cleared too: addr1 returning READY in a new update
+        // is selected again.
+        env.send_resolver_update_with_initial_states(
+            &["addr1"],
+            &[("addr1", SubchannelState::ready())],
+        )
+        .unwrap();
+        let sc = env.expect_new_subchannel_for("addr1");
+        env.expect_ready_picker(&sc);
         env.expect_no_events();
     }
 
@@ -1393,25 +1432,6 @@ mod test {
         assert_eq!(res, Err("empty address list".to_string()));
         env.expect_failing_picker("empty address list");
         env.expect_request_resolution();
-        env.expect_no_events();
-    }
-
-    // If all addresses fail during a connection pass, the LB should enter
-    // steady state and monitor for backoff expiry to retry connections.
-    #[tokio::test(start_paused = true)]
-    async fn test_pick_first_steady_state_retries() {
-        let mut env = new_env();
-        let scs = env.simulate_failed_connection(&["addr1"]);
-
-        // Expect UpdatePicker(TransientFailure) and RequestResolution.
-        env.expect_failing_picker("connection refused");
-        env.expect_request_resolution();
-
-        // Simulate addr1 transitioning to IDLE (backoff over).
-        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
-
-        // Should automatically call connect() again.
-        env.expect_connect_to("addr1");
         env.expect_no_events();
     }
 
@@ -1766,30 +1786,99 @@ mod test {
         env.expect_no_events();
     }
 
-    // Out-of-Order Failure Detection
-    // Ensures the policy waits for all parallel connection attempts to drop
-    // before failing the channel.
+    // The first pass ends only when every address has failed during this pass.
+    //
+    // A later attempt failing while an earlier one is still in flight does not
+    // end it. Nor does a failure reported before the pass reached the address:
+    // that subchannel may be IDLE again by then, and the pass attempts it and
+    // waits for the result.
     #[tokio::test(start_paused = true)]
-    async fn test_pick_first_happy_eyeballs_out_of_order_failure() {
+    async fn test_pick_first_pass_ends_when_every_attempt_in_it_fails() {
         let mut env = new_env();
-        let scs = env.simulate_connection(&["addr1", "addr2"]);
+        let scs = env.simulate_connection(&["addr1", "addr2", "addr3"]);
 
-        // Simulate Happy Eyeballs timer firing to launch parallel connection
-        // to addr2.
-        env.fire_timer().await;
-        env.expect_connect_to("addr2");
-
-        // Simulate addr2 failing first while addr1 is still in flight.
+        // addr2 fails and finishes backoff before the pass reaches it.
         env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
-
-        // Verify policy does NOT enter TransientFailure yet.
+        env.send_subchannel_update(&scs[1], &SubchannelState::idle());
         env.expect_no_events();
 
-        // Simulate addr1 failing. Pass is now fully exhausted.
+        // addr1 fails; the pass moves on and attempts addr2.
         env.send_subchannel_update(&scs[0], &SubchannelState::transient_failure("addr1 failed"));
+        env.expect_connect_to("addr2");
+        env.expect_no_events();
 
-        env.expect_failing_picker("addr1 failed");
+        // addr2's timer moves the pass on to addr3, the last address, which
+        // fails while addr2's attempt is still in flight. Every address has now
+        // failed once, but the pass is not over: addr2's earlier failure does
+        // not count, and its attempt in this pass has not finished.
+        env.fire_timer().await;
+        env.expect_connect_to("addr3");
+        env.send_subchannel_update(&scs[2], &SubchannelState::transient_failure("addr3 failed"));
+        env.expect_no_events();
+
+        // addr2's attempt fails too, ending the pass with its error.
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 again"));
+        env.expect_failing_picker("addr2 again");
         env.expect_request_resolution();
+        env.expect_no_events();
+
+        // With the pass over, each subchannel that finishes its backoff is
+        // asked to connect again, unlike addr2's IDLE during the pass.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_connect_to("addr1");
+        env.send_subchannel_update(&scs[1], &SubchannelState::idle());
+        env.expect_connect_to("addr2");
+        env.send_subchannel_update(&scs[2], &SubchannelState::idle());
+        env.expect_connect_to("addr3");
+        env.expect_no_events();
+    }
+
+    // If new_subchannel returns a subchannel that is already READY, the policy
+    // selects it immediately, without asking any other subchannel to connect
+    // (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_new_subchannel_initially_ready() {
+        let mut env = new_env();
+        env.send_resolver_update_with_initial_states(
+            &["addr1", "addr2", "addr3"],
+            &[("addr2", SubchannelState::ready())],
+        )
+        .unwrap();
+
+        let scs = env.take_new_subchannels();
+        env.expect_ready_picker(&scs["addr2"]);
+        env.expect_no_events();
+    }
+
+    // If new_subchannel returns a subchannel already in TRANSIENT_FAILURE, the
+    // first pass counts it as failed and skips to the next address (gRFC A61).
+    #[tokio::test(start_paused = true)]
+    async fn test_pick_first_new_subchannel_initially_transient_failure() {
+        let mut env = new_env();
+        env.send_resolver_update_with_initial_states(
+            &["addr1", "addr2"],
+            &[(
+                "addr1",
+                SubchannelState::transient_failure("initial failure"),
+            )],
+        )
+        .unwrap();
+
+        let scs = env.expect_new_subchannels(&["addr1", "addr2"]);
+        env.expect_connect_to("addr2");
+        env.expect_queuing_picker();
+        env.expect_no_events();
+
+        // Once addr2 also fails, the pass finishes without waiting for addr1.
+        env.send_subchannel_update(&scs[1], &SubchannelState::transient_failure("addr2 failed"));
+        env.expect_failing_picker("addr2 failed");
+        env.expect_request_resolution();
+        env.expect_no_events();
+
+        // With the pass over, addr1, which the pass skipped, is asked to
+        // connect once it finishes its backoff.
+        env.send_subchannel_update(&scs[0], &SubchannelState::idle());
+        env.expect_connect_to("addr1");
         env.expect_no_events();
     }
 

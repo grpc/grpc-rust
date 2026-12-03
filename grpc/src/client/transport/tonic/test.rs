@@ -1398,3 +1398,80 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
         "expected the request stream to be cancelled, got {end:?}"
     );
 }
+
+// Verifies that RPCs on a TLS connection carry the "https" :scheme.  The
+// :scheme pseudo-header is the scheme of the request target (RFC 9113,
+// section 8.3.1), which is "https" for a TLS connection.
+#[tokio::test]
+async fn tonic_transport_uses_https_scheme_over_tls() {
+    super::reg();
+    let scheme = request_scheme(PassthroughChannelCredentials::new_arc("tls")).await;
+    assert_eq!(scheme.as_deref(), Some("https"));
+}
+
+// Verifies that RPCs on a connection without TLS carry the "http" :scheme.
+#[tokio::test]
+async fn tonic_transport_uses_http_scheme_without_tls() {
+    super::reg();
+    let scheme = request_scheme(LocalChannelCredentials::new_arc()).await;
+    assert_eq!(scheme.as_deref(), Some("http"));
+}
+
+// Returns the :scheme of an RPC sent on a channel that uses `credentials`.
+async fn request_scheme(credentials: Arc<dyn ChannelCredentials>) -> Option<String> {
+    let mut server = RawH2Server::start().await;
+    let target = format!("dns:///{}", server.addr);
+    let channel = Channel::builder(&target, credentials, test_runtime()).build();
+    warm_up(&channel).await;
+    let (_tx, _rx) = channel
+        .invoke(
+            RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),
+            CallOptions::default(),
+        )
+        .await;
+    let (request, respond) = server.next_request().await;
+    respond_ok(respond);
+    // h2 exposes the :scheme pseudo-header as the request URI's scheme.
+    request.uri().scheme_str().map(str::to_owned)
+}
+
+// Channel credentials that perform no handshake and report
+// `security_protocol`, so that protocol-dependent behavior can be observed over
+// a plaintext connection.
+#[derive(Debug)]
+struct PassthroughChannelCredentials {
+    security_protocol: &'static str,
+}
+
+impl PassthroughChannelCredentials {
+    fn new_arc(security_protocol: &'static str) -> Arc<Self> {
+        Arc::new(Self { security_protocol })
+    }
+}
+
+#[async_trait]
+impl ChannelCredentials for PassthroughChannelCredentials {
+    async fn connect(
+        &self,
+        _authority: &Authority,
+        source: BoxEndpoint,
+        _info: &ClientHandshakeInfo,
+        _runtime: &GrpcRuntime,
+        _token: private::UnstableToken,
+    ) -> Result<HandshakeOutput, String> {
+        Ok(HandshakeOutput {
+            endpoint: source,
+            security_info: SecurityInfo::new(self.security_protocol),
+            authority_validator: Box::new(MockConnectionAuthorityValidator),
+        })
+    }
+
+    fn info(&self) -> &ProtocolInfo {
+        static INFO: ProtocolInfo = ProtocolInfo::new("passthrough");
+        &INFO
+    }
+
+    fn get_call_credentials(&self, _: private::UnstableToken) -> Option<&Arc<dyn CallCredentials>> {
+        None
+    }
+}

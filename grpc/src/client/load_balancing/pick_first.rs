@@ -381,7 +381,7 @@ impl PickFirstPolicy {
     ) {
         // Advance frontier if this failure is from the active frontier subchannel.
         if let Some(attempting) = self.subchannels.get(self.frontier_index)
-            && Arc::ptr_eq(attempting, &subchannel)
+            && *attempting == subchannel
             && state.connectivity_state == ConnectivityState::TransientFailure
         {
             // The current attempt failed: move on, cancelling its timer even if
@@ -453,9 +453,7 @@ impl PickFirstPolicy {
 
     /// Returns true if `subchannel` is the selected subchannel.
     fn subchannel_is_selected(&self, subchannel: &Arc<dyn Subchannel>) -> bool {
-        self.selected
-            .as_ref()
-            .is_some_and(|sel| Arc::ptr_eq(sel, subchannel))
+        self.selected.as_ref().is_some_and(|sel| sel == subchannel)
     }
 
     /// Returns true if the subchannel is in the current subchannel list. A
@@ -465,9 +463,7 @@ impl PickFirstPolicy {
     // attempting to connect to. To see if the LB already connected to the
     // channel, use 'subchannel_is_selected'.
     fn subchannel_is_current(&self, subchannel: &Arc<dyn Subchannel>) -> bool {
-        self.subchannels
-            .iter()
-            .any(|sc| Arc::ptr_eq(sc, subchannel))
+        self.subchannels.iter().any(|sc| sc == subchannel)
     }
 
     /// Triggers a connection on the subchannel if it last reported IDLE, and

@@ -54,6 +54,7 @@ use grpc::__unstable::rt::BoxEndpoint;
 use grpc::__unstable::rt::EndpointIoStream;
 use grpc::__unstable::rt::StreamEndpoint;
 use grpc::credentials::ChannelCredentials;
+use grpc::credentials::SecurityLevel;
 
 static INIT: Once = Once::new();
 
@@ -601,6 +602,8 @@ async fn run_handshake_test(server_alpn: Vec<Vec<u8>>, expect_success: bool) {
     if expect_success {
         assert!(result.is_ok(), "Handshake failed: {:?}", result.err());
         let result = result.unwrap();
+        assert_eq!(result.security_info.security_level(), SecurityLevel::PrivacyAndIntegrity);
+        assert_eq!(result.security_info.scheme(), "https");
         let stream = result.endpoint;
         let mut buf = Vec::new();
         // Ignore read errors if server closed connection abruptly (which happens in failure cases, but here we expect success)

@@ -258,7 +258,8 @@ mod tests {
         let connection_info = ConnectionInfo::new(
             addr.clone(),
             addr,
-            SecurityInfo::new("local").with_security_level(SecurityLevel::NoSecurity),
+            SecurityInfo::new("local")
+                .with_security_level_and_scheme(SecurityLevel::NoSecurity, "http"),
         );
         HyperGrpcService {
             handler,

@@ -494,14 +494,9 @@ impl Transport for TransportBuilder {
             }
         }));
         let authority = &security_info.authority.host_port_string();
-        // Only TLS connections use the "https" :scheme.
-        let scheme = if handshake_ouput.security_info.security_protocol() == "tls" {
-            "https"
-        } else {
-            "http"
-        };
-        let uri = Uri::from_maybe_shared(format!("{}://{}", scheme, authority))
-            .map_err(|e| format!("failed to create URL with authority {}: {}", authority, e))?;
+        let scheme = handshake_ouput.security_info.scheme();
+        let uri = Uri::from_maybe_shared(format!("{scheme}://{authority}"))
+            .map_err(|e| format!("failed to create URL {scheme}://{authority}: {e}"))?;
         let grpc = Grpc::with_origin(TonicService { inner: sender }, uri);
 
         let connection_info = ConnectionInfo::new(

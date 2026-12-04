@@ -38,6 +38,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::client::endpoint::XdsEndpoint;
+use crate::xds::resource::route_config::ListenerMetadata;
 use crate::xds::resource::{ClusterResource, EndpointsResource, RouteConfigResource};
 
 /// A resolved cluster within an [`XdsConfig`]: its CDS resource is valid and
@@ -63,7 +64,11 @@ impl ClusterSnapshot {
     /// [`resolution_note`](Self::resolution_note).
     pub fn endpoints(&self) -> Option<impl Iterator<Item = &XdsEndpoint>> {
         let endpoints = self.endpoints.as_ref()?;
-        Some(endpoints.unique_healthy_endpoints().map(|ep| &**ep))
+        Some(
+            endpoints
+                .unique_healthy_endpoints()
+                .map(|e| e.endpoint.as_ref()),
+        )
     }
 
     /// Why [`endpoints`](Self::endpoints) is `None`, and any ambient errors
@@ -118,6 +123,7 @@ pub struct XdsConfigError(pub(crate) Arc<str>);
 #[derive(Clone, Debug)]
 pub struct XdsConfig {
     pub(crate) route_config: Arc<RouteConfigResource>,
+    pub(crate) listener_metadata: Arc<ListenerMetadata>,
     /// Index into `route_config.virtual_hosts` matching the channel's target authority.
     pub(crate) virtual_host_index: usize,
     /// Keyed by cluster name; contains an entry (`Ok` or `Err`) for every
@@ -137,8 +143,15 @@ impl XdsConfig {
             .map(|(name, cluster)| (name.as_str(), cluster.as_ref()))
     }
 
+    /// Resource-level `metadata` from the active LDS `Listener`.
+    #[must_use]
+    pub fn listener_metadata(&self) -> &ListenerMetadata {
+        &self.listener_metadata
+    }
+
     fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.route_config, &other.route_config)
+            && ListenerMetadata::arc_eq(&self.listener_metadata, &other.listener_metadata)
             && self.virtual_host_index == other.virtual_host_index
             && self.clusters.len() == other.clusters.len()
             && self
@@ -344,6 +357,7 @@ impl XdsCache {
             .collect();
         self.publish(Arc::new(XdsConfig {
             route_config,
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters,
         }));
@@ -487,6 +501,7 @@ mod tests {
         let ep1 = make_endpoints("cluster-1");
         let cfg = Arc::new(XdsConfig {
             route_config: Arc::clone(&rc),
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-1".to_string(),
@@ -505,6 +520,7 @@ mod tests {
         // Identical pointer-equal snapshot must not wake watcher.
         let duplicate_cfg = Arc::new(XdsConfig {
             route_config: rc,
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-1".to_string(),
@@ -564,6 +580,7 @@ mod tests {
         };
         let config = XdsConfig {
             route_config: make_route_config("rc-1"),
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters: HashMap::from([
                 ("ok".to_string(), snapshot("ok", Some(endpoints), None)),
@@ -594,5 +611,59 @@ mod tests {
         assert_eq!(no_eds.resolution_note(), Some("eds failed"));
 
         assert_eq!(clusters["no-cds"].unwrap_err().to_string(), "cds failed");
+    }
+
+    #[tokio::test]
+    async fn config_publish_wakes_on_listener_metadata_change() {
+        use bytes::Bytes;
+
+        let cache = XdsCache::new();
+        let mut watch = cache.watch();
+        let rc = make_route_config("rc-1");
+
+        let make_cfg = |listener_metadata: Arc<ListenerMetadata>| {
+            Arc::new(XdsConfig {
+                route_config: Arc::clone(&rc),
+                listener_metadata,
+                virtual_host_index: 0,
+                clusters: HashMap::new(),
+            })
+        };
+
+        cache.publish(make_cfg(ListenerMetadata::empty_arc()));
+        let first = watch.next().await.unwrap().unwrap();
+        assert!(first.listener_metadata().is_empty());
+
+        // Distinct empty Arc is deduplicated against empty_arc().
+        cache.publish(make_cfg(Arc::new(ListenerMetadata::default())));
+        let dup_empty =
+            tokio::time::timeout(std::time::Duration::from_millis(20), watch.next()).await;
+        assert!(dup_empty.is_err(), "empty metadata must not re-notify");
+
+        // Non-empty metadata wakes watchers and is readable via listener_metadata().
+        let meta = Arc::new(ListenerMetadata::from_encoded(
+            HashMap::from([("ext".to_string(), Bytes::from_static(b"v1"))]),
+            HashMap::new(),
+        ));
+        cache.publish(make_cfg(Arc::clone(&meta)));
+        let updated = watch.next().await.unwrap().unwrap();
+        assert_eq!(
+            updated
+                .listener_metadata()
+                .filter_metadata("ext")
+                .as_deref(),
+            Some(&b"v1"[..])
+        );
+
+        // Same Arc does not re-notify.
+        cache.publish(make_cfg(meta));
+        let dup_meta =
+            tokio::time::timeout(std::time::Duration::from_millis(20), watch.next()).await;
+        assert!(dup_meta.is_err(), "identical metadata Arc must not notify");
+
+        // Clearing metadata back to empty wakes watchers.
+        cache.publish(make_cfg(ListenerMetadata::empty_arc()));
+        let cleared = watch.next().await.unwrap().unwrap();
+        assert!(cleared.listener_metadata().is_empty());
     }
 }

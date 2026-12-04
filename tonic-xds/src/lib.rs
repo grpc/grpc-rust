@@ -270,6 +270,8 @@
 //! ([A48]) for `LEAST_REQUEST` (sampling `choice_count` endpoints, 2 by
 //! default), and ring hash ([A42]) for `RING_HASH`. Ring hash uses RDS header
 //! policies without rewrites and falls back to a random hash if none produce one.
+//! A [custom endpoint picker](XdsChannelBuilder::with_endpoint_picker_factory)
+//! can select a ready endpoint or delegate an attempt to that CDS policy.
 //! If CDS supplies a `load_balancing_policy` list ([A52]), the first supported
 //! policy takes precedence over the legacy `lb_policy`; invalid supported
 //! policies are rejected, not skipped.
@@ -343,13 +345,17 @@ pub use client::endpoint::{
     ClusterConfig, Connector, ControlPlaneConfig, ControlPlaneConnector, EndpointAddress,
     EndpointChannel, MakeConnector, XdsEndpoint,
 };
+pub use client::loadbalance::pickers::custom::{
+    EndpointPicker, EndpointPickerFactory, PickContext, PickDecision, ReadyEndpoints,
+    WeightedEndpoint,
+};
 pub use client::pool::{XdsClientPool, XdsClientPoolBuilder};
 pub use client::pre_lb::{PreLbAction, PreLbInterceptor, RoutedCluster};
 pub use client::retry::{
     GrpcRetryClassifierFactory, RetryClassifier, RetryClassifierFactory, RetryOutcome,
     is_retryable_connection_error,
 };
-pub use client::route::PreRouteInterceptor;
+pub use client::route::{PreRouteContext, PreRouteInterceptor};
 pub use common::async_util::BoxFuture;
 pub use csds::CsdsService;
 pub use shared_http_body::SharedBody;
@@ -361,7 +367,7 @@ pub use xds::cache::{
 };
 pub use xds::cert_provider_config::TlsChannelCredentials;
 pub use xds::cluster_discovery::GrpcMakeConnector;
-pub use xds::resource::route_config::{RouteConfigMetadata, TypedMetadata};
+pub use xds::resource::route_config::{ListenerMetadata, RouteConfigMetadata, TypedMetadata};
 pub use xds::uri::{XdsUri, XdsUriError};
 /// Re-export of the error type returned by
 /// [`ClusterSecurityConfig::from_cluster_bytes`], so callers can name it

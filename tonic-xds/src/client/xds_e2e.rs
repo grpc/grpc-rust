@@ -116,24 +116,37 @@ mod test {
         name: &str,
         backend_addr: SocketAddr,
     ) {
-        let cluster = format!("{name}-cluster");
+        configure_route_to_cluster(
+            control_plane,
+            name,
+            &format!("{name}-cluster"),
+            backend_addr,
+        );
+    }
+
+    fn configure_route_to_cluster(
+        control_plane: &XdsTestControlPlaneService,
+        name: &str,
+        cluster: &str,
+        backend_addr: SocketAddr,
+    ) {
         control_plane.set_xds_config(
             &config::AdsTypeUrl::Lds,
             HashMap::from([(
                 name.to_string(),
-                config::build_inline_listener(name, &cluster),
+                config::build_inline_listener(name, cluster),
             )]),
         );
         control_plane.set_xds_config(
             &config::AdsTypeUrl::Cds,
-            HashMap::from([(cluster.clone(), config::build_cluster(&cluster))]),
+            HashMap::from([(cluster.to_string(), config::build_cluster(cluster))]),
         );
         control_plane.set_xds_config(
             &config::AdsTypeUrl::Eds,
             HashMap::from([(
-                cluster.clone(),
+                cluster.to_string(),
                 config::build_cla(
-                    &cluster,
+                    cluster,
                     &[(backend_addr.ip().to_string(), backend_addr.port())],
                 ),
             )]),
@@ -1278,6 +1291,13 @@ mod test {
     /// Starts 5 backends and an `XdsLb` channel to them, waits until all 5 are
     /// connected, then parks one RPC on one of them (`busy`).
     async fn parking_env(initial: Cluster) -> ParkingEnv {
+        parking_env_with_factory(initial, None).await
+    }
+
+    async fn parking_env_with_factory(
+        initial: Cluster,
+        factory: Option<Arc<dyn crate::EndpointPickerFactory>>,
+    ) -> ParkingEnv {
         let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut servers = Vec::new();
         for name in PARKING_BACKENDS {
@@ -1333,11 +1353,11 @@ mod test {
             )]),
         );
 
-        let mut client = GreeterClient::new(build_channel_with_backend(
-            cp_addr,
-            "my-service",
-            LbBackend::XdsLb,
-        ));
+        let mut builder = builder_for(cp_addr, "my-service").with_lb_backend(LbBackend::XdsLb);
+        if let Some(factory) = factory {
+            builder = builder.with_endpoint_picker_factory(factory);
+        }
+        let mut client = GreeterClient::new(builder.build_grpc_channel().unwrap());
         // Warm up until every backend has served an RPC, i.e. all are connected/ready.
         let mut seen = std::collections::HashSet::new();
         let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1489,6 +1509,158 @@ mod test {
         .await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_picker_receives_weight_updates_without_reconnecting() {
+        use crate::{EndpointPicker, PickContext, PickDecision, ReadyEndpoints, WeightedEndpoint};
+
+        #[derive(Clone)]
+        struct WantedWeight(u32);
+        struct ByWeight(watch::Sender<Vec<WeightedEndpoint>>);
+        impl EndpointPicker for ByWeight {
+            fn on_members_changed(&self, members: &[WeightedEndpoint]) {
+                self.0.send_replace(members.to_vec());
+            }
+
+            fn pick(&self, ctx: &PickContext<'_>, ready: &ReadyEndpoints<'_>) -> PickDecision {
+                let Some(want) = ctx.extensions().get::<WantedWeight>() else {
+                    return PickDecision::Fallback;
+                };
+                let key = ctx.headers()[HASH_HEADER].as_bytes();
+                assert_eq!(ctx.request_hash(), Some(xxhash_rust::xxh64::xxh64(key, 0)));
+                assert_eq!(ready.iter().count(), PARKING_BACKENDS.len());
+                self.0
+                    .borrow()
+                    .iter()
+                    .find(|member| member.weight == want.0 && ready.contains(&member.address))
+                    .map_or(PickDecision::Unavailable, |member| {
+                        PickDecision::Endpoint(member.address.clone())
+                    })
+            }
+        }
+
+        let (tx, mut members) = watch::channel(Vec::new());
+        let picker: Arc<dyn EndpointPicker> = Arc::new(ByWeight(tx));
+        let mut env = parking_env_with_factory(
+            lb_cluster(cluster::LbPolicy::RingHash, None),
+            Some(Arc::new(move |name: &str| {
+                (name == "my-cluster").then(|| picker.clone())
+            })),
+        )
+        .await;
+        let target = env.servers[0].addr;
+        let before = env.probe(Some(&format!("{target}_0"))).await;
+        assert_eq!(before.0, PARKING_BACKENDS[0]);
+        assert_eq!(members.borrow().len(), env.servers.len());
+        assert!(members.borrow().iter().all(|member| member.weight == 1));
+
+        let addresses = env
+            .servers
+            .iter()
+            .map(|s| (s.addr.ip().to_string(), s.addr.port()))
+            .collect::<Vec<_>>();
+        let mut cla = config::build_cla("my-cluster", &addresses);
+        let eps = &mut cla.endpoints[0].lb_endpoints;
+        eps[0].load_balancing_weight = Some(UInt32Value { value: 7 });
+        eps[1].load_balancing_weight = Some(UInt32Value { value: 3 });
+        let mut duplicate = eps[0].clone();
+        duplicate.load_balancing_weight = Some(UInt32Value { value: 99 });
+        eps.push(duplicate);
+        env.control_plane.get_service().set_xds_config(
+            &config::AdsTypeUrl::Eds,
+            HashMap::from([("my-cluster".into(), cla)]),
+        );
+        let updated = tokio::time::timeout(
+            Duration::from_secs(10),
+            members.wait_for(|snapshot| snapshot.iter().any(|ep| ep.weight != 1)),
+        )
+        .await
+        .expect("weight-only update did not reach the picker")
+        .unwrap()
+        .clone();
+        assert_eq!(updated.len(), env.servers.len());
+        for (server, weight) in env.servers.iter().zip([7, 3, 1, 1, 1]) {
+            assert!(updated.contains(&WeightedEndpoint {
+                address: server.addr.into(),
+                weight,
+            }));
+        }
+
+        // The header hashes to backend 1. Only the custom picker chooses backend 0.
+        let mut req = tonic::Request::new(HelloRequest {
+            name: "weighted".into(),
+        });
+        req.metadata_mut().insert(
+            HASH_HEADER,
+            format!("{}_0", env.servers[1].addr).parse().unwrap(),
+        );
+        req.extensions_mut().insert(WantedWeight(7));
+        let reply = env
+            .client
+            .say_hello(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .message;
+        assert_eq!(
+            reply,
+            format!("{}: {}", before.0, before.1),
+            "same backend and TCP connection"
+        );
+        env.finish();
+    }
+
+    #[tokio::test]
+    async fn endpoint_picker_opt_in_is_per_cluster_and_xds_lb_only() {
+        use crate::{EndpointPicker, PickContext, PickDecision, ReadyEndpoints};
+
+        struct Reject;
+        impl EndpointPicker for Reject {
+            fn pick(&self, ctx: &PickContext<'_>, _: &ReadyEndpoints<'_>) -> PickDecision {
+                assert_eq!(ctx.request_hash(), None);
+                PickDecision::Unavailable
+            }
+        }
+
+        let server = spawn_greeter_server("backend", None, None).await.unwrap();
+        let (control_plane, addr) = start_control_plane().await;
+        let cp = control_plane.get_service();
+        for backend in LB_BACKENDS {
+            configure_route_to_cluster(cp, "picker-service", "opt-in", server.addr);
+            let factory = move |name: &str| -> Option<Arc<dyn EndpointPicker>> {
+                assert_eq!(backend, LbBackend::XdsLb, "Tower must not create a picker");
+                (name == "opt-in").then(|| Arc::new(Reject) as Arc<dyn EndpointPicker>)
+            };
+            let channel = builder_for(addr, "picker-service")
+                .with_lb_backend(backend)
+                .with_endpoint_picker_factory(Arc::new(factory))
+                .build_grpc_channel()
+                .unwrap();
+            let mut client = GreeterClient::new(channel);
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.say_hello(HelloRequest {
+                    name: "hello".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            if backend == LbBackend::XdsLb {
+                let status = response.unwrap_err();
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                assert_eq!(status.message(), "no ready endpoints available");
+                // The same channel and factory now resolve a cluster that opted out.
+                configure_route_to_cluster(cp, "picker-service", "opt-out", server.addr);
+                assert_eq!(
+                    say_hello_until_prefix(&mut client, "backend:").await,
+                    "backend: world"
+                );
+            } else {
+                assert_eq!(response.unwrap().into_inner().message, "backend: hello");
+            }
+        }
+        let _ = server.shutdown.send(());
+    }
+
     async fn ring_hash_and_in_place_updates(
         ring: Cluster,
         least_request: Cluster,
@@ -1549,6 +1721,189 @@ mod test {
             assert_eq!(env.probe(Some(key)).await, (backend.into(), peers[backend]));
         }
         env.finish();
+    }
+
+    #[tokio::test]
+    async fn listener_metadata_exposed_on_xds_config_and_pre_route_interceptor() {
+        use std::sync::Mutex;
+
+        use envoy_types::pb::envoy::config::core::v3::Metadata;
+        use envoy_types::pb::google::protobuf::{Struct, Value, value::Kind};
+
+        use crate::{PreRouteContext, PreRouteInterceptor};
+
+        let make_metadata = |ns: &str, key: &str, val: &str| Metadata {
+            filter_metadata: HashMap::from([(
+                ns.to_string(),
+                Struct {
+                    fields: HashMap::from([(
+                        key.to_string(),
+                        Value {
+                            kind: Some(Kind::StringValue(val.to_string())),
+                        },
+                    )]),
+                },
+            )]),
+            ..Default::default()
+        };
+        let decode_field = |bytes: bytes::Bytes, key: &str| -> String {
+            let s = Struct::decode(bytes).expect("decode Struct");
+            match s.fields.get(key).and_then(|v| v.kind.as_ref()) {
+                Some(Kind::StringValue(v)) => v.clone(),
+                other => panic!("unexpected value for {key}: {other:?}"),
+            }
+        };
+
+        let server = spawn_greeter_server("backend", None, None).await.unwrap();
+        let (control_plane, cp_addr) = start_control_plane().await;
+        let cp = control_plane.get_service();
+
+        let service = "listener-meta-service";
+        let rds_name = "listener-meta-route";
+        let cluster = "listener-meta-cluster";
+
+        let set_lds = |mode: &str| {
+            let mut listener = config::build_rds_listener(service, rds_name);
+            listener.metadata = Some(make_metadata("ext.listener", "mode", mode));
+            cp.set_xds_config(
+                &config::AdsTypeUrl::Lds,
+                HashMap::from([(service.to_string(), listener)]),
+            );
+        };
+
+        set_lds("v1");
+        let mut rc = config::build_route_config(rds_name, cluster);
+        rc.metadata = Some(make_metadata("ext.route", "tier", "alpha"));
+        cp.set_xds_config(
+            &config::AdsTypeUrl::Rds,
+            HashMap::from([(rds_name.to_string(), rc)]),
+        );
+        cp.set_xds_config(
+            &config::AdsTypeUrl::Cds,
+            HashMap::from([(cluster.to_string(), config::build_cluster(cluster))]),
+        );
+        cp.set_xds_config(
+            &config::AdsTypeUrl::Eds,
+            HashMap::from([(
+                cluster.to_string(),
+                config::build_cla(
+                    cluster,
+                    &[(server.addr.ip().to_string(), server.addr.port())],
+                ),
+            )]),
+        );
+
+        use prost::Message as _;
+
+        let recorded: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureMeta {
+            seen: Arc<Mutex<Vec<(String, String, usize)>>>,
+        }
+        impl PreRouteInterceptor for CaptureMeta {
+            fn on_request(&self, _headers: &mut http::HeaderMap, ctx: &PreRouteContext<'_>) {
+                let l_bytes = ctx
+                    .listener_metadata()
+                    .filter_metadata("ext.listener")
+                    .expect("listener metadata present");
+                let l_ptr = l_bytes.as_ptr() as usize;
+                let r_bytes = ctx
+                    .route_metadata()
+                    .filter_metadata("ext.route")
+                    .expect("route metadata present");
+                let mode = match Struct::decode(l_bytes)
+                    .unwrap()
+                    .fields
+                    .get("mode")
+                    .and_then(|v| v.kind.as_ref())
+                {
+                    Some(Kind::StringValue(v)) => v.clone(),
+                    other => panic!("unexpected mode: {other:?}"),
+                };
+                let tier = match Struct::decode(r_bytes)
+                    .unwrap()
+                    .fields
+                    .get("tier")
+                    .and_then(|v| v.kind.as_ref())
+                {
+                    Some(Kind::StringValue(v)) => v.clone(),
+                    other => panic!("unexpected tier: {other:?}"),
+                };
+                self.seen.lock().unwrap().push((mode, tier, l_ptr));
+            }
+        }
+        let channel = builder_for(cp_addr, service)
+            .with_pre_route_interceptor(Arc::new(CaptureMeta {
+                seen: Arc::clone(&recorded),
+            }))
+            .build_grpc_channel()
+            .unwrap();
+
+        // Listener metadata is available on XdsConfig before RPC #1.
+        let mut config_watch = channel.xds_config();
+        let cfg1 = tokio::time::timeout(Duration::from_secs(10), config_watch.next())
+            .await
+            .expect("timed out waiting for initial XdsConfig")
+            .unwrap()
+            .unwrap();
+        let cfg1_bytes = cfg1
+            .listener_metadata()
+            .filter_metadata("ext.listener")
+            .expect("listener metadata on XdsConfig");
+        let cfg1_ptr = cfg1_bytes.as_ptr() as usize;
+        assert_eq!(decode_field(cfg1_bytes, "mode"), "v1");
+        assert!(recorded.lock().unwrap().is_empty(), "no RPC sent yet");
+
+        let mut client = GreeterClient::new(channel);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.say_hello(HelloRequest { name: "one".into() }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.into_inner().message, "backend: one");
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[("v1".to_string(), "alpha".to_string(), cfg1_ptr)]
+        );
+
+        // Metadata-only LDS update propagates to both XdsConfig and PreRouteInterceptor.
+        set_lds("v2");
+        let cfg2 = tokio::time::timeout(Duration::from_secs(10), config_watch.next())
+            .await
+            .expect("timed out waiting for updated XdsConfig")
+            .unwrap()
+            .unwrap();
+        let cfg2_bytes = cfg2
+            .listener_metadata()
+            .filter_metadata("ext.listener")
+            .expect("updated listener metadata on XdsConfig");
+        let cfg2_ptr = cfg2_bytes.as_ptr() as usize;
+        assert_eq!(decode_field(cfg2_bytes, "mode"), "v2");
+
+        // Poll until XdsRouter has processed the updated XdsConfig snapshot.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let resp = client
+                    .say_hello(HelloRequest { name: "two".into() })
+                    .await
+                    .unwrap();
+                assert_eq!(resp.into_inner().message, "backend: two");
+                if recorded
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|(m, t, p)| m == "v2" && t == "alpha" && *p == cfg2_ptr)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("PreRouteInterceptor should observe updated listener metadata");
+
+        let _ = server.shutdown.send(());
     }
 }
 

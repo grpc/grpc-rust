@@ -30,7 +30,7 @@ use flate2::read::{GzDecoder, GzEncoder};
 use flate2::read::{ZlibDecoder, ZlibEncoder};
 use std::{borrow::Cow, fmt};
 #[cfg(feature = "zstd")]
-use zstd::stream::read::{Decoder, Encoder};
+use zstd::stream::read::Decoder;
 
 pub(crate) const ENCODING_HEADER: &str = "grpc-encoding";
 pub(crate) const ACCEPT_ENCODING_HEADER: &str = "grpc-accept-encoding";
@@ -267,12 +267,19 @@ pub(crate) fn compress(
         }
         #[cfg(feature = "zstd")]
         CompressionEncoding::Zstd => {
-            let mut zstd_encoder = Encoder::new(
+            // One-shot compression records the content size in the frame, so
+            // zstd sizes its window to the message on both ends instead of
+            // allocating a multi-MiB window per message.
+            let out_buf = out_writer.get_mut();
+            let start = out_buf.len();
+            out_buf.resize(start + zstd::zstd_safe::compress_bound(len), 0);
+            let written = zstd::bulk::compress_to_buffer(
                 &decompressed_buf[0..len],
+                &mut out_buf[start..],
                 // FIXME: support customizing the compression level
                 zstd::DEFAULT_COMPRESSION_LEVEL,
             )?;
-            std::io::copy(&mut zstd_encoder, &mut out_writer)?;
+            out_buf.truncate(start + written);
         }
     }
 
@@ -314,8 +321,25 @@ pub(crate) fn decompress(
         }
         #[cfg(feature = "zstd")]
         CompressionEncoding::Zstd => {
-            let mut zstd_decoder = Decoder::new(&compressed_buf[0..len])?;
-            std::io::copy(&mut zstd_decoder, &mut out_writer)?;
+            let src = &compressed_buf[0..len];
+            match zstd::zstd_safe::get_frame_content_size(src) {
+                // A single frame of known size decodes in one shot, with no
+                // window buffer. Anything else is streamed as before.
+                Ok(Some(size)) if zstd::zstd_safe::find_frame_compressed_size(src) == Ok(len) => {
+                    if size > bytes::buf::Limit::limit(out_writer.get_ref()) as u64 {
+                        return Err(std::io::ErrorKind::WriteZero.into());
+                    }
+                    let out_buf = out_writer.get_mut().get_mut();
+                    let start = out_buf.len();
+                    out_buf.resize(start + size as usize, 0);
+                    let written = zstd::bulk::decompress_to_buffer(src, &mut out_buf[start..])?;
+                    out_buf.truncate(start + written);
+                }
+                _ => {
+                    let mut zstd_decoder = Decoder::new(src)?;
+                    std::io::copy(&mut zstd_decoder, &mut out_writer)?;
+                }
+            }
         }
     }
 
@@ -496,5 +520,82 @@ mod tests {
             encodings.into_accept_encoding_header_value().unwrap(),
             HeaderValue::from_static("zstd,deflate,gzip,identity"),
         );
+    }
+
+    #[test]
+    #[cfg(feature = "zstd")]
+    fn zstd_round_trip_records_content_size() {
+        use std::io::Read;
+
+        let settings = CompressionSettings {
+            encoding: CompressionEncoding::Zstd,
+            buffer_growth_interval: 8 * 1024,
+        };
+        let msg: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+        let decode = |frame: &[u8], limit: usize| {
+            let mut out = BytesMut::new();
+            decompress(
+                settings,
+                &mut BytesMut::from(frame),
+                (&mut out).limit(limit),
+                frame.len(),
+            )
+            .map(|()| out)
+        };
+
+        let mut compressed = BytesMut::new();
+        compress(
+            settings,
+            &mut BytesMut::from(&msg[..]),
+            &mut compressed,
+            msg.len(),
+        )
+        .unwrap();
+        // The content size is what lets both ends size zstd's window to the message.
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&compressed).ok(),
+            Some(Some(msg.len() as u64))
+        );
+        assert_eq!(decode(&compressed, msg.len()).unwrap(), msg);
+        assert_eq!(
+            decode(&compressed, msg.len() - 1).unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+
+        // A peer that lies about the content size gets an error, not padded or cut data.
+        // Bytes 5..7 are the 2-byte size field after the magic number and frame header byte.
+        for (byte, larger) in [(5, true), (6, false)] {
+            let mut lying = compressed.to_vec();
+            lying[byte] ^= 1;
+            let declared = zstd::zstd_safe::get_frame_content_size(&lying)
+                .ok()
+                .flatten()
+                .unwrap();
+            assert_eq!(declared > msg.len() as u64, larger);
+            let err = decode(&lying, 2 * msg.len()).unwrap_err();
+            assert_ne!(err.kind(), std::io::ErrorKind::WriteZero);
+        }
+
+        // Older senders stream without a content size, and may send several frames.
+        let mut streamed = Vec::new();
+        zstd::stream::read::Encoder::new(&msg[..], 3)
+            .unwrap()
+            .read_to_end(&mut streamed)
+            .unwrap();
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&streamed).ok(),
+            Some(None)
+        );
+        let two_frames = [&compressed[..], &compressed[..]].concat();
+        for (frame, expected) in [
+            (&streamed[..], msg.clone()),
+            (&two_frames[..], [&msg[..], &msg[..]].concat()),
+        ] {
+            assert_eq!(decode(frame, expected.len()).unwrap(), expected);
+            assert_eq!(
+                decode(frame, expected.len() - 1).unwrap_err().kind(),
+                std::io::ErrorKind::WriteZero
+            );
+        }
     }
 }

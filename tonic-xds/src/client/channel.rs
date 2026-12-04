@@ -486,13 +486,15 @@ impl XdsChannelBuilder {
 
     /// Registers a [`PreRouteInterceptor`] that runs before route selection.
     ///
-    /// The routing layer takes a `RouteConfiguration` snapshot for each request;
-    /// when an interceptor is registered, it is invoked inline against that
-    /// snapshot before matching, and may mutate request headers (using the
-    /// config's [`RouteConfigMetadata`](crate::RouteConfigMetadata)) so the
-    /// router matches on the result. This enables config-driven request
-    /// transformation such as computing a partition/shard key and injecting a
-    /// routing header. The interceptor and the router observe the same snapshot.
+    /// The routing layer takes an xDS snapshot for each request; when an
+    /// interceptor is registered, it is invoked inline against that snapshot
+    /// before matching, and may mutate request headers (using the snapshot's
+    /// [`PreRouteContext`](crate::PreRouteContext), which exposes both
+    /// [`RouteConfigMetadata`](crate::RouteConfigMetadata) and
+    /// [`ListenerMetadata`](crate::ListenerMetadata)) so the router matches on
+    /// the result. This enables config-driven request transformation such as
+    /// computing a partition/shard key and injecting a routing header. The
+    /// interceptor and the router observe the same snapshot.
     #[must_use]
     pub fn with_pre_route_interceptor(mut self, interceptor: Arc<dyn PreRouteInterceptor>) -> Self {
         self.pre_route = Some(interceptor);
@@ -1736,6 +1738,7 @@ mod tests {
     ) {
         cache.publish(Arc::new(XdsConfig {
             route_config: make_test_route_config(cluster_name),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 cluster_name.to_string(),
@@ -2130,6 +2133,7 @@ mod tests {
         // again.
         cache.publish(Arc::new(XdsConfig {
             route_config: make_test_route_config(cluster_name),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 cluster_name.to_string(),
@@ -2413,6 +2417,7 @@ mod tests {
         // 1. Per-cluster CDS/EDS failure surfaces UNAVAILABLE.
         cache.publish(Arc::new(XdsConfig {
             route_config: make_test_route_config(cluster_name),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 cluster_name.to_string(),
@@ -2796,6 +2801,7 @@ mod tests {
         let publish = |max_requests| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&route_config),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
                     cluster_name.to_string(),

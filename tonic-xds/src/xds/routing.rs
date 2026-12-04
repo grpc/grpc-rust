@@ -137,6 +137,7 @@ impl XdsRouter {
                         if !reuse {
                             let snapshot = Arc::new(RoutingSnapshot::new(
                                 Arc::clone(&config.route_config),
+                                Arc::clone(&config.listener_metadata),
                                 config.virtual_host_index,
                                 retry_factory.as_ref(),
                                 clusters.entries(&config.clusters),
@@ -1573,6 +1574,7 @@ mod tests {
         let ep1 = make_endpoints();
         cache.publish(Arc::new(XdsConfig {
             route_config: make_route_config("cluster-a"),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-a".to_string(),
@@ -1609,6 +1611,7 @@ mod tests {
         let ep2 = make_endpoints();
         cache.publish(Arc::new(XdsConfig {
             route_config: make_route_config("cluster-a"),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-a".to_string(),
@@ -1655,6 +1658,7 @@ mod tests {
                        resolution_note: Option<&str>| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
                     "cluster-a".to_string(),
@@ -1723,6 +1727,51 @@ mod tests {
         assert!(
             watches_rx.try_recv().is_err(),
             "cluster must not be rebuilt"
+        );
+
+        // A listener-metadata-only update rebuilds RoutingSnapshot without
+        // recreating the cluster or forwarding unchanged CDS/EDS watches.
+        let new_meta = Arc::new(crate::ListenerMetadata::from_encoded(
+            HashMap::from([("ext".to_string(), bytes::Bytes::from_static(b"v2"))]),
+            HashMap::new(),
+        ));
+        cache.publish(Arc::new(XdsConfig {
+            route_config: Arc::clone(&rc),
+            listener_metadata: Arc::clone(&new_meta),
+            virtual_host_index: 0,
+            clusters: HashMap::from([(
+                "cluster-a".to_string(),
+                Ok(ClusterSnapshot {
+                    cluster: Arc::clone(&c1),
+                    endpoints: Some(Arc::clone(&ep1)),
+                    resolution_note: Some("LDS resource 'listener': NACKed".into()),
+                }),
+            )]),
+        }));
+        tokio::task::yield_now().await;
+        let meta_snapshot = router.snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&meta_snapshot, &snapshot));
+        assert_eq!(
+            meta_snapshot
+                .listener_metadata()
+                .filter_metadata("ext")
+                .as_deref(),
+            Some(&b"v2"[..])
+        );
+        let unchanged = tokio::time::timeout(Duration::from_millis(20), async {
+            tokio::select! {
+                _ = watches.cluster.next() => {}
+                _ = watches.endpoints.next() => {}
+            }
+        })
+        .await;
+        assert!(
+            unchanged.is_err(),
+            "unchanged resources must not be forwarded"
+        );
+        assert!(
+            watches_rx.try_recv().is_err(),
+            "cluster must not be rebuilt on listener metadata update"
         );
 
         // Removing the cluster from the route config drops its senders and closes both watches.
@@ -1810,6 +1859,7 @@ mod tests {
         let cache = Arc::new(XdsCache::new());
         cache.publish(Arc::new(XdsConfig {
             route_config: Arc::clone(&rc),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([
                 ("healthy".to_string(), Ok(healthy_snap())),
@@ -1877,6 +1927,7 @@ mod tests {
         // If the healthy cluster later fails, its watches close cleanly.
         cache.publish(Arc::new(XdsConfig {
             route_config: Arc::clone(&rc),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([
                 (
@@ -1917,6 +1968,7 @@ mod tests {
                        endpoints: Option<Arc<EndpointsResource>>| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
                     "cluster-a".to_string(),
@@ -2037,6 +2089,7 @@ mod tests {
             });
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([
                     (
@@ -2178,7 +2231,13 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![route, simple_route("/", "c")],
         }]));
-        let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+        let snapshot = RoutingSnapshot::new(
+            rc,
+            Default::default(),
+            0,
+            &GrpcRetryClassifierFactory,
+            HashMap::new(),
+        );
         let mut headers = http::HeaderMap::new();
         headers.insert("x-key", "abc".parse().unwrap());
         for (path, want) in [
@@ -2209,7 +2268,13 @@ mod tests {
                 domains: vec!["*".into()],
                 routes: vec![route],
             }]));
-            let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+            let snapshot = RoutingSnapshot::new(
+                rc,
+                Default::default(),
+                0,
+                &GrpcRetryClassifierFactory,
+                HashMap::new(),
+            );
             let decision = resolve_route(&snapshot, "svc", "/", &http::HeaderMap::new()).unwrap();
             assert_eq!(decision.max_stream_duration, want, "{route_msd:?}");
         }

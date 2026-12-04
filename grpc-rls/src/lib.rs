@@ -31,6 +31,12 @@
 )]
 mod adaptive;
 
+#[allow(
+    dead_code,
+    reason = "no caller until the RLS LB policy config and picker are implemented."
+)]
+mod keys;
+
 /// Module `generated` contains the generated Protobuf messages and the
 /// `RouteLookupService` client stub for the `grpc.lookup.v1` package. They are
 /// an implementation detail consumed only within grpc-rls. The blanket `allow`

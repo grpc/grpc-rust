@@ -45,7 +45,7 @@ use crate::xds::cluster_discovery::{GrpcMakeConnector, XdsClusterDiscovery};
 use crate::xds::resource::circuit_breaking::DEFAULT_MAX_REQUESTS;
 use crate::xds::resource_manager::XdsResourceManager;
 use crate::xds::routing::{DEFAULT_READY_TIMEOUT, XdsRouter};
-use crate::{ControlPlaneConnector, TonicCallCredentials, XdsUri};
+use crate::{ControlPlaneConnector, EndpointPickerFactory, TonicCallCredentials, XdsUri};
 use http::{Request, Response};
 use http_body::Body;
 use shared_http_body::SharedBody;
@@ -396,6 +396,7 @@ pub struct XdsChannelBuilder {
     pre_lb: Option<Arc<dyn PreLbInterceptor>>,
     retry_classifier_factory: Option<Arc<dyn RetryClassifierFactory>>,
     lb_backend: LbBackend,
+    endpoint_picker_factory: Option<Arc<dyn EndpointPickerFactory>>,
     xds_client_pool: Option<XdsClientPool>,
     xds_client_key: Option<String>,
     #[cfg(feature = "_tls-any")]
@@ -434,6 +435,13 @@ impl Debug for XdsChannelBuilder {
                     .as_deref()
                     .map_or("None", |f| std::any::type_name_of_val(f)),
             )
+            .field(
+                "endpoint_picker_factory",
+                &self
+                    .endpoint_picker_factory
+                    .as_deref()
+                    .map_or("None", |f| std::any::type_name_of_val(f)),
+            )
             .field("xds_client_pool", &self.xds_client_pool)
             .field("xds_client_key", &self.xds_client_key);
         #[cfg(feature = "_tls-any")]
@@ -456,6 +464,7 @@ impl XdsChannelBuilder {
             pre_lb: None,
             retry_classifier_factory: None,
             lb_backend: LbBackend::default(),
+            endpoint_picker_factory: None,
             xds_client_pool: None,
             xds_client_key: None,
             #[cfg(feature = "_tls-any")]
@@ -524,10 +533,21 @@ impl XdsChannelBuilder {
     /// [`LbBackend::TowerP2c`].
     ///
     /// Both backends are always compiled, and the channel types are identical,
-    /// so switching needs no other code change.
+    /// so switching needs no other code change. Only [`LbBackend::XdsLb`]
+    /// uses a [custom endpoint picker](Self::with_endpoint_picker_factory).
     #[must_use]
     pub fn with_lb_backend(mut self, backend: LbBackend) -> Self {
         self.lb_backend = backend;
+        self
+    }
+
+    /// Registers a per-cluster endpoint picker factory for [`LbBackend::XdsLb`].
+    ///
+    /// The factory can opt out for individual clusters. [`LbBackend::TowerP2c`]
+    /// ignores it; setting a factory does not change the selected backend.
+    #[must_use]
+    pub fn with_endpoint_picker_factory(mut self, factory: Arc<dyn EndpointPickerFactory>) -> Self {
+        self.endpoint_picker_factory = Some(factory);
         self
     }
 
@@ -728,6 +748,7 @@ impl XdsChannelBuilder {
             #[cfg(feature = "_tls-any")]
             parts.cert_provider_registry.clone(),
             outcome_classifier,
+            self.endpoint_picker_factory.clone(),
         );
         self.build_channel_with_factory::<B, ReqBody, ResBody, _>(
             parts,
@@ -1146,6 +1167,7 @@ impl LbBackend {
         make_connector: MC,
         #[cfg(feature = "_tls-any")] cert_registry: Arc<CertProviderRegistry>,
         outcome_classifier: Arc<dyn OutcomeClassifier>,
+        endpoint_picker_factory: Option<Arc<dyn EndpointPickerFactory>>,
     ) -> Arc<dyn ClusterChannelFactory<Request<ReqBody>, Response<ResBody>>>
     where
         MC: MakeConnector,
@@ -1171,6 +1193,7 @@ impl LbBackend {
             Self::XdsLb => Arc::new(XdsLbClusterChannelFactory::new(
                 make_connector,
                 outcome_classifier,
+                endpoint_picker_factory,
                 #[cfg(feature = "_tls-any")]
                 cert_registry,
             )),
@@ -1222,6 +1245,7 @@ mod test_backends {
                 #[cfg(feature = "_tls-any")]
                 cert_registry,
                 Arc::new(GrpcOutcomeClassifier),
+                None,
             )
         }
 
@@ -1950,6 +1974,7 @@ mod tests {
             #[cfg(feature = "_tls-any")]
             LbBackend::empty_cert_registry(),
             Arc::new(super::GrpcOutcomeClassifier),
+            None,
         );
 
         let channel = build_xds_channel_from_factory(&cache, factory);
@@ -2060,6 +2085,7 @@ mod tests {
             #[cfg(feature = "_tls-any")]
             LbBackend::empty_cert_registry(),
             Arc::new(super::GrpcOutcomeClassifier),
+            None,
         );
         let channel = build_xds_channel_from_factory(&cache, factory);
         let mut view = channel.xds_config();
@@ -3190,6 +3216,7 @@ mod tests {
             #[cfg(feature = "_tls-any")]
             LbBackend::empty_cert_registry(),
             Arc::new(super::GrpcOutcomeClassifier),
+            None,
         );
         let channel = build_xds_channel_from_factory(&cache, factory);
 

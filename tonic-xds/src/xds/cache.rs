@@ -63,7 +63,11 @@ impl ClusterSnapshot {
     /// [`resolution_note`](Self::resolution_note).
     pub fn endpoints(&self) -> Option<impl Iterator<Item = &XdsEndpoint>> {
         let endpoints = self.endpoints.as_ref()?;
-        Some(endpoints.unique_healthy_endpoints().map(|ep| &**ep))
+        Some(
+            endpoints
+                .unique_healthy_endpoints()
+                .map(|e| e.endpoint.as_ref()),
+        )
     }
 
     /// Why [`endpoints`](Self::endpoints) is `None`, and any ambient errors

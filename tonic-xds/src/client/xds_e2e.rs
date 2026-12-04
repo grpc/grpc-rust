@@ -116,24 +116,37 @@ mod test {
         name: &str,
         backend_addr: SocketAddr,
     ) {
-        let cluster = format!("{name}-cluster");
+        configure_route_to_cluster(
+            control_plane,
+            name,
+            &format!("{name}-cluster"),
+            backend_addr,
+        );
+    }
+
+    fn configure_route_to_cluster(
+        control_plane: &XdsTestControlPlaneService,
+        name: &str,
+        cluster: &str,
+        backend_addr: SocketAddr,
+    ) {
         control_plane.set_xds_config(
             &config::AdsTypeUrl::Lds,
             HashMap::from([(
                 name.to_string(),
-                config::build_inline_listener(name, &cluster),
+                config::build_inline_listener(name, cluster),
             )]),
         );
         control_plane.set_xds_config(
             &config::AdsTypeUrl::Cds,
-            HashMap::from([(cluster.clone(), config::build_cluster(&cluster))]),
+            HashMap::from([(cluster.to_string(), config::build_cluster(cluster))]),
         );
         control_plane.set_xds_config(
             &config::AdsTypeUrl::Eds,
             HashMap::from([(
-                cluster.clone(),
+                cluster.to_string(),
                 config::build_cla(
-                    &cluster,
+                    cluster,
                     &[(backend_addr.ip().to_string(), backend_addr.port())],
                 ),
             )]),
@@ -1278,6 +1291,13 @@ mod test {
     /// Starts 5 backends and an `XdsLb` channel to them, waits until all 5 are
     /// connected, then parks one RPC on one of them (`busy`).
     async fn parking_env(initial: Cluster) -> ParkingEnv {
+        parking_env_with_factory(initial, None).await
+    }
+
+    async fn parking_env_with_factory(
+        initial: Cluster,
+        factory: Option<Arc<dyn crate::EndpointPickerFactory>>,
+    ) -> ParkingEnv {
         let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut servers = Vec::new();
         for name in PARKING_BACKENDS {
@@ -1333,11 +1353,11 @@ mod test {
             )]),
         );
 
-        let mut client = GreeterClient::new(build_channel_with_backend(
-            cp_addr,
-            "my-service",
-            LbBackend::XdsLb,
-        ));
+        let mut builder = builder_for(cp_addr, "my-service").with_lb_backend(LbBackend::XdsLb);
+        if let Some(factory) = factory {
+            builder = builder.with_endpoint_picker_factory(factory);
+        }
+        let mut client = GreeterClient::new(builder.build_grpc_channel().unwrap());
         // Warm up until every backend has served an RPC, i.e. all are connected/ready.
         let mut seen = std::collections::HashSet::new();
         let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1487,6 +1507,158 @@ mod test {
             cluster(pack_any(RoundRobin::default())),
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_picker_receives_weight_updates_without_reconnecting() {
+        use crate::{EndpointPicker, PickContext, PickDecision, ReadyEndpoints, WeightedEndpoint};
+
+        #[derive(Clone)]
+        struct WantedWeight(u32);
+        struct ByWeight(watch::Sender<Vec<WeightedEndpoint>>);
+        impl EndpointPicker for ByWeight {
+            fn on_members_changed(&self, members: &[WeightedEndpoint]) {
+                self.0.send_replace(members.to_vec());
+            }
+
+            fn pick(&self, ctx: &PickContext<'_>, ready: &ReadyEndpoints<'_>) -> PickDecision {
+                let Some(want) = ctx.extensions().get::<WantedWeight>() else {
+                    return PickDecision::Fallback;
+                };
+                let key = ctx.headers()[HASH_HEADER].as_bytes();
+                assert_eq!(ctx.request_hash(), Some(xxhash_rust::xxh64::xxh64(key, 0)));
+                assert_eq!(ready.iter().count(), PARKING_BACKENDS.len());
+                self.0
+                    .borrow()
+                    .iter()
+                    .find(|member| member.weight == want.0 && ready.contains(&member.address))
+                    .map_or(PickDecision::Unavailable, |member| {
+                        PickDecision::Endpoint(member.address.clone())
+                    })
+            }
+        }
+
+        let (tx, mut members) = watch::channel(Vec::new());
+        let picker: Arc<dyn EndpointPicker> = Arc::new(ByWeight(tx));
+        let mut env = parking_env_with_factory(
+            lb_cluster(cluster::LbPolicy::RingHash, None),
+            Some(Arc::new(move |name: &str| {
+                (name == "my-cluster").then(|| picker.clone())
+            })),
+        )
+        .await;
+        let target = env.servers[0].addr;
+        let before = env.probe(Some(&format!("{target}_0"))).await;
+        assert_eq!(before.0, PARKING_BACKENDS[0]);
+        assert_eq!(members.borrow().len(), env.servers.len());
+        assert!(members.borrow().iter().all(|member| member.weight == 1));
+
+        let addresses = env
+            .servers
+            .iter()
+            .map(|s| (s.addr.ip().to_string(), s.addr.port()))
+            .collect::<Vec<_>>();
+        let mut cla = config::build_cla("my-cluster", &addresses);
+        let eps = &mut cla.endpoints[0].lb_endpoints;
+        eps[0].load_balancing_weight = Some(UInt32Value { value: 7 });
+        eps[1].load_balancing_weight = Some(UInt32Value { value: 3 });
+        let mut duplicate = eps[0].clone();
+        duplicate.load_balancing_weight = Some(UInt32Value { value: 99 });
+        eps.push(duplicate);
+        env.control_plane.get_service().set_xds_config(
+            &config::AdsTypeUrl::Eds,
+            HashMap::from([("my-cluster".into(), cla)]),
+        );
+        let updated = tokio::time::timeout(
+            Duration::from_secs(10),
+            members.wait_for(|snapshot| snapshot.iter().any(|ep| ep.weight != 1)),
+        )
+        .await
+        .expect("weight-only update did not reach the picker")
+        .unwrap()
+        .clone();
+        assert_eq!(updated.len(), env.servers.len());
+        for (server, weight) in env.servers.iter().zip([7, 3, 1, 1, 1]) {
+            assert!(updated.contains(&WeightedEndpoint {
+                address: server.addr.into(),
+                weight,
+            }));
+        }
+
+        // The header hashes to backend 1. Only the custom picker chooses backend 0.
+        let mut req = tonic::Request::new(HelloRequest {
+            name: "weighted".into(),
+        });
+        req.metadata_mut().insert(
+            HASH_HEADER,
+            format!("{}_0", env.servers[1].addr).parse().unwrap(),
+        );
+        req.extensions_mut().insert(WantedWeight(7));
+        let reply = env
+            .client
+            .say_hello(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .message;
+        assert_eq!(
+            reply,
+            format!("{}: {}", before.0, before.1),
+            "same backend and TCP connection"
+        );
+        env.finish();
+    }
+
+    #[tokio::test]
+    async fn endpoint_picker_opt_in_is_per_cluster_and_xds_lb_only() {
+        use crate::{EndpointPicker, PickContext, PickDecision, ReadyEndpoints};
+
+        struct Reject;
+        impl EndpointPicker for Reject {
+            fn pick(&self, ctx: &PickContext<'_>, _: &ReadyEndpoints<'_>) -> PickDecision {
+                assert_eq!(ctx.request_hash(), None);
+                PickDecision::Unavailable
+            }
+        }
+
+        let server = spawn_greeter_server("backend", None, None).await.unwrap();
+        let (control_plane, addr) = start_control_plane().await;
+        let cp = control_plane.get_service();
+        for backend in LB_BACKENDS {
+            configure_route_to_cluster(cp, "picker-service", "opt-in", server.addr);
+            let factory = move |name: &str| -> Option<Arc<dyn EndpointPicker>> {
+                assert_eq!(backend, LbBackend::XdsLb, "Tower must not create a picker");
+                (name == "opt-in").then(|| Arc::new(Reject) as Arc<dyn EndpointPicker>)
+            };
+            let channel = builder_for(addr, "picker-service")
+                .with_lb_backend(backend)
+                .with_endpoint_picker_factory(Arc::new(factory))
+                .build_grpc_channel()
+                .unwrap();
+            let mut client = GreeterClient::new(channel);
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.say_hello(HelloRequest {
+                    name: "hello".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            if backend == LbBackend::XdsLb {
+                let status = response.unwrap_err();
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                assert_eq!(status.message(), "no ready endpoints available");
+                // The same channel and factory now resolve a cluster that opted out.
+                configure_route_to_cluster(cp, "picker-service", "opt-out", server.addr);
+                assert_eq!(
+                    say_hello_until_prefix(&mut client, "backend:").await,
+                    "backend: world"
+                );
+            } else {
+                assert_eq!(response.unwrap().into_inner().message, "backend: hello");
+            }
+        }
+        let _ = server.shutdown.send(());
     }
 
     async fn ring_hash_and_in_place_updates(

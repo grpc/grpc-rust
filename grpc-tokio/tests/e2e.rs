@@ -54,7 +54,7 @@ use grpc::rt::GrpcRuntime;
 use grpc::server::CallOptions as ServerCallOptions;
 use grpc::server::DynHandle;
 use grpc::server::Handle;
-use grpc::server::Http2Config;
+use grpc::server::Http2Listener;
 use grpc::server::Listener as _;
 use grpc::server::RecvStream as ServerRecvStream;
 use grpc::server::RequestHeaders as ServerRequestHeaders;
@@ -159,13 +159,13 @@ impl Service for EchoService {
 /// Binds a server running [`EchoService`] to a localhost port using `rt`.
 /// Returns the port and a future that serves until it fails or is dropped.
 async fn bind_server(rt: GrpcRuntime) -> (u16, impl Future<Output = ()> + Send) {
-    let server = Server::builder(rt.clone()).add_service(EchoService).build();
-    let listener = Server::tcp_listener(
+    let server = Server::builder().add_service(EchoService).build();
+    let listener = Http2Listener::tcp(
         "127.0.0.1:0".parse().unwrap(),
         Arc::new(LocalServerCredentials::new()),
-        Http2Config::default(),
         rt,
     )
+    .bind()
     .await
     .unwrap();
     let port = (listener.local_addr() as &dyn Any)

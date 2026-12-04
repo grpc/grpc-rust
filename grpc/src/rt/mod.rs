@@ -84,7 +84,7 @@ pub fn test_runtime() -> GrpcRuntime {
 /// Cloning a `GrpcRuntime` is cheap; clones share the same underlying runtime.
 ///
 /// The underlying runtime must keep running for as long as anything using the
-/// `GrpcRuntime` exists, e.g. every channel and server created with it. Using
+/// `GrpcRuntime` exists, e.g. every channel and listener created with it. Using
 /// it after the underlying runtime has stopped is a programming error: it may
 /// panic, cause RPCs to fail, or cause them to hang.
 #[derive(Clone, Debug)]
@@ -234,7 +234,7 @@ pub(crate) mod unstable {
     /// Implementations are typically bound to an underlying executor or
     /// reactor (e.g. a specific Tokio runtime). That executor must keep running
     /// for as long as anything using this `Runtime` exists, e.g. every channel
-    /// and server created with it. If it stops, implementations need not
+    /// and server listener created with it. If it stops, implementations need not
     /// report an error: they may panic (e.g. when `sleep` is called or its
     /// result is polled) or silently drop spawned tasks, so RPCs may fail or
     /// hang. Methods that perform I/O return errors as usual.

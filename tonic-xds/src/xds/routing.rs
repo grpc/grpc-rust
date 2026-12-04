@@ -137,6 +137,7 @@ impl XdsRouter {
                         if !reuse {
                             let snapshot = Arc::new(RoutingSnapshot::new(
                                 Arc::clone(&config.route_config),
+                                Arc::clone(&config.listener_metadata),
                                 config.virtual_host_index,
                                 retry_factory.as_ref(),
                                 clusters.entries(&config.clusters),
@@ -346,6 +347,27 @@ impl Router for XdsRouter {
     }
 }
 
+/// Match the first route in `vh` that matches `(path, headers)`, returning its
+/// index and route config.
+pub(crate) fn match_route<'a>(
+    vh: &'a VirtualHostConfig,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> Option<(usize, &'a RouteConfig)> {
+    vh.routes
+        .iter()
+        .enumerate()
+        .find(|(_, route)| route_matches(route, path, headers))
+}
+
+/// Resolve the target cluster name from a matched route action.
+pub(crate) fn select_action_cluster(action: &RouteConfigAction) -> Option<&str> {
+    match action {
+        RouteConfigAction::Cluster(name) => Some(name.as_str()),
+        RouteConfigAction::WeightedClusters(clusters) => select_weighted_cluster(clusters),
+    }
+}
+
 /// Resolve a route decision from the given snapshot, authority, path, and headers.
 fn resolve_route(
     rc: &RoutingSnapshot,
@@ -356,18 +378,11 @@ fn resolve_route(
     let vh = rc
         .virtual_host()
         .ok_or_else(|| RoutingError::NoMatchingVirtualHost(authority.to_string()))?;
-    let (route_idx, route) = vh
-        .routes
-        .iter()
-        .enumerate()
-        .find(|(_, route)| route_matches(route, path, headers))
+    let (route_idx, route) = match_route(vh, path, headers)
         .ok_or_else(|| RoutingError::NoMatchingRoute(path.to_string()))?;
-    let cluster = match &route.action {
-        RouteConfigAction::Cluster(name) => name.clone(),
-        RouteConfigAction::WeightedClusters(clusters) => select_weighted_cluster(clusters)
-            .ok_or(RoutingError::EmptyWeightedClusters)?
-            .to_string(),
-    };
+    let cluster = select_action_cluster(&route.action)
+        .ok_or(RoutingError::EmptyWeightedClusters)?
+        .to_string();
 
     // A failed cluster still routes; the LB stage fails the attempt (gRFC A74).
     let (cluster_ref, cluster_cds) = match rc.cluster_entry(&cluster) {
@@ -1573,6 +1588,7 @@ mod tests {
         let ep1 = make_endpoints();
         cache.publish(Arc::new(XdsConfig {
             route_config: make_route_config("cluster-a"),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-a".to_string(),
@@ -1609,6 +1625,7 @@ mod tests {
         let ep2 = make_endpoints();
         cache.publish(Arc::new(XdsConfig {
             route_config: make_route_config("cluster-a"),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-a".to_string(),
@@ -1655,6 +1672,7 @@ mod tests {
                        resolution_note: Option<&str>| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
                     "cluster-a".to_string(),
@@ -1724,6 +1742,45 @@ mod tests {
             watches_rx.try_recv().is_err(),
             "cluster must not be rebuilt"
         );
+
+        // Listener-metadata-only update rebuilds RoutingSnapshot without recreating the cluster.
+        cache.publish(Arc::new(XdsConfig {
+            route_config: Arc::clone(&rc),
+            listener_metadata: Arc::new(crate::ListenerMetadata::from_encoded(
+                HashMap::from([("ext".into(), bytes::Bytes::from_static(b"v2"))]),
+                HashMap::new(),
+            )),
+            virtual_host_index: 0,
+            clusters: HashMap::from([(
+                "cluster-a".into(),
+                Ok(ClusterSnapshot {
+                    cluster: Arc::clone(&c1),
+                    endpoints: Some(Arc::clone(&ep1)),
+                    resolution_note: Some("LDS resource 'listener': NACKed".into()),
+                }),
+            )]),
+        }));
+        tokio::task::yield_now().await;
+        let meta_snapshot = router.snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&meta_snapshot, &snapshot));
+        assert_eq!(
+            meta_snapshot
+                .listener_metadata()
+                .filter_metadata("ext")
+                .as_deref(),
+            Some(&b"v2"[..])
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), async {
+                tokio::select! {
+                    _ = watches.cluster.next() => {}
+                    _ = watches.endpoints.next() => {}
+                }
+            })
+            .await
+            .is_err()
+        );
+        assert!(watches_rx.try_recv().is_err());
 
         // Removing the cluster from the route config drops its senders and closes both watches.
         cache.publish_route_config_for_test(make_route_config("cluster-b"));
@@ -1810,6 +1867,7 @@ mod tests {
         let cache = Arc::new(XdsCache::new());
         cache.publish(Arc::new(XdsConfig {
             route_config: Arc::clone(&rc),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([
                 ("healthy".to_string(), Ok(healthy_snap())),
@@ -1877,6 +1935,7 @@ mod tests {
         // If the healthy cluster later fails, its watches close cleanly.
         cache.publish(Arc::new(XdsConfig {
             route_config: Arc::clone(&rc),
+            listener_metadata: Default::default(),
             virtual_host_index: 0,
             clusters: HashMap::from([
                 (
@@ -1917,6 +1976,7 @@ mod tests {
                        endpoints: Option<Arc<EndpointsResource>>| {
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
                     "cluster-a".to_string(),
@@ -2037,6 +2097,7 @@ mod tests {
             });
             cache.publish(Arc::new(XdsConfig {
                 route_config: Arc::clone(&rc),
+                listener_metadata: Default::default(),
                 virtual_host_index: 0,
                 clusters: HashMap::from([
                     (
@@ -2178,7 +2239,13 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![route, simple_route("/", "c")],
         }]));
-        let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+        let snapshot = RoutingSnapshot::new(
+            rc,
+            Default::default(),
+            0,
+            &GrpcRetryClassifierFactory,
+            HashMap::new(),
+        );
         let mut headers = http::HeaderMap::new();
         headers.insert("x-key", "abc".parse().unwrap());
         for (path, want) in [
@@ -2209,7 +2276,13 @@ mod tests {
                 domains: vec!["*".into()],
                 routes: vec![route],
             }]));
-            let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+            let snapshot = RoutingSnapshot::new(
+                rc,
+                Default::default(),
+                0,
+                &GrpcRetryClassifierFactory,
+                HashMap::new(),
+            );
             let decision = resolve_route(&snapshot, "svc", "/", &http::HeaderMap::new()).unwrap();
             assert_eq!(decision.max_stream_duration, want, "{route_msd:?}");
         }

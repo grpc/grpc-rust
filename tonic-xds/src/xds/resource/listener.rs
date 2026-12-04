@@ -37,7 +37,7 @@ use xds_client::resource::TypeUrl;
 use xds_client::{Error, Resource};
 
 use super::proto_duration;
-use super::route_config::RouteConfigResource;
+use super::route_config::{ListenerMetadata, RouteConfigResource};
 
 /// How the listener obtains its route configuration.
 #[derive(Debug)]
@@ -61,6 +61,9 @@ pub(crate) struct ListenerResource {
     /// applied to routes that set no `RouteAction.max_stream_duration`. `None`
     /// when unset; `Some(ZERO)` means no limit.
     pub max_stream_duration: Option<Duration>,
+    /// Resource-level `Listener.metadata`, shared onto [`XdsConfig`](crate::XdsConfig)
+    /// and [`RoutingSnapshot`](crate::client::route::RoutingSnapshot).
+    pub metadata: Arc<ListenerMetadata>,
 }
 
 impl Resource for ListenerResource {
@@ -113,6 +116,12 @@ impl Resource for ListenerResource {
             Error::Validation("HttpConnectionManager missing route_specifier".into())
         })?;
 
+        let metadata = message
+            .metadata
+            .filter(|m| !m.filter_metadata.is_empty() || !m.typed_filter_metadata.is_empty())
+            .map(|m| Arc::new(ListenerMetadata::from_proto(m)))
+            .unwrap_or_else(ListenerMetadata::empty_arc);
+
         match route_specifier {
             RouteSpecifier::Rds(rds) => {
                 if rds.route_config_name.is_empty() {
@@ -122,6 +131,7 @@ impl Resource for ListenerResource {
                     name,
                     route_source: RouteSource::Rds(rds.route_config_name),
                     max_stream_duration,
+                    metadata,
                 })
             }
             RouteSpecifier::RouteConfig(route_config) => {
@@ -130,6 +140,7 @@ impl Resource for ListenerResource {
                     name,
                     route_source: RouteSource::Inline(Arc::new(validated)),
                     max_stream_duration,
+                    metadata,
                 })
             }
             RouteSpecifier::ScopedRoutes(_) => Err(Error::Validation(
@@ -324,5 +335,108 @@ mod tests {
         let listener = make_rds_listener_with_hcm("l", "rc", hcm_with_max_stream_duration(-1, 0));
         let err = ListenerResource::validate(listener).unwrap_err();
         assert!(err.to_string().contains("max_stream_duration"), "{err}");
+    }
+
+    #[test]
+    fn test_listener_metadata_preserved() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use envoy_types::pb::envoy::config::core::v3::Metadata;
+        use envoy_types::pb::envoy::config::route::v3::{
+            Route, RouteAction, RouteConfiguration, RouteMatch, VirtualHost, route, route_action,
+            route_match,
+        };
+        use envoy_types::pb::google::protobuf::{Struct, Value, value::Kind};
+
+        let meta_struct = Struct {
+            fields: HashMap::from([(
+                "mode".into(),
+                Value {
+                    kind: Some(Kind::StringValue("canary".into())),
+                },
+            )]),
+        };
+        let proto_metadata = Metadata {
+            filter_metadata: HashMap::from([("ext.cfg".into(), meta_struct.clone())]),
+            typed_filter_metadata: HashMap::from([(
+                "ext.typed".into(),
+                Any {
+                    type_url: "type.example/Cfg".into(),
+                    value: vec![1, 2, 3],
+                },
+            )]),
+        };
+
+        let mut rds = make_rds_listener("rds-l", "rc");
+        rds.metadata = Some(proto_metadata.clone());
+        let validated = ListenerResource::validate(rds).unwrap();
+        let raw1 = validated.metadata.filter_metadata("ext.cfg").unwrap();
+        let raw2 = validated.metadata.filter_metadata("ext.cfg").unwrap();
+        assert_eq!(raw1.as_ptr(), raw2.as_ptr());
+        assert_eq!(Struct::decode(raw1).unwrap(), meta_struct);
+        let typed = validated
+            .metadata
+            .typed_filter_metadata("ext.typed")
+            .unwrap();
+        assert_eq!(typed.type_url, "type.example/Cfg");
+        assert_eq!(typed.value.as_ref(), [1, 2, 3]);
+
+        // Inline route listener preserves metadata as well.
+        let hcm = HttpConnectionManager {
+            route_specifier: Some(RouteSpecifier::RouteConfig(RouteConfiguration {
+                name: "inline".into(),
+                virtual_hosts: vec![VirtualHost {
+                    name: "vh1".into(),
+                    domains: vec!["*".into()],
+                    routes: vec![Route {
+                        r#match: Some(RouteMatch {
+                            path_specifier: Some(route_match::PathSpecifier::Prefix("/".into())),
+                            ..Default::default()
+                        }),
+                        action: Some(route::Action::Route(RouteAction {
+                            cluster_specifier: Some(route_action::ClusterSpecifier::Cluster(
+                                "cluster-1".into(),
+                            )),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let inline = Listener {
+            name: "inline-l".into(),
+            api_listener: Some(ApiListener {
+                api_listener: Some(Any {
+                    type_url: "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager".into(),
+                    value: hcm.encode_to_vec(),
+                }),
+            }),
+            metadata: Some(proto_metadata),
+            ..Default::default()
+        };
+        assert_eq!(
+            Struct::decode(
+                ListenerResource::validate(inline)
+                    .unwrap()
+                    .metadata
+                    .filter_metadata("ext.cfg")
+                    .unwrap()
+            )
+            .unwrap(),
+            meta_struct
+        );
+
+        // Absent or empty metadata shares the singleton empty Arc.
+        let none_meta = ListenerResource::validate(make_rds_listener("l1", "rc")).unwrap();
+        let mut empty_proto = make_rds_listener("l2", "rc");
+        empty_proto.metadata = Some(Metadata::default());
+        let empty_meta = ListenerResource::validate(empty_proto).unwrap();
+        assert!(none_meta.metadata.is_empty());
+        assert!(Arc::ptr_eq(&none_meta.metadata, &empty_meta.metadata));
     }
 }

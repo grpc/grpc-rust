@@ -25,7 +25,7 @@
 //! Validated RouteConfiguration resource (RDS).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -60,10 +60,11 @@ pub struct TypedMetadata {
 /// their own prost messages.
 ///
 /// This is the spec-native carrier for extensions that ride on standard xDS
-/// `metadata`, surfaced so that a pre-route interceptor (or other consumer) can
-/// read config attached to the `RouteConfiguration`.
+/// `metadata`, surfaced so that a pre-route interceptor or [`XdsConfig`]
+/// watcher can read config attached to a `RouteConfiguration` or `Listener`.
 ///
 /// [`envoy.config.core.v3.Metadata`]: https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/core/v3/base.proto#envoy-v3-api-msg-config-core-v3-metadata
+/// [`XdsConfig`]: crate::XdsConfig
 #[derive(Debug, Clone, Default)]
 pub struct RouteConfigMetadata {
     /// Encoded `google.protobuf.Struct` bytes, keyed by `filter_metadata` namespace.
@@ -71,6 +72,11 @@ pub struct RouteConfigMetadata {
     /// Typed `google.protobuf.Any` entries, keyed by `typed_filter_metadata` namespace.
     typed_filter_metadata: HashMap<String, TypedMetadata>,
 }
+
+/// Read-only view over a `Listener`'s `metadata` ([`envoy.config.core.v3.Metadata`]).
+///
+/// [`envoy.config.core.v3.Metadata`]: https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/core/v3/base.proto#envoy-v3-api-msg-config-core-v3-metadata
+pub type ListenerMetadata = RouteConfigMetadata;
 
 impl RouteConfigMetadata {
     /// Returns the encoded untyped `filter_metadata` `google.protobuf.Struct` for
@@ -112,6 +118,16 @@ impl RouteConfigMetadata {
             filter_metadata,
             typed_filter_metadata,
         }
+    }
+
+    /// Shared empty `Arc<Self>` to avoid allocating and preserve pointer equality.
+    pub(crate) fn empty_arc() -> Arc<Self> {
+        static EMPTY: OnceLock<Arc<RouteConfigMetadata>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::new(Self::default())))
+    }
+
+    pub(crate) fn arc_eq(a: &Arc<Self>, b: &Arc<Self>) -> bool {
+        Arc::ptr_eq(a, b) || (a.is_empty() && b.is_empty())
     }
 
     /// Builds the view from an xDS `Metadata`, pre-encoding each namespace's

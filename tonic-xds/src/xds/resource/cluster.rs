@@ -37,10 +37,6 @@ use super::security::{ClusterSecurityConfig, parse_transport_socket};
 // Re-exported so other modules keep using the `cluster::LbPolicy` path.
 pub(crate) use super::lb_policy::{LbPolicy, LeastRequestSettings, RingHashSettings};
 
-/// Gate for accepting RING_HASH clusters. Flip to `true` once ring-hash is wired
-/// into the client; until then such clusters are NACKed.
-const RING_HASH_ENABLED: bool = false;
-
 /// Validated Cluster resource.
 #[derive(Debug, Clone)]
 pub(crate) struct ClusterResource {
@@ -92,11 +88,7 @@ impl Resource for ClusterResource {
                 LbPolicy::LeastRequest(LeastRequestSettings::validate(message.lb_config)?)
             }
             Ok(cluster::LbPolicy::RingHash) => {
-                let settings = RingHashSettings::validate(message.lb_config)?;
-                if !RING_HASH_ENABLED {
-                    return Err(Error::Validation("RING_HASH is not yet supported".into()));
-                }
-                LbPolicy::RingHash(settings)
+                LbPolicy::RingHash(RingHashSettings::validate(message.lb_config)?)
             }
             _ => {
                 return Err(Error::Validation(format!(
@@ -324,22 +316,17 @@ mod tests {
     }
 
     #[test]
-    fn test_ring_hash_lb_policy_nacked_while_disabled() {
-        // Valid ring-hash config is still rejected until RING_HASH_ENABLED is
-        // flipped. Detailed config validation is covered in `lb_policy`.
+    fn test_ring_hash_lb_policy() {
         let cluster = Cluster {
             name: "rh-cluster".to_string(),
             lb_policy: cluster::LbPolicy::RingHash as i32,
             ..Default::default()
         };
-        let result = ClusterResource::validate(cluster);
-        if RING_HASH_ENABLED {
-            let validated = result.unwrap();
-            assert!(matches!(validated.lb_policy, LbPolicy::RingHash(_)));
-        } else {
-            let err = result.unwrap_err();
-            assert!(err.to_string().contains("RING_HASH is not yet supported"));
-        }
+        let validated = ClusterResource::validate(cluster).unwrap();
+        assert_eq!(
+            validated.lb_policy,
+            LbPolicy::RingHash(RingHashSettings::validate(None).unwrap())
+        );
     }
 
     #[test]

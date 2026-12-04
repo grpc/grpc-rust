@@ -82,19 +82,23 @@ impl Resource for ClusterResource {
             .map(|eds| eds.service_name)
             .filter(|s| !s.is_empty());
 
-        let lb_policy = match cluster::LbPolicy::try_from(message.lb_policy) {
-            Ok(cluster::LbPolicy::RoundRobin) => LbPolicy::RoundRobin,
-            Ok(cluster::LbPolicy::LeastRequest) => {
-                LbPolicy::LeastRequest(LeastRequestSettings::validate(message.lb_config)?)
-            }
-            Ok(cluster::LbPolicy::RingHash) => {
-                LbPolicy::RingHash(RingHashSettings::validate(message.lb_config)?)
-            }
-            _ => {
-                return Err(Error::Validation(format!(
-                    "unsupported load balancing policy: {}",
-                    message.lb_policy
-                )));
+        let lb_policy = if let Some(policy) = message.load_balancing_policy {
+            LbPolicy::from_extensions(policy)?
+        } else {
+            match cluster::LbPolicy::try_from(message.lb_policy) {
+                Ok(cluster::LbPolicy::RoundRobin) => LbPolicy::RoundRobin,
+                Ok(cluster::LbPolicy::LeastRequest) => {
+                    LbPolicy::LeastRequest(LeastRequestSettings::validate(message.lb_config)?)
+                }
+                Ok(cluster::LbPolicy::RingHash) => {
+                    LbPolicy::RingHash(RingHashSettings::validate(message.lb_config)?)
+                }
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "unsupported load balancing policy: {}",
+                        message.lb_policy
+                    )));
+                }
             }
         };
 
@@ -298,6 +302,48 @@ mod tests {
                 max_requests: Some(7),
             },
         );
+    }
+
+    #[test]
+    fn a52_overrides_unsupported_or_invalid_legacy_policy() {
+        use crate::testutil::load_balancing_policy;
+        use envoy_types::pb::envoy::extensions::load_balancing_policies::round_robin::v3::RoundRobin;
+        use envoy_types::pb::google::protobuf::UInt32Value;
+        use envoy_types::util::pack_any;
+
+        for policy in [cluster::LbPolicy::Maglev, cluster::LbPolicy::LeastRequest] {
+            let legacy = Cluster {
+                lb_policy: policy as i32,
+                lb_config: Some(cluster::LbConfig::LeastRequestLbConfig(
+                    cluster::LeastRequestLbConfig {
+                        choice_count: Some(UInt32Value { value: 1 }),
+                        ..Default::default()
+                    },
+                )),
+                ..make_cluster("c")
+            };
+            assert!(matches!(
+                ClusterResource::validate(legacy.clone()),
+                Err(Error::Validation(_))
+            ));
+            let validated = ClusterResource::validate(Cluster {
+                load_balancing_policy: Some(load_balancing_policy([pack_any(
+                    RoundRobin::default(),
+                )])),
+                ..legacy
+            })
+            .unwrap();
+            assert_eq!(validated.lb_policy, LbPolicy::RoundRobin);
+        }
+
+        let empty = Cluster {
+            load_balancing_policy: Some(Default::default()),
+            ..make_cluster("c")
+        };
+        assert!(matches!(
+            ClusterResource::validate(empty),
+            Err(Error::Validation(_))
+        ));
     }
 
     #[test]

@@ -201,7 +201,6 @@ mod tests {
     use crate::rt::BoxEndpoint;
     use crate::rt::EndpointListener;
     use crate::rt::TcpOptions;
-    use crate::rt::UnixSocketOptions;
     use crate::rt::test_runtime;
     use crate::server::Listener;
     use crate::server::ListenerAddress;
@@ -273,6 +272,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_accepts_connection() {
+        use crate::rt::UnixSocketOptions;
+
         let rt = test_runtime();
         let dir = tempdir().unwrap();
         let path = dir.path().join("hyper.sock");

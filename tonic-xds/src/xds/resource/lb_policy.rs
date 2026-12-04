@@ -25,9 +25,14 @@
 //! Cluster load-balancing policy (CDS) and ring-hash / least-request config
 //! validation.
 
-use envoy_types::pb::envoy::config::cluster::v3::cluster::{
-    self, ring_hash_lb_config::HashFunction,
+use envoy_types::pb::envoy::config::cluster::v3::{LoadBalancingPolicy, cluster};
+use envoy_types::pb::envoy::extensions::load_balancing_policies::{
+    least_request::v3::LeastRequest,
+    ring_hash::v3::{RingHash, ring_hash},
+    round_robin::v3::RoundRobin,
 };
+use envoy_types::pb::google::protobuf::{Any, UInt32Value, UInt64Value};
+use prost::Name;
 use xds_client::Error;
 
 /// Load balancing policies.
@@ -40,11 +45,51 @@ pub(crate) enum LbPolicy {
     RingHash(RingHashSettings),
 }
 
-/// Validated gRFC A48 least-request config parsed from `least_request_lb_config`.
-///
-/// The field is private so a `LeastRequestSettings` can only be obtained from
-/// [`LeastRequestSettings::validate`] or [`Default`] — i.e. the choice count is
-/// always within bounds.
+impl LbPolicy {
+    /// gRFC A52: select the first supported extension. Only an unrecognized
+    /// type permits fallback; malformed entries or supported configs NACK.
+    pub(super) fn from_extensions(policy: LoadBalancingPolicy) -> xds_client::Result<Self> {
+        if policy.policies.is_empty() {
+            return Err(Error::Validation(
+                "load_balancing_policy.policies is empty".into(),
+            ));
+        }
+        for (i, entry) in policy.policies.into_iter().enumerate() {
+            let ext = entry.typed_extension_config.ok_or_else(|| {
+                Error::Validation(format!(
+                    "load_balancing_policy.policies[{i}] missing typed_extension_config"
+                ))
+            })?;
+            let any = ext.typed_config.ok_or_else(|| {
+                Error::Validation(format!(
+                    "load_balancing_policy.policies[{i}] missing typed_config"
+                ))
+            })?;
+            if any.type_url == RoundRobin::type_url() {
+                decode::<RoundRobin>(&any)?;
+                return Ok(Self::RoundRobin);
+            }
+            if any.type_url == LeastRequest::type_url() {
+                let config = decode::<LeastRequest>(&any)?;
+                return LeastRequestSettings::from_choice_count(config.choice_count)
+                    .map(Self::LeastRequest);
+            }
+            if any.type_url == RingHash::type_url() {
+                return RingHashSettings::from_extension(decode(&any)?).map(Self::RingHash);
+            }
+        }
+        Err(Error::Validation(
+            "no supported policy in load_balancing_policy".into(),
+        ))
+    }
+}
+
+fn decode<M: Name + Default>(any: &Any) -> xds_client::Result<M> {
+    M::decode(any.value.as_slice())
+        .map_err(|e| Error::Validation(format!("failed to decode {}: {e}", any.type_url)))
+}
+
+/// Validated gRFC A48 least-request config from legacy CDS or an A52 extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeastRequestSettings {
     choice_count: u32,
@@ -70,20 +115,17 @@ impl LeastRequestSettings {
 
     /// Validate a Cluster's `lb_config` oneof as `least_request_lb_config`
     /// (gRFC A48).
-    ///
-    /// An unset `choice_count` takes the default of 2, a value below 2 is
-    /// rejected and a value above 10 is clamped to 10. `active_request_bias`
-    /// and `slow_start_config` only apply to Envoy's weighted algorithm, which
-    /// A48 leaves out, so they are ignored.
     pub(crate) fn validate(lb_config: Option<cluster::LbConfig>) -> xds_client::Result<Self> {
-        let choice_count = match lb_config {
-            Some(cluster::LbConfig::LeastRequestLbConfig(c)) => c
-                .choice_count
-                .map_or(LEAST_REQUEST_MIN_CHOICE_COUNT, |v| v.value),
-            // No least_request_lb_config → defaults.
-            _ => LEAST_REQUEST_MIN_CHOICE_COUNT,
-        };
+        match lb_config {
+            Some(cluster::LbConfig::LeastRequestLbConfig(c)) => {
+                Self::from_choice_count(c.choice_count)
+            }
+            _ => Ok(Self::default()),
+        }
+    }
 
+    fn from_choice_count(choice_count: Option<UInt32Value>) -> xds_client::Result<Self> {
+        let choice_count = choice_count.map_or(LEAST_REQUEST_MIN_CHOICE_COUNT, |v| v.value);
         if choice_count < LEAST_REQUEST_MIN_CHOICE_COUNT {
             return Err(Error::Validation(format!(
                 "least_request choice_count ({choice_count}) is below the minimum of \
@@ -97,10 +139,7 @@ impl LeastRequestSettings {
     }
 }
 
-/// Validated gRFC A42 ring-hash sizing parsed from `ring_hash_lb_config`.
-///
-/// Fields are private so a `RingHashSettings` can only be obtained from
-/// [`RingHashSettings::validate`] — i.e. every value is already within bounds.
+/// Validated gRFC A42 ring bounds from legacy CDS or an A52 extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RingHashSettings {
     min_ring_size: u64,
@@ -134,6 +173,7 @@ impl RingHashSettings {
     /// defaults (1024 / 8M); the resolved bounds are then clamped to the local
     /// cap.
     pub(crate) fn validate(lb_config: Option<cluster::LbConfig>) -> xds_client::Result<Self> {
+        use cluster::ring_hash_lb_config::HashFunction;
         let (min_field, max_field, hash_function) = match lb_config {
             Some(cluster::LbConfig::RingHashLbConfig(c)) => {
                 (c.minimum_ring_size, c.maximum_ring_size, c.hash_function)
@@ -157,6 +197,28 @@ impl RingHashSettings {
             }
         }
 
+        Self::from_sizes(min_field, max_field)
+    }
+
+    fn from_extension(config: RingHash) -> xds_client::Result<Self> {
+        // The extension's enum is distinct from the legacy enum: 0 is DEFAULT_HASH.
+        use ring_hash::HashFunction::{DefaultHash, XxHash};
+        if !matches!(
+            ring_hash::HashFunction::try_from(config.hash_function),
+            Ok(DefaultHash | XxHash)
+        ) {
+            return Err(Error::Validation(format!(
+                "unsupported ring_hash hash function: {}",
+                config.hash_function
+            )));
+        }
+        Self::from_sizes(config.minimum_ring_size, config.maximum_ring_size)
+    }
+
+    fn from_sizes(
+        min_field: Option<UInt64Value>,
+        max_field: Option<UInt64Value>,
+    ) -> xds_client::Result<Self> {
         let min = min_field.map_or(RING_HASH_DEFAULT_MIN_SIZE, |v| v.value);
         let max = max_field.map_or(RING_HASH_SIZE_CEILING, |v| v.value);
         if min == 0 || max == 0 {
@@ -187,8 +249,146 @@ impl RingHashSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::load_balancing_policy;
     use envoy_types::pb::envoy::config::core::v3::RuntimeDouble;
-    use envoy_types::pb::google::protobuf::{UInt32Value, UInt64Value};
+    use envoy_types::util::pack_any;
+
+    fn extensions(configs: impl IntoIterator<Item = Any>) -> xds_client::Result<LbPolicy> {
+        LbPolicy::from_extensions(load_balancing_policy(configs))
+    }
+
+    #[test]
+    fn a52_selects_first_supported_policy() {
+        let unsupported = [
+            "envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality",
+            "envoy.extensions.load_balancing_policies.pick_first.v3.PickFirst",
+            "envoy.extensions.load_balancing_policies.maglev.v3.Maglev",
+            "envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin",
+            "xds.type.v3.TypedStruct",
+            "udpa.type.v1.TypedStruct",
+        ].map(|name| Any { type_url: format!("type.googleapis.com/{name}"), value: vec![0xff] });
+        assert!(matches!(
+            extensions(unsupported.clone()),
+            Err(Error::Validation(_))
+        ));
+        let rr = pack_any(RoundRobin::default());
+        assert_eq!(
+            extensions(unsupported.into_iter().chain([rr.clone()])).unwrap(),
+            LbPolicy::RoundRobin
+        );
+        assert_eq!(
+            extensions([pack_any(RingHash::default()), rr]).unwrap(),
+            LbPolicy::RingHash(RingHashSettings::validate(None).unwrap())
+        );
+    }
+
+    #[test]
+    fn a52_rejects_malformed_entries_without_falling_through() {
+        use envoy_types::pb::envoy::config::cluster::v3::load_balancing_policy::Policy;
+        for entry in [
+            Policy::default(),
+            Policy {
+                typed_extension_config: Some(Default::default()),
+            },
+        ] {
+            let mut list = load_balancing_policy([pack_any(RoundRobin::default())]);
+            list.policies.insert(0, entry);
+            assert!(matches!(
+                LbPolicy::from_extensions(list),
+                Err(Error::Validation(_))
+            ));
+        }
+        for type_url in [
+            RoundRobin::type_url(),
+            LeastRequest::type_url(),
+            RingHash::type_url(),
+        ] {
+            let malformed = Any {
+                type_url,
+                value: vec![0xff],
+            };
+            assert!(matches!(
+                extensions([malformed, pack_any(RoundRobin::default())]),
+                Err(Error::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a52_least_request_validates_choice_count() {
+        for (count, expected) in [
+            (None, Some(2)),
+            (Some(6), Some(6)),
+            (Some(11), Some(10)),
+            (Some(1), None),
+        ] {
+            let config = LeastRequest {
+                choice_count: count.map(|value| UInt32Value { value }),
+                ..Default::default()
+            };
+            let result = extensions([pack_any(config), pack_any(RoundRobin::default())]);
+            match expected {
+                Some(choice_count) => assert_eq!(
+                    result.unwrap(),
+                    LbPolicy::LeastRequest(LeastRequestSettings { choice_count })
+                ),
+                None => assert!(matches!(result, Err(Error::Validation(_)))),
+            }
+        }
+    }
+
+    #[test]
+    fn a52_ring_hash_uses_extension_hash_function_numbers() {
+        use ring_hash::HashFunction::*;
+        for (function, supported) in [
+            (DefaultHash as i32, true),
+            (XxHash as i32, true),
+            (MurmurHash2 as i32, false),
+            (99, false),
+        ] {
+            let ring = RingHash {
+                hash_function: function,
+                ..Default::default()
+            };
+            let result = extensions([pack_any(ring), pack_any(RoundRobin::default())]);
+            if supported {
+                assert!(matches!(result, Ok(LbPolicy::RingHash(_))));
+            } else {
+                assert!(matches!(result, Err(Error::Validation(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn a52_ring_hash_validates_bounds_before_clamping() {
+        for (min, max, expected) in [
+            (None, None, Some((1024, 4096))),
+            (Some(32), Some(64), Some((32, 64))),
+            (Some(RING_HASH_SIZE_CEILING), None, Some((4096, 4096))),
+            (Some(0), None, None),
+            (None, Some(0), None),
+            (Some(RING_HASH_SIZE_CEILING + 1), None, None),
+            (None, Some(RING_HASH_SIZE_CEILING + 1), None),
+            (Some(6000), Some(5000), None),
+        ] {
+            let ring = RingHash {
+                minimum_ring_size: min.map(ring_size),
+                maximum_ring_size: max.map(ring_size),
+                ..Default::default()
+            };
+            let result = extensions([pack_any(ring), pack_any(RoundRobin::default())]);
+            match expected {
+                Some((min_ring_size, max_ring_size)) => assert_eq!(
+                    result.unwrap(),
+                    LbPolicy::RingHash(RingHashSettings {
+                        min_ring_size,
+                        max_ring_size
+                    })
+                ),
+                None => assert!(matches!(result, Err(Error::Validation(_)))),
+            }
+        }
+    }
 
     fn ring_size(value: u64) -> UInt64Value {
         UInt64Value { value }

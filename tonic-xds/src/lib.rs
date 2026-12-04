@@ -224,6 +224,7 @@
 //! | xDS config dump via CSDS ([`CsdsService`]) | [A40] | Supported |
 //! | Ring-hash load balancing | [A42] | Header affinity (uniform weights) with [`LbBackend::XdsLb`], not the default [`LbBackend::TowerP2c`] |
 //! | Least-request load balancing | [A48] | Supported by [`LbBackend::XdsLb`] |
+//! | CDS `load_balancing_policy` | [A52] | Built-in RoundRobin, LeastRequest and RingHash; no custom policies, TypedStruct or WrrLocality |
 //! | Dual-stack endpoints (multiple addresses per endpoint) | [A61] | Planned |
 //!
 //! ## Connecting ahead of traffic
@@ -264,11 +265,14 @@
 //! [`LbBackend::XdsLb`] selects this crate's own balancer instead, which
 //! receives unconnected endpoints plus a connector and so owns the connection
 //! lifecycle — the prerequisite for ejecting outliers and for pluggable
-//! pickers such as ring-hash. Its picker follows each cluster's CDS
-//! `lb_policy`: power-of-two-choices for `ROUND_ROBIN`, least-request
+//! pickers such as ring-hash. Its picker follows each cluster's CDS policy:
+//! power-of-two-choices for `ROUND_ROBIN`, least-request
 //! ([A48]) for `LEAST_REQUEST` (sampling `choice_count` endpoints, 2 by
 //! default), and ring hash ([A42]) for `RING_HASH`. Ring hash uses RDS header
 //! policies without rewrites and falls back to a random hash if none produce one.
+//! If CDS supplies a `load_balancing_policy` list ([A52]), the first supported
+//! policy takes precedence over the legacy `lb_policy`; invalid supported
+//! policies are rejected, not skipped.
 //! The default backend picks by power-of-two-choices whatever the policy.
 //! `XdsLb` is still maturing: outlier detection is compiled in but left disabled.
 //!
@@ -320,6 +324,7 @@
 //! [A40]: https://github.com/grpc/proposal/blob/master/A40-csds-support.md
 //! [A42]: https://github.com/grpc/proposal/blob/master/A42-xds-ring-hash-lb-policy.md
 //! [A48]: https://github.com/grpc/proposal/blob/master/A48-xds-least-request-lb-policy.md
+//! [A52]: https://github.com/grpc/proposal/blob/master/A52-xds-custom-lb-policies.md
 //! [A61]: https://github.com/grpc/proposal/blob/master/A61-IPv4-IPv6-dualstack-backends.md
 //! [A63]: https://github.com/grpc/proposal/blob/master/A63-xds-string-matcher-ignore-case.md
 //! [A65]: https://github.com/grpc/proposal/blob/master/A65-xds-mtls-creds-in-bootstrap.md

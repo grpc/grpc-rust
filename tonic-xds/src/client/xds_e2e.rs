@@ -1461,7 +1461,39 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn xds_channel_e2e_ring_hash_and_in_place_cds_updates() {
-        let ring = lb_cluster(cluster::LbPolicy::RingHash, None);
+        ring_hash_and_in_place_updates(
+            lb_cluster(cluster::LbPolicy::RingHash, None),
+            lb_cluster(cluster::LbPolicy::LeastRequest, None),
+            lb_cluster(cluster::LbPolicy::RoundRobin, None),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xds_channel_e2e_a52_ring_hash_and_in_place_cds_updates() {
+        use crate::testutil::load_balancing_policy;
+        use envoy_types::pb::envoy::extensions::load_balancing_policies::{
+            least_request::v3::LeastRequest, ring_hash::v3::RingHash, round_robin::v3::RoundRobin,
+        };
+        use envoy_types::util::pack_any;
+
+        let cluster = |config| Cluster {
+            load_balancing_policy: Some(load_balancing_policy([config])),
+            ..config::build_cluster("my-cluster")
+        };
+        ring_hash_and_in_place_updates(
+            cluster(pack_any(RingHash::default())),
+            cluster(pack_any(LeastRequest::default())),
+            cluster(pack_any(RoundRobin::default())),
+        )
+        .await;
+    }
+
+    async fn ring_hash_and_in_place_updates(
+        ring: Cluster,
+        least_request: Cluster,
+        round_robin: Cluster,
+    ) {
         let mut env = parking_env(ring.clone()).await;
 
         // Warm-up reached every endpoint without a header (random fallback).
@@ -1487,7 +1519,7 @@ mod test {
             .unwrap();
         let idle_key = &keys[(busy + 1) % keys.len()];
 
-        env.set_cluster(lb_cluster(cluster::LbPolicy::LeastRequest, None));
+        env.set_cluster(least_request);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let (owner, peer) = env.probe(Some(idle_key)).await;
@@ -1500,7 +1532,7 @@ mod test {
         .await
         .expect("only least-request can send the idle key to the busy backend");
 
-        env.set_cluster(lb_cluster(cluster::LbPolicy::RoundRobin, None));
+        env.set_cluster(round_robin);
         tokio::time::timeout(Duration::from_secs(10), async {
             while env.busy_hits(500).await != 0 {}
         })

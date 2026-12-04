@@ -81,7 +81,7 @@ static INIT: Once = Once::new();
 
 fn init_provider() {
     INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -187,6 +187,11 @@ async fn grpc_invoke_tonic_unary_tls() {
         addr.to_string()
     );
     assert_eq!(connection_info.security_info().security_protocol(), "tls");
+    assert_eq!(
+        connection_info.security_info().security_level(),
+        SecurityLevel::PrivacyAndIntegrity
+    );
+    assert_eq!(connection_info.security_info().scheme(), "https");
 
     assert!(
         trailers.connection_info().is_none(),

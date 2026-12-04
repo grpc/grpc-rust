@@ -142,23 +142,32 @@ pub enum SecurityLevel {
 pub struct SecurityInfo {
     security_protocol: &'static str,
     security_level: SecurityLevel,
+    scheme: &'static str,
     /// Stores extra data derived from the underlying protocol.
     attributes: Attributes,
 }
 
 impl SecurityInfo {
-    /// Creates a new SecurityInfo for the security protocol given.
+    /// Creates a new `SecurityInfo` for the security protocol given, with
+    /// [`SecurityLevel::NoSecurity`] and the `"http"` URI `:scheme`.
     pub fn new(security_protocol: &'static str) -> Self {
         Self {
             security_protocol,
             security_level: SecurityLevel::NoSecurity,
+            scheme: "http",
             attributes: Attributes::new(),
         }
     }
 
-    /// Sets the security level of this `SecurityInfo`.
-    pub fn with_security_level(mut self, security_level: SecurityLevel) -> Self {
+    /// Sets the security level and URI `:scheme` (e.g., `"http"` or `"https"`)
+    /// of this `SecurityInfo`.
+    pub fn with_security_level_and_scheme(
+        mut self,
+        security_level: SecurityLevel,
+        scheme: &'static str,
+    ) -> Self {
         self.security_level = security_level;
+        self.scheme = scheme;
         self
     }
 
@@ -170,6 +179,12 @@ impl SecurityInfo {
     /// Returns the security level of this `SecurityInfo`.
     pub fn security_level(&self) -> SecurityLevel {
         self.security_level
+    }
+
+    /// Returns the URI `:scheme` of this `SecurityInfo` (e.g., `"http"` or
+    /// `"https"`).
+    pub fn scheme(&self) -> &'static str {
+        self.scheme
     }
 
     /// Returns the attributes of this `SecurityInfo`.
@@ -268,6 +283,23 @@ impl ProtocolInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_info_defaults_and_builder() {
+        let info = SecurityInfo::new("insecure");
+        assert_eq!(info.security_protocol(), "insecure");
+        assert_eq!(info.security_level(), SecurityLevel::NoSecurity);
+        assert_eq!(info.scheme(), "http");
+
+        let tls_info = SecurityInfo::new("tls")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "https");
+        assert_eq!(tls_info.security_protocol(), "tls");
+        assert_eq!(
+            tls_info.security_level(),
+            SecurityLevel::PrivacyAndIntegrity
+        );
+        assert_eq!(tls_info.scheme(), "https");
+    }
 
     #[test]
     fn authority_host_port_str() {

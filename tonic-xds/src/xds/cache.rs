@@ -366,6 +366,7 @@ mod tests {
                 name: "vh1".to_string(),
                 domains: vec!["*".to_string()],
                 routes: vec![RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".to_string()),
                         headers: vec![],
@@ -436,7 +437,7 @@ mod tests {
         let first = watch.next().await.unwrap();
         assert!(Arc::ptr_eq(&first, &initial));
 
-        let updated = make_cluster("c1", LbPolicy::LeastRequest);
+        let updated = make_cluster("c1", LbPolicy::LeastRequest(Default::default()));
         tx.send(Arc::clone(&updated));
         let second = watch.next().await.unwrap();
         assert!(Arc::ptr_eq(&second, &updated));
@@ -454,7 +455,7 @@ mod tests {
         assert!(woken.is_err(), "unchanged Arc should not notify watcher");
 
         // Sending a distinct Arc wakes the watcher immediately.
-        let c2 = make_cluster("c1", LbPolicy::LeastRequest);
+        let c2 = make_cluster("c1", LbPolicy::LeastRequest(Default::default()));
         tx.send(Arc::clone(&c2));
         let next = watch.next().await.unwrap();
         assert!(Arc::ptr_eq(&next, &c2));

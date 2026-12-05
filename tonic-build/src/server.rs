@@ -118,6 +118,28 @@ pub(crate) fn generate_internal<T: Service>(
         }
     };
 
+    let unimplemented_response = quote! {
+        Box::pin(async move {
+            let mut response = http::Response::new(tonic::body::Body::default());
+            let headers = response.headers_mut();
+            headers.insert(tonic::Status::GRPC_STATUS, (tonic::Code::Unimplemented as i32).into());
+            headers.insert(http::header::CONTENT_TYPE, tonic::metadata::GRPC_CONTENT_TYPE);
+            Ok(response)
+        })
+    };
+
+    let call_body = if methods.is_empty() {
+        unimplemented_response
+    } else {
+        quote! {
+            match req.uri().path() {
+                #methods
+
+                _ => #unimplemented_response,
+            }
+        }
+    };
+
     quote! {
         /// Generated server implementations.
         #(#mod_attributes)*
@@ -187,17 +209,7 @@ pub(crate) fn generate_internal<T: Service>(
                 }
 
                 fn call(&mut self, req: http::Request<B>) -> Self::Future {
-                    match req.uri().path() {
-                        #methods
-
-                        _ => Box::pin(async move {
-                            let mut response = http::Response::new(tonic::body::Body::default());
-                            let headers = response.headers_mut();
-                            headers.insert(tonic::Status::GRPC_STATUS, (tonic::Code::Unimplemented as i32).into());
-                            headers.insert(http::header::CONTENT_TYPE, tonic::metadata::GRPC_CONTENT_TYPE);
-                            Ok(response)
-                        }),
-                    }
+                    #call_body
                 }
             }
 
@@ -708,5 +720,89 @@ fn generate_streaming<T: Method>(
         };
 
         Box::pin(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::code_gen::CodeGenBuilder;
+    use crate::manual::{Method, Service};
+    use quote::ToTokens;
+
+    fn extract_service_call_body(tokens: proc_macro2::TokenStream) -> syn::Block {
+        let file: syn::File = syn::parse2(tokens).expect("generated code should parse");
+        let Some(syn::Item::Mod(item_mod)) = file.items.into_iter().next() else {
+            panic!("expected generated server module");
+        };
+        let (_, items) = item_mod.content.expect("expected inline module");
+        for item in items {
+            let syn::Item::Impl(item_impl) = item else {
+                continue;
+            };
+            let Some((_, trait_path, _)) = item_impl.trait_ else {
+                continue;
+            };
+            if trait_path
+                .segments
+                .last()
+                .is_some_and(|seg| seg.ident == "Service")
+            {
+                for impl_item in item_impl.items {
+                    if let syn::ImplItem::Fn(func) = impl_item
+                        && func.sig.ident == "call"
+                    {
+                        return func.block;
+                    }
+                }
+            }
+        }
+        panic!("expected Service::call in generated server module");
+    }
+
+    #[test]
+    fn empty_service_omits_match_in_call() {
+        let service = Service::builder().name("Empty").package("test").build();
+        let tokens = CodeGenBuilder::new().generate_server(&service, "");
+        let block = extract_service_call_body(tokens);
+
+        assert_eq!(block.stmts.len(), 1);
+        assert!(
+            !matches!(block.stmts[0], syn::Stmt::Expr(syn::Expr::Match(_), None)),
+            "empty service should not emit single-arm match: {}",
+            block.to_token_stream()
+        );
+        assert!(
+            block
+                .to_token_stream()
+                .to_string()
+                .contains("Unimplemented"),
+            "empty service call() should still return Unimplemented"
+        );
+    }
+
+    #[test]
+    fn non_empty_service_keeps_match_in_call() {
+        let service = Service::builder()
+            .name("Greeter")
+            .package("test")
+            .method(
+                Method::builder()
+                    .name("say_hello")
+                    .route_name("SayHello")
+                    .input_type("crate::Req")
+                    .output_type("crate::Resp")
+                    .codec_path("crate::Codec")
+                    .build(),
+            )
+            .build();
+        let tokens = CodeGenBuilder::new().generate_server(&service, "");
+        let block = extract_service_call_body(tokens);
+
+        assert_eq!(block.stmts.len(), 1);
+        assert!(
+            matches!(block.stmts[0], syn::Stmt::Expr(syn::Expr::Match(_), None)),
+            "non-empty service should dispatch via match: {}",
+            block.to_token_stream()
+        );
     }
 }

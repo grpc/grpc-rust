@@ -1667,13 +1667,13 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
     let rt = test_runtime();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hyper.sock");
+    let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let listener = Http2Listener::unix(
-        path.clone(),
+        socket,
         Arc::new(crate::credentials::LocalServerCredentials::new()),
         rt.clone(),
     )
-    .bind()
-    .await
+    .build()
     .unwrap();
     let (info_tx, info_rx) = oneshot::channel();
     let handler = Arc::new(CaptureConnectionInfoHandle {

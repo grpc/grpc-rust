@@ -162,19 +162,19 @@ impl GrpcRuntime {
         self.inner.unix_stream(path, opts)
     }
 
-    pub(crate) fn tcp_listener(
+    pub(crate) fn tcp_listener_from_std(
         &self,
-        addr: SocketAddr,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        self.inner.tcp_listener(addr)
+        listener: std::net::TcpListener,
+    ) -> Result<Box<dyn EndpointListener>, String> {
+        self.inner.tcp_listener_from_std(listener)
     }
 
-    pub(crate) fn unix_listener(
+    #[cfg(unix)]
+    pub(crate) fn unix_listener_from_std(
         &self,
-        path: PathBuf,
-        opts: UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        self.inner.unix_listener(path, opts)
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Box<dyn EndpointListener>, String> {
+        self.inner.unix_listener_from_std(listener)
     }
 }
 
@@ -276,18 +276,29 @@ pub(crate) mod unstable {
             })
         }
 
-        /// Binds a TCP listener to the given address.
-        fn tcp_listener(
+        /// Adopts an already-bound TCP listener, accepting its connections on
+        /// this runtime.
+        ///
+        /// The caller binds and configures `listener`; it may be in blocking or
+        /// non-blocking mode. Implementations must switch it to non-blocking
+        /// mode as needed, and must not require being called from within the
+        /// runtime's context.
+        fn tcp_listener_from_std(
             &self,
-            addr: SocketAddr,
-        ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>>;
+            listener: std::net::TcpListener,
+        ) -> Result<Box<dyn EndpointListener>, String>;
 
-        /// Binds a Unix listener to the given path.
-        fn unix_listener(
+        /// Adopts an already-bound Unix listener, accepting its connections on
+        /// this runtime.
+        ///
+        /// The same requirements as [`Runtime::tcp_listener_from_std`] apply.
+        #[cfg(unix)]
+        fn unix_listener_from_std(
             &self,
-            path: PathBuf,
-            opts: UnixSocketOptions,
-        ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>>;
+            _listener: std::os::unix::net::UnixListener,
+        ) -> Result<Box<dyn EndpointListener>, String> {
+            Err("Unix listeners are not supported by this runtime".to_string())
+        }
     }
 
     /// A trait for asynchronous DNS resolution.

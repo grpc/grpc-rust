@@ -41,12 +41,12 @@
 //! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections) and is
 //! bound as soon as it is created, so its [`local_addr`](Listener::local_addr)
 //! is available before serving. Some listeners, like [`Http2Listener`], are
-//! built on top of a socket listener; others need no socket at all.
+//! built on top of a socket that the application binds and configures (e.g. a
+//! [`std::net::TcpListener`]); others need no socket at all.
 //!
-//! Each listener is created with a [`GrpcRuntime`], which it uses to bind any
-//! sockets and to drive the connections it accepts. A [`Server`] has no
-//! runtime of its own, so a single server may serve listeners that use
-//! different runtimes.
+//! Each listener is created with a [`GrpcRuntime`], which it uses to accept
+//! and drive its connections. A [`Server`] has no runtime of its own, so a
+//! single server may serve listeners that use different runtimes.
 //!
 //! # Additional Types
 //!
@@ -1281,14 +1281,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http2_listener_tcp_binds_and_returns_local_tcp_address() {
+    async fn http2_listener_tcp_returns_local_tcp_address() {
         let creds: Arc<dyn ServerCredentials> = Arc::new(LocalServerCredentials::new());
         let config = Http2Config::new().with_max_recv_message_size(1024);
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 
-        let listener = Http2Listener::tcp("127.0.0.1:0".parse().unwrap(), creds, test_runtime())
+        let listener = Http2Listener::tcp(socket, creds, test_runtime())
             .with_config(config)
-            .bind()
-            .await
+            .build()
             .unwrap();
 
         let local_addr = listener.local_addr();

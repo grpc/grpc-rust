@@ -8,10 +8,10 @@ runtime to pass to the `grpc` APIs that take one:
 ```rust,ignore
 let rt = grpc_tokio::runtime();
 let channel = Channel::builder(target, credentials, rt.clone()).build();
-let listener = Http2Listener::tcp(addr, creds, rt)
+let socket = std::net::TcpListener::bind(addr)?;
+let listener = Http2Listener::tcp(socket, creds, rt)
     .with_config(config)
-    .bind()
-    .await?;
+    .build()?;
 let server = Server::builder().add_service(service).build();
 server.serve(listener).await?;
 ```

@@ -144,9 +144,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 Arc::new(LocalServerCredentials::new())
             };
 
-            let listener = Http2Listener::tcp(addr, creds, grpc_tokio::runtime())
-                .bind()
-                .await?;
+            let socket = std::net::TcpListener::bind(addr)?;
+            let listener = Http2Listener::tcp(socket, creds, grpc_tokio::runtime()).build()?;
             server.serve(listener).await?;
         }
     };

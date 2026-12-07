@@ -191,7 +191,6 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::net::SocketAddr;
     use std::net::TcpListener;
-    use std::os::unix::net::UnixListener;
     use std::sync::Arc;
 
     use super::Http2Listener;
@@ -288,7 +287,7 @@ mod tests {
         let rt = test_runtime();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hyper.sock");
-        let socket = UnixListener::bind(&path).unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let listener = Http2Listener::unix(socket, local_creds(), rt.clone())
             .build()
             .unwrap();

@@ -327,12 +327,7 @@ impl StreamingInner {
             }
             None => {
                 // FIXME: improve buf usage.
-                return Poll::Ready(if self.buf.has_remaining() {
-                    trace!("unexpected EOF decoding stream, state: {:?}", self.state);
-                    Err(Status::internal("Unexpected EOF decoding stream."))
-                } else {
-                    Ok(None)
-                });
+                return Poll::Ready(self.end_of_stream().map(|()| None));
             }
         };
 
@@ -346,10 +341,23 @@ impl StreamingInner {
                 self.trailers = Some(frame.into_trailers().unwrap());
             }
 
-            Ok(None)
+            self.end_of_stream().map(|()| None)
         } else {
             panic!("unexpected frame: {frame:?}");
         })
+    }
+
+    /// Ends the message stream. A body that stops partway through a message
+    /// fails with `INTERNAL`, whatever status the trailers carry, as required
+    /// by "End of stream" in the gRPC over HTTP/2 spec. The error is yielded
+    /// once.
+    fn end_of_stream(&mut self) -> Result<(), Status> {
+        if matches!(self.state, State::ReadHeader) && !self.buf.has_remaining() {
+            return Ok(());
+        }
+        trace!("unexpected EOF decoding stream, state: {:?}", self.state);
+        self.state = State::Error(None);
+        Err(Status::internal("Unexpected EOF decoding stream."))
     }
 
     fn response(&mut self) -> Result<(), Status> {
@@ -497,3 +505,144 @@ impl<T> fmt::Debug for Streaming<T> {
 
 #[cfg(test)]
 static_assertions::assert_impl_all!(Streaming<()>: Send, Sync);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http::HeaderValue;
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+
+    const MESSAGE: &[u8] = b"message";
+
+    // Bytes that stop partway through the message after `MESSAGE`.
+    const TRUNCATED_TAILS: [&[u8]; 3] = [
+        // Part of a message header.
+        &[0, 0, 0],
+        // A header announcing 5 bytes, with none of them.
+        &[0, 0, 0, 0, 5],
+        // A header announcing 5 bytes, with 2 of them.
+        &[0, 0, 0, 0, 5, 1, 2],
+    ];
+
+    #[tokio::test]
+    async fn request_ending_partway_through_message_is_internal() {
+        for tail in TRUNCATED_TAILS {
+            for trailers in [None, Some(HeaderMap::new())] {
+                let case = format!("tail {tail:?}, trailers {trailers:?}");
+                let stream = Streaming::new_request(BytesDecoder, body(tail, trailers), None, None);
+                assert_truncated(stream, &case).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn response_ending_partway_through_message_is_internal() {
+        for tail in TRUNCATED_TAILS {
+            // The truncation is reported whether the trailers are missing or
+            // carry an OK or non-OK status.
+            for grpc_status in [None, Some("0"), Some("14")] {
+                let case = format!("tail {tail:?}, grpc-status {grpc_status:?}");
+                let stream = Streaming::new_response(
+                    BytesDecoder,
+                    body(tail, grpc_status.map(status_trailers)),
+                    StatusCode::OK,
+                    None,
+                    None,
+                );
+                assert_truncated(stream, &case).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_ending_on_message_boundary_is_not_truncated() {
+        // A request body that ends after a complete message ends the stream.
+        let mut request = Streaming::new_request(BytesDecoder, body(&[], None), None, None);
+        assert_message(&mut request).await;
+        assert!(request.message().await.unwrap().is_none());
+
+        // A zero-length message at the end is complete, not truncated.
+        let mut empty_last =
+            Streaming::new_request(BytesDecoder, body(&[0, 0, 0, 0, 0], None), None, None);
+        assert_message(&mut empty_last).await;
+        let message = empty_last.message().await.unwrap();
+        assert_eq!(message.as_deref(), Some(&b""[..]));
+        assert!(empty_last.message().await.unwrap().is_none());
+
+        // OK trailers after a complete message end the stream.
+        let mut ok = Streaming::new_response(
+            BytesDecoder,
+            body(&[], Some(status_trailers("0"))),
+            StatusCode::OK,
+            None,
+            None,
+        );
+        assert_message(&mut ok).await;
+        assert!(ok.message().await.unwrap().is_none());
+
+        // A non-OK status in the trailers is reported as sent.
+        let mut unavailable = Streaming::new_response(
+            BytesDecoder,
+            body(&[], Some(status_trailers("14"))),
+            StatusCode::OK,
+            None,
+            None,
+        );
+        assert_message(&mut unavailable).await;
+        let err = unavailable.message().await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+    }
+
+    struct BytesDecoder;
+
+    impl Decoder for BytesDecoder {
+        type Item = Bytes;
+        type Error = Status;
+
+        fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Bytes>, Status> {
+            Ok(Some(buf.copy_to_bytes(buf.remaining())))
+        }
+    }
+
+    // A body holding `MESSAGE`, then `tail`, then `trailers` if present.
+    fn body(
+        tail: &[u8],
+        trailers: Option<HeaderMap>,
+    ) -> StreamBody<impl Stream<Item = Result<Frame<Bytes>, Status>>> {
+        let mut data = BytesMut::new();
+        data.put_u8(0);
+        data.put_u32(MESSAGE.len() as u32);
+        data.put_slice(MESSAGE);
+        data.put_slice(tail);
+        let frames =
+            std::iter::once(Frame::data(data.freeze())).chain(trailers.map(Frame::trailers));
+        StreamBody::new(tokio_stream::iter(frames.map(Ok)))
+    }
+
+    fn status_trailers(grpc_status: &'static str) -> HeaderMap {
+        let mut trailers = HeaderMap::new();
+        trailers.insert(Status::GRPC_STATUS, HeaderValue::from_static(grpc_status));
+        trailers
+    }
+
+    async fn assert_message(stream: &mut Streaming<Bytes>) {
+        let message = stream.message().await.unwrap();
+        assert_eq!(message.as_deref(), Some(MESSAGE));
+    }
+
+    async fn assert_truncated(mut stream: Streaming<Bytes>, case: &str) {
+        // The complete message before the truncation is still delivered.
+        let message = stream.message().await.unwrap();
+        assert_eq!(message.as_deref(), Some(MESSAGE), "{case}");
+
+        // The truncation fails the stream with INTERNAL.
+        let err = stream.message().await.unwrap_err();
+        assert_eq!(err.code(), Code::Internal, "{case}: {err:?}");
+
+        // The error is yielded once, then the stream ends.
+        let after = stream.message().await;
+        assert!(matches!(after, Ok(None)), "{case}: {after:?}");
+    }
+}

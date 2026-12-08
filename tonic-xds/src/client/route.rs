@@ -59,8 +59,6 @@ pub(crate) struct RouteDecision {
     /// The request hash computed from the route's hash policies (gRFC A42),
     /// consumed by the ring-hash LB picker. `None` when no hash policy produced
     /// a hash, in which case the picker falls back to a random hash.
-    // Populated by the routing layer; consumed by the ring-hash picker (later PR).
-    #[allow(dead_code)]
     pub request_hash: Option<u64>,
     /// The matched route's compiled retry config (RDS `RouteAction.retry_policy`),
     /// or `None` when the route sets no retry. Resolved from the [`RoutingSnapshot`]
@@ -452,6 +450,7 @@ mod tests {
 
         fn prefix_route(prefix: &str, cluster: &str) -> RouteConfig {
             RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix(prefix.into()),
                     headers: vec![],
@@ -587,6 +586,7 @@ mod tests {
                 name: "vh".into(),
                 domains: vec!["svc".into()],
                 routes: vec![RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![],
@@ -738,6 +738,7 @@ mod tests {
 
         fn partition_route(partition: i64, cluster: &str) -> RouteConfig {
             RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix("/".into()),
                     headers: vec![HeaderMatcherConfig {

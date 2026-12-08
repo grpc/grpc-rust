@@ -684,6 +684,7 @@ mod tests {
         // With both TLS backends compiled in (`--all-features`), rustls
         // cannot pick a provider on its own.
         #[cfg(feature = "tls-ring")]
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         #[cfg(all(not(feature = "tls-ring"), feature = "tls-aws-lc"))]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

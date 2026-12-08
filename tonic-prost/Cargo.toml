@@ -12,15 +12,15 @@ keywords = ["rpc", "grpc", "prost", "protobuf", "tonic"]
 rust-version = { workspace = true }
 
 [dependencies]
-tonic = { version = "0.14.9", path = "../tonic", default-features = false }
-prost = "0.14"
-bytes = "1"
+tonic = { workspace = true }
+prost = { workspace = true, default-features = true }
+bytes = { workspace = true, default-features = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-tokio-stream = "0.1"
-http-body = "1"
-http-body-util = "0.1"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-stream = { workspace = true, default-features = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [

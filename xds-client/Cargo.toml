@@ -12,19 +12,19 @@ publish = true
 workspace = true
 
 [dependencies]
-bytes = "1.11.0"
-thiserror = "2"
-tokio = { version = "1", features = ["sync", "macros"] }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
+bytes = { workspace = true, default-features = true }
+thiserror = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["sync", "macros"] }
+rand = { workspace = true, features = ["thread_rng"] }
 
 # Optional dependencies for tonic transport
 tonic = { version = "0.14", optional = true }
-tokio-stream = { version = "0.1", optional = true }
-http = { version = "1", optional = true }
+tokio-stream = { workspace = true, default-features = true, optional = true }
+http = { workspace = true, default-features = true, optional = true }
 
 # Optional dependencies for prost codec
-envoy-types = { version = "0.7", optional = true }
-prost = { version = "0.14", optional = true }
+envoy-types = { workspace = true, optional = true }
+prost = { workspace = true, default-features = true, optional = true }
 
 [features]
 default = ["transport-tonic", "codegen-prost"]
@@ -43,17 +43,12 @@ codegen-prost = ["dep:envoy-types", "dep:prost"]
 test-util = []
 
 [dev-dependencies]
-tokio = { version = "1", features = [
-    "rt-multi-thread",
-    "macros",
-    "net",
-    "test-util",
-] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
 tonic = { version = "0.14" }
-async-stream = "0.3"
-envoy-types = "0.7"
-prost = "0.14"
-xds-test-util = { path = "../xds-test-util" }
+async-stream = { workspace = true }
+envoy-types = { workspace = true }
+prost = { workspace = true, default-features = true }
+xds-test-util = { workspace = true }
 
 [[example]]
 name = "basic"

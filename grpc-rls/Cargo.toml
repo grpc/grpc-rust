@@ -21,16 +21,16 @@ workspace = true
 allowed_external_types = []
 
 [dependencies]
-grpc = { version = "0.10.0", path = "../grpc", default-features = false }
-grpc-protobuf = { version = "0.10.0", path = "../grpc-protobuf" }
-protobuf = "4.36.2-release"
-protobuf-well-known-types = "0.36.2-release"
-rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
-serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+grpc = { workspace = true }
+grpc-protobuf = { workspace = true }
+protobuf = { workspace = true }
+protobuf-well-known-types = { workspace = true }
+rand = { workspace = true, features = ["thread_rng"] }
+serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-serde_json = "1.0"
+serde_json = { workspace = true, default-features = true }
 
 [build-dependencies]
-grpc-protobuf-build = { version = "0.10.0", path = "../grpc-protobuf-build" }
-protobuf-well-known-types = "0.36.2-release"
+grpc-protobuf-build = { workspace = true, default-features = true }
+protobuf-well-known-types = { workspace = true }

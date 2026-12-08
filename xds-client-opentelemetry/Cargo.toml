@@ -12,11 +12,11 @@ publish = true
 workspace = true
 
 [dependencies]
-xds-client = { version = "0.1.0-alpha.6", path = "../xds-client" }
-opentelemetry = { version = "0.32", default-features = false, features = ["metrics"] }
+xds-client = { workspace = true, default-features = true }
+opentelemetry = { workspace = true, features = ["metrics"] }
 
 [dev-dependencies]
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "testing"] }
+opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [

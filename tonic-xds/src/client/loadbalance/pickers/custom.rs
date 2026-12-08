@@ -25,7 +25,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use http::{Extensions, HeaderMap, Request};
+use http::{Extensions, HeaderMap, Request, Uri};
 use indexmap::IndexMap;
 
 use super::ChannelPicker;
@@ -35,11 +35,17 @@ use crate::client::route::RouteDecision;
 /// Request metadata for a single endpoint-picking attempt.
 #[derive(Debug)]
 pub struct PickContext<'a> {
+    uri: &'a Uri,
     headers: &'a HeaderMap,
     extensions: &'a Extensions,
 }
 
 impl<'a> PickContext<'a> {
+    /// Request URI on this attempt (for gRPC, the path is `/<service>/<method>`).
+    pub fn uri(&self) -> &'a Uri {
+        self.uri
+    }
+
     /// Headers on this attempt.
     pub fn headers(&self) -> &'a HeaderMap {
         self.headers
@@ -144,6 +150,7 @@ pub(crate) struct CustomPicker<P> {
 impl<S, B, P: ChannelPicker<S, Request<B>>> ChannelPicker<S, Request<B>> for CustomPicker<P> {
     fn pick<'a>(&self, req: &Request<B>, ready: &'a IndexMap<EndpointAddress, S>) -> Option<&'a S> {
         let ctx = PickContext {
+            uri: req.uri(),
             headers: req.headers(),
             extensions: req.extensions(),
         };

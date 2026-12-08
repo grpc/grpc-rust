@@ -206,6 +206,7 @@ mod tests {
         struct ByRequest;
         impl EndpointPicker for ByRequest {
             fn pick(&self, ctx: &PickContext<'_>, _: &ReadyEndpoints<'_>) -> PickDecision {
+                assert_eq!(ctx.uri().path(), "/svc/Method");
                 ctx.extensions()
                     .get::<PickDecision>()
                     .cloned()
@@ -220,7 +221,7 @@ mod tests {
         };
         let ready = busy_and_idle();
         let busy = ready.get_index(0).unwrap().0.clone();
-        let mut req = Request::new(());
+        let mut req = Request::builder().uri("/svc/Method").body(()).unwrap();
         for (decision, expected_load) in [
             (PickDecision::Endpoint(busy.clone()), Some(100)),
             (

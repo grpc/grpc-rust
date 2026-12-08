@@ -1641,6 +1641,7 @@ mod test {
         struct Reject;
         impl EndpointPicker for Reject {
             fn pick(&self, ctx: &PickContext<'_>, _: &ReadyEndpoints<'_>) -> PickDecision {
+                assert_eq!(ctx.uri().path(), "/helloworld.Greeter/SayHello");
                 assert_eq!(ctx.request_hash(), None);
                 PickDecision::Unavailable
             }

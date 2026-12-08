@@ -56,8 +56,6 @@ use std::sync::Arc;
 use grpc::rt::BoxedTaskHandle;
 use grpc::rt::GrpcRuntime;
 pub(crate) use subscriptions::ClusterSubscriber;
-// TODO: remove once the xds resolver / cds LB policy uses subscriptions.
-#[expect(unused_imports)]
 pub(crate) use subscriptions::ClusterSubscription;
 
 use crate::client_pool::SharedXdsClient;
@@ -78,8 +76,6 @@ pub(crate) trait XdsConfigWatcher: Send + 'static {
 }
 
 /// What [`XdsDependencyManager::start`] needs.
-// TODO: remove once the xds resolver uses the dependency manager.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct DependencyManagerOptions {
     /// The channel's xDS client. The dependency manager holds it, which keeps
     /// it in its pool, until the dependency manager stops.
@@ -115,8 +111,6 @@ pub(crate) struct XdsDependencyManager {
 
 impl XdsDependencyManager {
     /// Starts watching the Listener, on a new task on `options.runtime`.
-    // TODO: remove once the xds resolver uses the dependency manager.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn start(options: DependencyManagerOptions) -> Self {
         let runtime = options.runtime.clone();
         let (subscriber, subscriptions) = subscriptions::new();
@@ -127,10 +121,30 @@ impl XdsDependencyManager {
     /// Returns a clonable handle for creating dynamic [`ClusterSubscription`]s
     /// (gRFC A74), suitable for passing to LB policies in
     /// [`grpc::attributes::Attributes`].
-    // TODO: remove once the xds resolver uses the dependency manager.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn subscriber(&self) -> ClusterSubscriber {
         self.subscriber.clone()
+    }
+
+    /// Returns a dependency manager without a task: it watches nothing and
+    /// publishes nothing, but its subscriber still tracks cluster
+    /// subscriptions. For tests of code that owns a dependency manager.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        struct NoTask;
+
+        impl grpc::__unstable::UnstableTrait for NoTask {}
+
+        impl grpc::rt::TaskHandle for NoTask {
+            fn abort(&self) {}
+        }
+
+        // The other half, which the task would watch, is dropped: nothing
+        // watches this subscriber.
+        let (subscriber, _) = subscriptions::new();
+        Self {
+            subscriber,
+            task: Box::new(NoTask),
+        }
     }
 }
 

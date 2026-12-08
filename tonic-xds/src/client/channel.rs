@@ -318,7 +318,7 @@ impl<B, ResBody> XdsChannel<B, ResBody> {
     ///
     /// Use [`CacheWatch::next`] to await updates, [`CacheWatch::current`] to read
     /// the latest snapshot synchronously, and
-    /// [`XdsConfig::resolve_cluster`](crate::XdsConfig::resolve_cluster) to evaluate
+    /// [`XdsConfig::resolve_route`](crate::XdsConfig::resolve_route) to evaluate
     /// the active route table offline.
     pub fn xds_config(&self) -> CacheWatch<XdsConfigResult> {
         self.shared.cache.watch()

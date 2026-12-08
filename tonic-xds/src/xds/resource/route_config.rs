@@ -366,11 +366,25 @@ pub(crate) enum RouteConfigAction {
     WeightedClusters(Vec<WeightedCluster>),
 }
 
-/// A cluster with an associated weight for traffic splitting.
-#[derive(Debug, Clone)]
-pub(crate) struct WeightedCluster {
-    pub name: String,
-    pub weight: u32,
+/// A cluster with an associated weight in a weighted-cluster route action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightedCluster {
+    pub(crate) name: String,
+    pub(crate) weight: u32,
+}
+
+impl WeightedCluster {
+    /// Target cluster name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Relative traffic weight for this cluster.
+    #[must_use]
+    pub fn weight(&self) -> u32 {
+        self.weight
+    }
 }
 
 impl Resource for RouteConfigResource {

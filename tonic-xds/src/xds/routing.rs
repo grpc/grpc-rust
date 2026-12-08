@@ -349,7 +349,7 @@ impl Router for XdsRouter {
 
 /// Match the first route in `vh` that matches `(path, headers)`, returning its
 /// index and route config.
-pub(crate) fn match_route<'a>(
+fn match_route<'a>(
     vh: &'a VirtualHostConfig,
     path: &str,
     headers: &http::HeaderMap,
@@ -360,8 +360,26 @@ pub(crate) fn match_route<'a>(
         .find(|(_, route)| route_matches(route, path, headers))
 }
 
+/// Match the first route in `vh` that unconditionally matches `(path, headers)`.
+///
+/// Routes gated by a `runtime_fraction` below 100% are skipped rather than
+/// randomly sampled, so repeated calls with the same inputs return the same route.
+pub(crate) fn match_route_deterministic<'a>(
+    vh: &'a VirtualHostConfig,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> Option<(usize, &'a RouteConfig)> {
+    vh.routes.iter().enumerate().find(|(_, route)| {
+        route_matches_criteria(route, path, headers)
+            && matches!(
+                route.match_criteria.match_fraction,
+                None | Some(1_000_000..)
+            )
+    })
+}
+
 /// Resolve the target cluster name from a matched route action.
-pub(crate) fn select_action_cluster(action: &RouteConfigAction) -> Option<&str> {
+fn select_action_cluster(action: &RouteConfigAction) -> Option<&str> {
     match action {
         RouteConfigAction::Cluster(name) => Some(name.as_str()),
         RouteConfigAction::WeightedClusters(clusters) => select_weighted_cluster(clusters),
@@ -529,9 +547,12 @@ fn match_domain(authority: &str, pattern: &str) -> Option<DomainMatchScore> {
     None
 }
 
+fn route_matches_criteria(route: &RouteConfig, path: &str, headers: &http::HeaderMap) -> bool {
+    match_path(&route.match_criteria, path) && match_headers(&route.match_criteria, headers)
+}
+
 fn route_matches(route: &RouteConfig, path: &str, headers: &http::HeaderMap) -> bool {
-    match_path(&route.match_criteria, path)
-        && match_headers(&route.match_criteria, headers)
+    route_matches_criteria(route, path, headers)
         && match_fraction(route.match_criteria.match_fraction)
 }
 

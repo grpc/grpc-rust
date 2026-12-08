@@ -1927,12 +1927,12 @@ mod test {
         let mut to_b = http::HeaderMap::new();
         to_b.insert("x-partition", "b".parse().unwrap());
         assert_eq!(
-            cfg1.resolve_cluster("/helloworld.Greeter/SayHello", &http::HeaderMap::new()),
-            Some("cluster-a")
+            cfg1.resolve_route("/helloworld.Greeter/SayHello", &http::HeaderMap::new()),
+            Some(crate::RouteTarget::Cluster("cluster-a"))
         );
         assert_eq!(
-            cfg1.resolve_cluster("/helloworld.Greeter/SayHello", &to_b),
-            Some("cluster-b")
+            cfg1.resolve_route("/helloworld.Greeter/SayHello", &to_b),
+            Some(crate::RouteTarget::Cluster("cluster-b"))
         );
 
         // Live RPCs route using extensions read by PreRouteInterceptor.

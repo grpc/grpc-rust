@@ -38,9 +38,33 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::client::endpoint::{WeightedEndpoint, XdsEndpoint};
-use crate::xds::resource::route_config::{ListenerMetadata, RouteConfigMetadata};
+use crate::xds::resource::route_config::{
+    ListenerMetadata, RouteConfigAction, RouteConfigMetadata, WeightedCluster,
+};
 use crate::xds::resource::{ClusterResource, EndpointsResource, RouteConfigResource};
-use crate::xds::routing::{match_route, select_action_cluster};
+use crate::xds::routing::match_route_deterministic;
+
+/// Cluster target of a route matched by [`XdsConfig::resolve_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RouteTarget<'a> {
+    /// The matched route targets a single cluster.
+    Cluster(&'a str),
+    /// The matched route splits traffic across weighted clusters (in RDS order).
+    WeightedClusters(&'a [WeightedCluster]),
+}
+
+impl<'a> RouteTarget<'a> {
+    /// Returns the cluster name if the route targets a single cluster, or
+    /// `None` if it splits traffic across weighted clusters.
+    #[must_use]
+    pub fn as_cluster(&self) -> Option<&'a str> {
+        match self {
+            Self::Cluster(name) => Some(name),
+            Self::WeightedClusters(_) => None,
+        }
+    }
+}
 
 /// A resolved cluster within an [`XdsConfig`]: its CDS resource is valid and
 /// its EDS resource has resolved.
@@ -166,16 +190,26 @@ impl XdsConfig {
         &self.route_config.metadata
     }
 
-    /// Evaluates the active route table against `path` and `headers`, returning
-    /// the target cluster name without invoking any [`PreRouteInterceptor`](crate::PreRouteInterceptor).
+    /// Evaluates the active route table deterministically against `path` and
+    /// `headers`, returning the matched route's cluster target without invoking
+    /// any [`PreRouteInterceptor`](crate::PreRouteInterceptor).
+    ///
+    /// Does not randomly sample: weighted-cluster routes return all configured
+    /// clusters in [`RouteTarget::WeightedClusters`], and routes gated by a
+    /// `runtime_fraction` below 100% are skipped.
     #[must_use]
-    pub fn resolve_cluster(&self, path: &str, headers: &http::HeaderMap) -> Option<&str> {
+    pub fn resolve_route(&self, path: &str, headers: &http::HeaderMap) -> Option<RouteTarget<'_>> {
         let vh = self
             .route_config
             .virtual_hosts
             .get(self.virtual_host_index)?;
-        let (_, route) = match_route(vh, path, headers)?;
-        select_action_cluster(&route.action)
+        let (_, route) = match_route_deterministic(vh, path, headers)?;
+        match &route.action {
+            RouteConfigAction::Cluster(name) => Some(RouteTarget::Cluster(name.as_str())),
+            RouteConfigAction::WeightedClusters(clusters) => {
+                Some(RouteTarget::WeightedClusters(clusters.as_slice()))
+            }
+        }
     }
 
     fn ptr_eq(&self, other: &Self) -> bool {
@@ -758,12 +792,12 @@ mod tests {
     }
 
     #[test]
-    fn xds_config_route_metadata_and_resolve_cluster() {
+    fn xds_config_route_metadata_and_resolve_route() {
         use bytes::Bytes;
 
         use crate::xds::resource::route_config::{
             HeaderMatchSpecifierConfig, HeaderMatcherConfig, PathSpecifierConfig, RouteConfig,
-            RouteConfigAction, RouteConfigMatch, VirtualHostConfig, WeightedCluster,
+            RouteConfigMatch, VirtualHostConfig,
         };
         use crate::xds::resource::string_matcher::StringMatcher;
 
@@ -810,6 +844,12 @@ mod tests {
                         ),
                         route(
                             PathSpecifierConfig::Prefix("/svc/".to_string()),
+                            vec![],
+                            Some(500_000),
+                            RouteConfigAction::Cluster("partial-fraction".to_string()),
+                        ),
+                        route(
+                            PathSpecifierConfig::Prefix("/svc/".to_string()),
                             vec![
                                 hdr(
                                     "x-shard",
@@ -826,7 +866,7 @@ mod tests {
                                     },
                                 ),
                             ],
-                            None,
+                            Some(1_000_000),
                             RouteConfigAction::Cluster("cluster-p2".to_string()),
                         ),
                         route(
@@ -836,11 +876,11 @@ mod tests {
                             RouteConfigAction::WeightedClusters(vec![
                                 WeightedCluster {
                                     name: "cluster-w1".to_string(),
-                                    weight: 1,
+                                    weight: 30,
                                 },
                                 WeightedCluster {
                                     name: "cluster-w2".to_string(),
-                                    weight: 1,
+                                    weight: 70,
                                 },
                             ]),
                         ),
@@ -872,19 +912,36 @@ mod tests {
 
         let empty = http::HeaderMap::new();
         assert_eq!(
-            cfg.resolve_cluster("/svc/Foo", &empty),
+            cfg.resolve_route("/svc/Foo", &empty),
+            Some(RouteTarget::Cluster("cluster-default"))
+        );
+        assert_eq!(
+            cfg.resolve_route("/svc/Foo", &empty)
+                .and_then(|t| t.as_cluster()),
             Some("cluster-default")
         );
-        assert_eq!(cfg.resolve_cluster("/other/Foo", &empty), None);
+        assert_eq!(cfg.resolve_route("/other/Foo", &empty), None);
 
         let mut shard = http::HeaderMap::new();
         shard.insert("x-shard", "p2".parse().unwrap());
-        assert_eq!(cfg.resolve_cluster("/svc/Foo", &shard), Some("cluster-p2"));
+        assert_eq!(
+            cfg.resolve_route("/svc/Foo", &shard),
+            Some(RouteTarget::Cluster("cluster-p2"))
+        );
 
-        assert!(matches!(
-            cfg.resolve_cluster("/svc/Weighted", &empty),
-            Some("cluster-w1" | "cluster-w2")
-        ));
+        let weighted = cfg.resolve_route("/svc/Weighted", &empty).unwrap();
+        assert_eq!(weighted.as_cluster(), None);
+        assert_eq!(
+            weighted,
+            cfg.resolve_route("/svc/Weighted", &empty).unwrap()
+        );
+        match weighted {
+            RouteTarget::WeightedClusters(clusters) => {
+                let pairs: Vec<_> = clusters.iter().map(|c| (c.name(), c.weight())).collect();
+                assert_eq!(pairs, vec![("cluster-w1", 30), ("cluster-w2", 70)]);
+            }
+            other => panic!("expected WeightedClusters, got {other:?}"),
+        }
 
         let oob = XdsConfig {
             route_config,
@@ -892,6 +949,6 @@ mod tests {
             virtual_host_index: 99,
             clusters: HashMap::new(),
         };
-        assert_eq!(oob.resolve_cluster("/svc/Foo", &empty), None);
+        assert_eq!(oob.resolve_route("/svc/Foo", &empty), None);
     }
 }

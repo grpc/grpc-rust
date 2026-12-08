@@ -362,11 +362,14 @@ pub use xds::bootstrap::{
     BootstrapConfig, BootstrapConfigBuilder, BootstrapError, ChannelCredentialType,
 };
 pub use xds::cache::{
-    CacheWatch, ClusterError, ClusterSnapshot, XdsConfig, XdsConfigError, XdsConfigResult,
+    CacheWatch, ClusterError, ClusterSnapshot, RouteTarget, XdsConfig, XdsConfigError,
+    XdsConfigResult,
 };
 pub use xds::cert_provider_config::TlsChannelCredentials;
 pub use xds::cluster_discovery::GrpcMakeConnector;
-pub use xds::resource::route_config::{ListenerMetadata, RouteConfigMetadata, TypedMetadata};
+pub use xds::resource::route_config::{
+    ListenerMetadata, RouteConfigMetadata, TypedMetadata, WeightedCluster,
+};
 pub use xds::uri::{XdsUri, XdsUriError};
 /// Re-export of the error type returned by
 /// [`ClusterSecurityConfig::from_cluster_bytes`], so callers can name it

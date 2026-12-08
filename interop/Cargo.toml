@@ -15,7 +15,7 @@ path = "src/bin/server.rs"
 
 [dependencies]
 async-stream = { workspace = true }
-strum = {version = "0.27", features = ["derive"]}
+strum = { workspace = true, default-features = true, features = ["derive"] }
 pico-args = { workspace = true, features = ["eq-separator"] }
 console = { workspace = true, default-features = true }
 http = { workspace = true, default-features = true }

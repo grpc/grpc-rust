@@ -22,6 +22,10 @@
  *
  */
 
+use std::error::Error;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use bytes::Bytes;
 use http::Uri;
 use hyper_util::rt::TokioIo;
@@ -31,9 +35,6 @@ use integration_tests::pb::{
     OutputStream,
 };
 use integration_tests::BoxFuture;
-use std::error::Error;
-use std::task::{Context, Poll};
-use std::time::Duration;
 use tokio::{net::TcpListener, sync::oneshot};
 use tonic::body::Body;
 use tonic::metadata::{MetadataMap, MetadataValue};
@@ -377,14 +378,12 @@ async fn message_and_then_status_from_server_stream() {
 }
 
 // ---------------------------------------------------------------------------
-// Bug fix: HTTP 200 response with no grpc-status trailer must surface as
-// Unknown, not silently treated as a clean end-of-stream.
+// An HTTP 200 response terminated by RST_STREAM(NO_ERROR) with no grpc-status
+// trailer must surface as Internal, not be treated as a clean end-of-stream.
 //
-// We simulate the exact scenario described in `infer_grpc_status`: a proxy or
-// load-balancer that issues RST_STREAM(NO_ERROR) — e.g. an Envoy timeout —
-// without ever sending a grpc-status trailer.  hyper converts
-// RST_STREAM(NO_ERROR) into a clean end-of-stream (Poll::Ready(None)), so
-// tonic's only signal is the absence of the trailer on an HTTP 200 response.
+// This simulates a proxy or load-balancer that issues RST_STREAM(NO_ERROR) —
+// e.g. an Envoy timeout — without ever sending a grpc-status trailer.  hyper
+// surfaces the reset as a body error, which tonic maps to Internal.
 //
 // We use the `h2` crate directly to drive a raw HTTP/2 server that:
 //   1. Completes the HTTP/2 handshake
@@ -393,7 +392,7 @@ async fn message_and_then_status_from_server_stream() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn missing_grpc_status_trailer_is_unknown_error() {
+async fn rst_stream_no_error_is_internal_error() {
     integration_tests::trace_init();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -410,22 +409,10 @@ async fn missing_grpc_status_trailer_is_unknown_error() {
     //      here there are none — only the already-flushed HEADERS matter).
     //
     //   2. The client is inside `Incoming::poll_data` (or about to enter it)
-    //      when RST_STREAM arrives.  That is exactly the branch where hyper
-    //      converts `Reset(NO_ERROR)` to `Poll::Ready(None)` (a clean
-    //      end-of-stream) rather than surfacing it as an error:
-    //
-    //        Some(Err(e)) => match e.reason() {
-    //            Some(h2::Reason::NO_ERROR) | Some(h2::Reason::CANCEL)
-    //                => Poll::Ready(None),   // ← taken here
-    //            _   => Poll::Ready(Some(Err(...))),
-    //        }
-    //
-    //      tonic's decoder sees None with an empty buffer, calls
-    //      `infer_grpc_status(trailers=None, status=200)`, and returns
-    //      `Code::Unknown` because it is not able to observe the
-    //      RST_STREAM(NO_ERROR) at this time and only sees a stream end
-    //      successfully but without trailers containing grpc-status.
-    //      TODO: this should expect Code::Internal instead.
+    //      when RST_STREAM arrives, so the reset is observed while reading
+    //      the body.  hyper reports it as a body error
+    //      (`Reset(_, NO_ERROR, Remote)`), which tonic maps to
+    //      `Code::Internal`.
 
     let (headers_acked_tx, headers_acked_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -466,12 +453,78 @@ async fn missing_grpc_status_trailer_is_unknown_error() {
     headers_acked_tx.send(()).ok();
     let mut stream = response.into_inner();
 
+    // The stream must surface as an Internal error — NOT silently return None.
+    let err = stream.message().await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        tonic::Code::Internal,
+        "expected Internal for RST_STREAM(NO_ERROR) without grpc-status trailer, got: {:?}",
+        err
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An HTTP 200 response that ends normally (END_STREAM) with trailers that do
+// not include grpc-status must surface as Unknown.
+//
+// Per the gRPC-over-HTTP/2 protocol, grpc-status MUST be present in the
+// trailers even when the HTTP status is 200; `infer_grpc_status` maps a missing
+// status to Unknown.
+//
+// We use the `h2` crate directly to drive a raw HTTP/2 server that:
+//   1. Completes the HTTP/2 handshake
+//   2. Sends HTTP 200 + `content-type: application/grpc` response headers
+//   3. Sends trailers (END_STREAM) that contain no grpc-status
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn missing_grpc_status_trailer_is_unknown_error() {
+    integration_tests::trace_init();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(socket).await.unwrap();
+
+        // Accept the single gRPC request, send HTTP 200 + grpc headers, then
+        // end the stream with trailers that lack grpc-status.
+        if let Some(Ok((_request, mut respond))) = conn.accept().await {
+            let response = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send_stream = respond.send_response(response, false).unwrap();
+
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-not-grpc-status", "foo".parse().unwrap());
+            send_stream.send_trailers(trailers).unwrap();
+        } else {
+            return;
+        }
+
+        // Drive the connection until it closes, flushing HEADERS and trailers.
+        while conn.accept().await.is_some() {}
+    });
+
+    let mut client = test_stream_client::TestStreamClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    let mut stream = client
+        .stream_call(InputStream {})
+        .await
+        .unwrap()
+        .into_inner();
+
     // The stream must surface as an Unknown error — NOT silently return None.
     let err = stream.message().await.unwrap_err();
     assert_eq!(
         err.code(),
         tonic::Code::Unknown,
-        "expected Unknown for RST_STREAM(NO_ERROR) without grpc-status trailer, got: {:?}",
+        "expected Unknown for HTTP 200 trailers without grpc-status, got: {:?}",
         err
     );
     assert!(

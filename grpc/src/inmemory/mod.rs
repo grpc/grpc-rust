@@ -44,8 +44,6 @@ use crate::StatusError;
 use crate::attributes::Attributes;
 use crate::byte_str::ByteStr;
 use crate::client::CallOptions;
-use crate::client::DynRecvStream as ClientDynRecvStream;
-use crate::client::DynSendStream as ClientDynSendStream;
 use crate::client::Invoke;
 use crate::client::RecvStream as ClientRecvStream;
 use crate::client::RequestHeaders as ClientRequestHeaders;
@@ -113,7 +111,7 @@ struct InMemoryListenerAddress {
     id: String,
 }
 
-impl crate::rt::address::ListenerAddress for InMemoryListenerAddress {
+impl crate::server::ListenerAddress for InMemoryListenerAddress {
     fn network(&self) -> &str {
         "inmemory"
     }
@@ -126,6 +124,7 @@ pub struct InMemoryListener {
 
 struct InMemoryListenerInner {
     id: String,
+    addr: InMemoryListenerAddress,
     r: TokioMutex<mpsc::Receiver<InMemoryServerCall>>,
     close_notify: Arc<Notify>,
     drop_notify: Arc<Notify>,
@@ -152,6 +151,7 @@ impl InMemoryListener {
         listeners.insert(id.clone(), s);
         Self {
             inner: Arc::new(InMemoryListenerInner {
+                addr: InMemoryListenerAddress { id: id.clone() },
                 id,
                 r: TokioMutex::new(r),
                 close_notify: Arc::new(Notify::new()),
@@ -198,10 +198,8 @@ impl Listener for InMemoryListener {
         }
     }
 
-    fn local_addr(&self) -> Box<dyn crate::rt::address::ListenerAddress> {
-        Box::new(InMemoryListenerAddress {
-            id: self.inner.id.clone(),
-        })
+    fn local_addr(&self) -> &dyn crate::server::ListenerAddress {
+        &self.inner.addr
     }
 }
 
@@ -298,8 +296,8 @@ pub struct InMemoryConnection {
 }
 
 impl Invoke for InMemoryConnection {
-    type SendStream = Box<dyn ClientDynSendStream>;
-    type RecvStream = Box<dyn ClientDynRecvStream>;
+    type SendStream = InMemoryClientSendStream;
+    type RecvStream = InMemoryClientRecvStream;
 
     async fn invoke(
         &self,
@@ -324,12 +322,12 @@ impl Invoke for InMemoryConnection {
         let _ = self.s.send(call).await;
 
         (
-            Box::new(InMemoryClientSendStream { tx: Some(req_tx) }),
-            Box::new(InMemoryClientRecvStream {
+            InMemoryClientSendStream { tx: Some(req_tx) },
+            InMemoryClientRecvStream {
                 rx: resp_rx,
                 trailer_rx: Some(trailer_rx),
                 connection_info: Some(self.connection_info.clone()),
-            }),
+            },
         )
     }
 }
@@ -452,8 +450,8 @@ impl Transport for InMemoryTransport {
             .clone();
 
         let (closed_tx, closed_rx) = oneshot::channel();
-        let sec_info =
-            SecurityInfo::new("inmemory").with_security_level(SecurityLevel::PrivacyAndIntegrity);
+        let sec_info = SecurityInfo::new("inmemory")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "http");
         let local_address = Address {
             network_type: address.network_type,
             address: ByteStr::default(),
@@ -534,6 +532,7 @@ mod tests {
     use super::*;
     use crate::core::RecvMessage;
     use crate::core::test_connection_info;
+    use crate::rt::test_runtime;
 
     struct NopRecvMessage;
     impl RecvMessage for NopRecvMessage {
@@ -626,7 +625,7 @@ mod tests {
                 _: impl RecvStream + 'static,
             ) -> Trailers {
                 self.0.store(true, Ordering::SeqCst);
-                GrpcRuntime::default()
+                test_runtime()
                     .sleep(std::time::Duration::from_secs(60))
                     .await;
                 self.1.store(true, Ordering::SeqCst);
@@ -647,21 +646,21 @@ mod tests {
 
         let mut serving_conn = transport.serve(
             Arc::new(HangingHandler(hs, hf)),
-            crate::rt::default_runtime(),
+            crate::rt::test_runtime(),
             crate::private::SealedToken,
         );
 
         // Poll the serving connection briefly to start the handler.
         tokio::select! {
             _ = &mut serving_conn => {}
-            _ = GrpcRuntime::default().sleep(std::time::Duration::from_millis(20)) => {}
+            _ = test_runtime().sleep(std::time::Duration::from_millis(20)) => {}
         }
         assert!(handler_started.load(Ordering::SeqCst));
 
         // Now DROP `serving_conn` (simulating what watch() does on `break`).
         drop(serving_conn);
 
-        GrpcRuntime::default()
+        test_runtime()
             .sleep(std::time::Duration::from_millis(50))
             .await;
         // With the inline fix, dropping the connection future drops the handler future immediately -> handler never finishes.

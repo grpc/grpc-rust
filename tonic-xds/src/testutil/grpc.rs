@@ -206,7 +206,9 @@ pub(crate) async fn spawn_scripted_server(
 }
 
 /// Spawns a plaintext gRPC server for `greeter` on an ephemeral port.
-async fn spawn_plaintext_server<G: Greeter>(greeter: G) -> Result<TestServer, Box<dyn Error>> {
+pub(crate) async fn spawn_plaintext_server<G: Greeter>(
+    greeter: G,
+) -> Result<TestServer, Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);

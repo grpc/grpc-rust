@@ -44,7 +44,7 @@ const ENDPOINT: &str = "dns:///pubsub.googleapis.com";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    _ = rustls::crypto::ring::default_provider().install_default();
+    _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let project = std::env::args()
         .nth(1)
         .ok_or_else(|| "Expected a project name as the first argument.".to_string())?;
@@ -53,7 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tls = RustlsChannelCredentials::new(ClientTlsConfig::new())?;
     let channel_creds = CompositeChannelCredentials::new(tls, Arc::new(call_creds));
 
-    let channel = Channel::builder(ENDPOINT, Arc::new(channel_creds)).build();
+    let channel =
+        Channel::builder(ENDPOINT, Arc::new(channel_creds), grpc_tokio::runtime()).build();
 
     let client = PublisherClient::new(channel);
 

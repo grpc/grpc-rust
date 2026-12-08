@@ -48,6 +48,8 @@ mod generated {
 /// xDS Bootstrap data structure and parser.
 mod bootstrap;
 
+mod client_pool;
+
 /// Validated xDS resource types (LDS/RDS/CDS/EDS), each implementing
 /// `xds_client::Resource` so they can be deserialized, named, and validated
 /// per their respective gRFCs (A27 core resource types, A28 route matching,
@@ -65,8 +67,22 @@ mod load_balancing;
 /// from a channel's Listener/RouteConfiguration/Cluster/Endpoints resources.
 mod xds_config;
 
+/// The xDS resolver, which routes each RPC to a cluster.
+// TODO: remove once the resolver builds config selectors from `XdsConfig`
+// updates.
+#[cfg_attr(not(test), expect(dead_code))]
+mod resolver;
+
+/// Weighted random sampling, shared by the resolver's config selector and LB
+/// pickers.
+// TODO: remove once the resolver is no longer dead code.
+#[cfg_attr(not(test), expect(dead_code))]
+mod sampling;
+
 /// `grpc` crate based [`xds_client::Transport`] implementation.
 mod transport;
+
+mod xds_client_runtime;
 
 /// The xDS dependency manager (gRFC A74), which watches the resources a
 /// channel depends on and assembles them into [`xds_config::XdsConfig`]

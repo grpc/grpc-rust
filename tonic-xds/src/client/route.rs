@@ -22,11 +22,14 @@
  *
  */
 
+use crate::client::cluster::ClusterRef;
 use crate::client::deadline::DeadlinePolicy;
 use crate::client::retry::{RetryClassifierFactory, RetrySharedConfig};
 use crate::common::async_util::BoxFuture;
+use crate::xds::cache::{ClusterError, ClusterSnapshot, XdsConfig};
+use crate::xds::resource::ClusterResource;
 use crate::xds::resource::route_config::{
-    RouteConfigMetadata, RouteConfigResource, RouteRetryConfig,
+    RouteConfigMetadata, RouteConfigResource, VirtualHostConfig,
 };
 use crate::xds::routing::RoutingError;
 use http::{Request, Response};
@@ -56,8 +59,6 @@ pub(crate) struct RouteDecision {
     /// The request hash computed from the route's hash policies (gRFC A42),
     /// consumed by the ring-hash LB picker. `None` when no hash policy produced
     /// a hash, in which case the picker falls back to a random hash.
-    // Populated by the routing layer; consumed by the ring-hash picker (later PR).
-    #[allow(dead_code)]
     pub request_hash: Option<u64>,
     /// The matched route's compiled retry config (RDS `RouteAction.retry_policy`),
     /// or `None` when the route sets no retry. Resolved from the [`RoutingSnapshot`]
@@ -67,6 +68,17 @@ pub(crate) struct RouteDecision {
     /// The matched route's xDS max stream duration (gRFC A31), with the
     /// listener's default already applied. `None` when there is no limit.
     pub max_stream_duration: Option<Duration>,
+    /// The client for `cluster`, shared with the [`RoutingSnapshot`] this
+    /// decision was made on, or why it has none: its CDS or EDS resource failed.
+    /// The request and its retries use this client even if the cluster leaves
+    /// the route config while they are in flight. `XdsLbService` fails each
+    /// attempt with the error, as gRPC's cds LB policy fails picks for a failed
+    /// cluster (gRFC A74). `None` when the router provisions no cluster clients.
+    pub cluster_ref: Option<Result<ClusterRef, ClusterError>>,
+    /// The accepted CDS resource of `cluster`, from the same [`RoutingSnapshot`]
+    /// as `cluster_ref`, for the pre-LB interceptor. `None` when the cluster's
+    /// CDS resource failed or the router tracks no clusters.
+    pub cluster_cds: Option<Arc<ClusterResource>>,
 }
 
 /// A hook that runs before xDS route selection.
@@ -81,51 +93,128 @@ pub trait PreRouteInterceptor: Send + Sync + 'static {
     fn on_request(&self, headers: &mut http::HeaderMap, metadata: &RouteConfigMetadata);
 }
 
-/// The validated [`RouteConfigResource`] bundled with the retry configs
-/// compiled from it, one per RDS update.
+/// The validated [`RouteConfigResource`], bundled with the retry configs
+/// compiled from it (one per RDS update) and the clients of the clusters it
+/// references.
 ///
-/// Bundling both behind one `Arc` lets routing resolve a route and its retry
-/// config from a single consistent RDS version, and keeps the request path to a
-/// map lookup plus a pointer clone. Compiling here, rather than in the xDS
-/// resource layer, keeps the resource types free of client-side retry types.
+/// Bundling them behind one `Arc` lets routing resolve a route, its retry config
+/// and its cluster client from a single consistent RDS version. It also keeps
+/// the request path to map lookups plus pointer clones. Compiling here, rather
+/// than in the xDS resource layer, keeps the resource types free of client-side
+/// types.
 #[derive(Debug, Default)]
 pub(crate) struct RoutingSnapshot {
     resource: Arc<RouteConfigResource>,
-    /// Compiled retry config, keyed by the identity (`Arc` address) of the
-    /// route's [`RouteRetryConfig`]. Routes that inherit a vhost policy share one
-    /// entry; a route whose `retry_on` the factory maps to no classifier has none.
-    retry: HashMap<usize, Arc<RetrySharedConfig>>,
+    /// Index of the matched [`VirtualHostConfig`] for this channel's authority,
+    /// pre-selected when [`XdsConfig`] was assembled.
+    virtual_host_index: usize,
+    /// Pre-compiled retry policy for each route in the matched virtual host,
+    /// indexed by route position (`O(1)` lookup on the hot path). Routes that
+    /// inherit a virtual-host policy share one `Arc<RetrySharedConfig>`.
+    retry_policies: Vec<Option<Arc<RetrySharedConfig>>>,
+    /// Each cluster the matched virtual host references, keyed by cluster name.
+    /// Empty when the router provisions no cluster clients.
+    clusters: HashMap<String, ClusterEntry>,
+}
+
+/// A cluster in a [`RoutingSnapshot`].
+#[derive(Debug)]
+pub(crate) struct ClusterEntry {
+    /// A provisioned [`ClusterRef`] when CDS + EDS resolved, or else the
+    /// [`ClusterError`] that requests routed to the cluster fail with.
+    pub(crate) outcome: Result<ClusterRef, ClusterError>,
+    /// The cluster's accepted CDS resource, or `None` when its CDS failed.
+    pub(crate) cds: Option<Arc<ClusterResource>>,
 }
 
 impl RoutingSnapshot {
-    /// Compiles each distinct route retry config once, using `factory` to build
-    /// the transport classifier for each route's `retry_on`.
+    /// Compiles each distinct route retry config in the matched virtual host
+    /// once, using `factory` to build the transport classifier for `retry_on`.
     pub(crate) fn new(
         resource: Arc<RouteConfigResource>,
+        virtual_host_index: usize,
         factory: &dyn RetryClassifierFactory,
+        clusters: HashMap<String, ClusterEntry>,
     ) -> Self {
-        let mut retry: HashMap<usize, Arc<RetrySharedConfig>> = HashMap::new();
-        for vhost in &resource.virtual_hosts {
-            for route in &vhost.routes {
-                if let Some(config) = &route.retry_config {
-                    let key = Arc::as_ptr(config) as usize;
-                    if let std::collections::hash_map::Entry::Vacant(entry) = retry.entry(key)
-                        && let Some(shared) = RetrySharedConfig::from_route_retry(config, factory)
-                    {
-                        entry.insert(Arc::new(shared));
-                    }
-                }
-            }
+        let mut compiled: HashMap<usize, Option<Arc<RetrySharedConfig>>> = HashMap::new();
+        let retry_policies = resource
+            .virtual_hosts
+            .get(virtual_host_index)
+            .map(|vhost| {
+                vhost
+                    .routes
+                    .iter()
+                    .map(|route| {
+                        let config = route.retry_config.as_ref()?;
+                        let key = Arc::as_ptr(config) as usize;
+                        compiled
+                            .entry(key)
+                            .or_insert_with(|| {
+                                RetrySharedConfig::from_route_retry(config, factory).map(Arc::new)
+                            })
+                            .clone()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            resource,
+            virtual_host_index,
+            retry_policies,
+            clusters,
         }
-        Self { resource, retry }
     }
 
-    /// The compiled retry config for a route's [`RouteRetryConfig`], if any.
-    pub(crate) fn retry_for(
-        &self,
-        config: Option<&Arc<RouteRetryConfig>>,
-    ) -> Option<Arc<RetrySharedConfig>> {
-        config.and_then(|config| self.retry.get(&(Arc::as_ptr(config) as usize)).cloned())
+    /// The pre-selected [`VirtualHostConfig`] for this channel's authority.
+    pub(crate) fn virtual_host(&self) -> Option<&VirtualHostConfig> {
+        self.resource.virtual_hosts.get(self.virtual_host_index)
+    }
+
+    /// The compiled retry config for `route_idx` within [`Self::virtual_host`].
+    pub(crate) fn retry_policy(&self, route_idx: usize) -> Option<Arc<RetrySharedConfig>> {
+        self.retry_policies.get(route_idx).and_then(Clone::clone)
+    }
+
+    /// The entry for `cluster_name`, if the snapshot tracks clusters.
+    pub(crate) fn cluster_entry(&self, cluster_name: &str) -> Option<&ClusterEntry> {
+        self.clusters.get(cluster_name)
+    }
+
+    /// The healthy client of `cluster_name`, if one is attached.
+    #[cfg(test)]
+    pub(crate) fn cluster(&self, cluster_name: &str) -> Option<&ClusterRef> {
+        self.clusters.get(cluster_name)?.outcome.as_ref().ok()
+    }
+
+    /// Returns `true` when `self` already reflects `config`'s route resource,
+    /// matched virtual host, per-cluster CDS resources, and per-cluster errors
+    /// (including those of clusters without endpoints, assuming healthy
+    /// `ClusterRef` handles did not change).
+    pub(crate) fn matches_config(&self, config: &XdsConfig) -> bool {
+        Arc::ptr_eq(&self.resource, &config.route_config)
+            && self.virtual_host_index == config.virtual_host_index
+            && self.clusters.len() == config.clusters.len()
+            && config.clusters.iter().all(|(name, res)| {
+                let Some(entry) = self.clusters.get(name) else {
+                    return false;
+                };
+                let same_cds = |snap: &ClusterSnapshot| {
+                    entry
+                        .cds
+                        .as_ref()
+                        .is_some_and(|cds| Arc::ptr_eq(cds, &snap.cluster))
+                };
+                match (&entry.outcome, res) {
+                    (Ok(_), Ok(snap)) => same_cds(snap),
+                    (Err(a), Err(b)) => a == b,
+                    (Err(a), Ok(snap)) => {
+                        same_cds(snap)
+                            && snap.endpoints.is_none()
+                            && *a == snap.no_endpoints_error(name)
+                    }
+                    _ => false,
+                }
+            })
     }
 }
 
@@ -138,12 +227,14 @@ impl Deref for RoutingSnapshot {
 
 /// A route config obtained in one step, to serve a single request with.
 ///
-/// Two cases so the common one -- a config is already in effect -- costs
-/// neither an allocation nor an await, while a request racing startup can still
-/// wait for the first config.
+/// Steady-state resolutions ([`Self::Ready`] and [`Self::Failed`]) cost neither
+/// an allocation nor an await, while a request racing startup can still wait
+/// for the first resolution.
 pub(crate) enum AcquiredConfig {
     /// A config is already in effect.
     Ready(Arc<RoutingSnapshot>),
+    /// Top-level xDS configuration failed (LDS or RDS resource error).
+    Failed(RoutingError),
     /// None has arrived yet; await this for the first one, bounded by an
     /// implementation-defined timeout.
     Pending(BoxFuture<Result<Arc<RoutingSnapshot>, RoutingError>>),
@@ -154,6 +245,7 @@ impl AcquiredConfig {
     pub(crate) async fn get(self) -> Result<Arc<RoutingSnapshot>, RoutingError> {
         match self {
             Self::Ready(config) => Ok(config),
+            Self::Failed(err) => Err(err),
             Self::Pending(wait) => wait.await,
         }
     }
@@ -341,6 +433,8 @@ mod tests {
                 request_hash: None,
                 retry_config: None,
                 max_stream_duration: None,
+                cluster_ref: None,
+                cluster_cds: None,
             })
         }
     }
@@ -356,6 +450,7 @@ mod tests {
 
         fn prefix_route(prefix: &str, cluster: &str) -> RouteConfig {
             RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix(prefix.into()),
                     headers: vec![],
@@ -368,8 +463,8 @@ mod tests {
             }
         }
 
-        let cache = XdsCache::new();
-        cache.update_route_config(Arc::new(RouteConfigResource {
+        let cache = Arc::new(XdsCache::new());
+        cache.publish_route_config_for_test(Arc::new(RouteConfigResource {
             name: "rc".into(),
             virtual_hosts: vec![VirtualHostConfig {
                 name: "vh".into(),
@@ -383,7 +478,7 @@ mod tests {
             }],
             metadata: Default::default(),
         }));
-        let xds_router = XdsRouter::new(&cache);
+        let xds_router = XdsRouter::for_test(&cache);
         while xds_router.snapshot().is_none() {
             tokio::task::yield_now().await;
         }
@@ -446,8 +541,8 @@ mod tests {
         }
 
         // Start with no route config at all.
-        let cache = XdsCache::new();
-        let xds_router = XdsRouter::new(&cache);
+        let cache = Arc::new(XdsCache::new());
+        let xds_router = XdsRouter::for_test(&cache);
         assert!(
             xds_router.snapshot().is_none(),
             "precondition: no config yet"
@@ -485,12 +580,13 @@ mod tests {
 
         let mut filter_metadata = std::collections::HashMap::new();
         filter_metadata.insert("partition".to_string(), bytes::Bytes::from_static(b"7"));
-        cache.update_route_config(Arc::new(RouteConfigResource {
+        cache.publish_route_config_for_test(Arc::new(RouteConfigResource {
             name: "rc".into(),
             virtual_hosts: vec![VirtualHostConfig {
                 name: "vh".into(),
                 domains: vec!["svc".into()],
                 routes: vec![RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![],
@@ -539,6 +635,8 @@ mod tests {
                     request_hash: None,
                     retry_config: None,
                     max_stream_duration: None,
+                    cluster_ref: None,
+                    cluster_cds: None,
                 })
             }
         }
@@ -640,6 +738,7 @@ mod tests {
 
         fn partition_route(partition: i64, cluster: &str) -> RouteConfig {
             RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix("/".into()),
                     headers: vec![HeaderMatcherConfig {
@@ -675,8 +774,8 @@ mod tests {
             typed_filter_metadata,
         });
 
-        let cache = XdsCache::new();
-        cache.update_route_config(Arc::new(RouteConfigResource {
+        let cache = Arc::new(XdsCache::new());
+        cache.publish_route_config_for_test(Arc::new(RouteConfigResource {
             name: "rc".into(),
             virtual_hosts: vec![VirtualHostConfig {
                 name: "vh".into(),
@@ -688,7 +787,7 @@ mod tests {
             }],
             metadata,
         }));
-        let router: Arc<dyn Router> = Arc::new(XdsRouter::new(&cache));
+        let router: Arc<dyn Router> = Arc::new(XdsRouter::for_test(&cache));
         tokio::task::yield_now().await;
 
         /// Reads the `hint` header, verifies metadata delivery, and injects the

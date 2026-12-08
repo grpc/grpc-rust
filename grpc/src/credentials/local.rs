@@ -91,6 +91,7 @@ fn security_level_for_endpoint(
         && SocketAddr::from_str(peer_addr)
             .map_err(|e| e.to_string())?
             .ip()
+            .to_canonical()
             .is_loopback()
     {
         return Ok(SecurityLevel::NoSecurity);
@@ -126,7 +127,8 @@ impl ChannelCredentials for LocalChannelCredentials {
             security_level_for_endpoint(source.get_peer_address(), source.get_network_type())?;
         Ok(HandshakeOutput {
             endpoint: source,
-            security_info: SecurityInfo::new(PROTOCOL_NAME).with_security_level(security_level),
+            security_info: SecurityInfo::new(PROTOCOL_NAME)
+                .with_security_level_and_scheme(security_level, "http"),
             authority_validator: Box::new(LocalConnectionAuthorityValidator),
         })
     }
@@ -167,7 +169,8 @@ impl ServerCredentials for LocalServerCredentials {
             security_level_for_endpoint(source.get_peer_address(), source.get_network_type())?;
         Ok(server::HandshakeOutput {
             endpoint: source,
-            security: SecurityInfo::new(PROTOCOL_NAME).with_security_level(security_level),
+            security: SecurityInfo::new(PROTOCOL_NAME)
+                .with_security_level_and_scheme(security_level, "http"),
         })
     }
 
@@ -206,6 +209,13 @@ mod test {
             security_level_for_endpoint("[::1]:8080", TCP_IP_NETWORK_TYPE),
             Ok(SecurityLevel::NoSecurity)
         );
+        // Local TCP credentials assign NoSecurity to loopback connections,
+        // including IPv4-mapped IPv6 loopback addresses observed on dual-stack
+        // (`[::]`) listeners.
+        assert_eq!(
+            security_level_for_endpoint("[::ffff:127.0.0.1]:8080", TCP_IP_NETWORK_TYPE),
+            Ok(SecurityLevel::NoSecurity)
+        );
         assert_eq!(
             security_level_for_endpoint("/file/path/name.sock", UNIX_NETWORK_TYPE),
             Ok(SecurityLevel::PrivacyAndIntegrity)
@@ -219,6 +229,9 @@ mod test {
     #[test]
     fn test_security_level_for_endpoint_failure() {
         assert!(security_level_for_endpoint("192.168.1.1:8080", TCP_IP_NETWORK_TYPE).is_err());
+        assert!(
+            security_level_for_endpoint("[::ffff:192.168.1.1]:8080", TCP_IP_NETWORK_TYPE).is_err()
+        );
         assert!(security_level_for_endpoint("invalid", TCP_IP_NETWORK_TYPE).is_err());
     }
 
@@ -234,7 +247,7 @@ mod test {
         let server_addr = listener.local_addr().unwrap();
         let authority = Authority::new("localhost".to_string(), Some(server_addr.port()));
 
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let endpoint = runtime
             .tcp_stream(server_addr, TcpOptions::default())
             .await
@@ -256,9 +269,10 @@ mod test {
         let security_info = output.security_info;
         let authority_validator = output.authority_validator;
 
-        // Verify security info.
+        // Verify security info and scheme.
         assert_eq!(security_info.security_protocol(), "local");
         assert_eq!(security_info.security_level(), SecurityLevel::NoSecurity);
+        assert_eq!(security_info.scheme(), "http");
 
         // Verify data transfer.
         let (mut server_stream, _) = listener.accept().await.unwrap();
@@ -288,7 +302,7 @@ mod test {
         assert_eq!(info.security_protocol, "local");
 
         let addr = "127.0.0.1:0";
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 
@@ -314,6 +328,7 @@ mod test {
 
         assert_eq!(security_info.security_protocol(), "local");
         assert_eq!(security_info.security_level(), SecurityLevel::NoSecurity);
+        assert_eq!(security_info.scheme(), "http");
 
         let mut buf = vec![0u8; 10];
         EndpointIoStream::new(endpoint)
@@ -334,7 +349,7 @@ mod test {
         assert_eq!(info.security_protocol, "local");
 
         let addr = "127.0.0.1:0";
-        let runtime = rt::default_runtime();
+        let runtime = rt::test_runtime();
         let listener = TcpListener::bind(addr).await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 
@@ -366,6 +381,7 @@ mod test {
 
         assert_eq!(security_info.security_protocol(), "local");
         assert_eq!(security_info.security_level(), SecurityLevel::NoSecurity);
+        assert_eq!(security_info.scheme(), "http");
 
         let mut buf = vec![0u8; 25];
         EndpointIoStream::new(endpoint)

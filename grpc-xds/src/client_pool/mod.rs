@@ -132,6 +132,13 @@ impl SharedXdsClient {
     pub fn watch<T: Resource>(&self, name: impl Into<String>) -> ResourceWatcher<T> {
         self.0.watch(name)
     }
+
+    /// Returns a client that is not in any pool, and whose watchers are
+    /// closed from the start. See [`XdsClient::disconnected`].
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(Arc::new(XdsClient::disconnected()))
+    }
 }
 
 impl fmt::Debug for SharedXdsClient {

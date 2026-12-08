@@ -89,6 +89,10 @@ mod xds_client_runtime;
 /// snapshots.
 mod dependency_manager;
 
+/// Helpers shared by the tests of several modules.
+#[cfg(test)]
+mod test_utils;
+
 #[cfg(test)]
 mod tests {
     //! Sanity checks that the generated xDS modules are importable and usable

@@ -29,7 +29,7 @@ use std::sync::Once;
 
 use rustls::HandshakeKind;
 use rustls::ServerConfig;
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::PrivateKeyDer;
 use tempfile::NamedTempFile;
@@ -54,6 +54,7 @@ use grpc::__unstable::rt::BoxEndpoint;
 use grpc::__unstable::rt::EndpointIoStream;
 use grpc::__unstable::rt::StreamEndpoint;
 use grpc::credentials::ChannelCredentials;
+use grpc::credentials::SecurityLevel;
 
 static INIT: Once = Once::new();
 
@@ -72,7 +73,7 @@ async fn connect_endpoint(addr: SocketAddr) -> BoxEndpoint {
 
 fn init_provider() {
     INIT.call_once(|| {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -401,7 +402,7 @@ async fn check_client_resumption_disabled(
     // Server setup: Support resumption
     let certs = load_certs("server.pem");
     let key = load_private_key("server.key");
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&versions)
         .expect("invalid versions")
@@ -601,6 +602,11 @@ async fn run_handshake_test(server_alpn: Vec<Vec<u8>>, expect_success: bool) {
     if expect_success {
         assert!(result.is_ok(), "Handshake failed: {:?}", result.err());
         let result = result.unwrap();
+        assert_eq!(
+            result.security_info.security_level(),
+            SecurityLevel::PrivacyAndIntegrity
+        );
+        assert_eq!(result.security_info.scheme(), "https");
         let stream = result.endpoint;
         let mut buf = Vec::new();
         // Ignore read errors if server closed connection abruptly (which happens in failure cases, but here we expect success)

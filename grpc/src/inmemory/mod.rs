@@ -450,8 +450,8 @@ impl Transport for InMemoryTransport {
             .clone();
 
         let (closed_tx, closed_rx) = oneshot::channel();
-        let sec_info =
-            SecurityInfo::new("inmemory").with_security_level(SecurityLevel::PrivacyAndIntegrity);
+        let sec_info = SecurityInfo::new("inmemory")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "http");
         let local_address = Address {
             network_type: address.network_type,
             address: ByteStr::default(),

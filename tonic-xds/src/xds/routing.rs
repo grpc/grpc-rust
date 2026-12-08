@@ -383,13 +383,7 @@ fn resolve_route(
     // listener's default. Zero means no limit.
     let max_stream_duration = route.max_stream_duration.filter(|d| !d.is_zero());
 
-    // gRFC A42 ring-hash request hash. The policy list is empty for now, so
-    // `request_hash` resolves to `None` and the ring-hash picker falls back to a
-    // random hash.
-    // TODO(madhurishgupta): populate hash policies from the route's RDS
-    // `RouteAction.hash_policy` (later PR).
-    let policies: &[HashPolicyConfig] = &[];
-    let request_hash = HashPolicyConfig::request_hash(headers, policies);
+    let request_hash = HashPolicyConfig::request_hash(headers, &route.hash_policies);
 
     Ok(RouteDecision {
         cluster_ref,
@@ -629,6 +623,7 @@ mod tests {
 
     fn simple_route(prefix: &str, cluster: &str) -> RouteConfig {
         RouteConfig {
+            hash_policies: vec![],
             match_criteria: RouteConfigMatch {
                 path_specifier: PathSpecifierConfig::Prefix(prefix.into()),
                 headers: vec![],
@@ -889,6 +884,7 @@ mod tests {
             name: "vh1".into(),
             domains: vec!["*".into()],
             routes: vec![RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Path("/svc/Method".into()),
                     headers: vec![],
@@ -912,6 +908,7 @@ mod tests {
             name: "vh1".into(),
             domains: vec!["*".into()],
             routes: vec![RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::SafeRegex(
                         SafeRegex::new("/svc/.*").unwrap(),
@@ -938,6 +935,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![
                 RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![HeaderMatcherConfig {
@@ -977,6 +975,7 @@ mod tests {
             name: "vh1".into(),
             domains: vec!["*".into()],
             routes: vec![RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix("/".into()),
                     headers: vec![],
@@ -1008,6 +1007,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![
                 RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![],
@@ -1033,6 +1033,7 @@ mod tests {
             name: "vh1".into(),
             domains: vec!["*".into()],
             routes: vec![RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix("/".into()),
                     headers: vec![],
@@ -1057,6 +1058,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![
                 RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![HeaderMatcherConfig {
@@ -1152,6 +1154,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![
                 RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![HeaderMatcherConfig {
@@ -1191,6 +1194,7 @@ mod tests {
             name: "vh".into(),
             domains: vec!["*".into()],
             routes: vec![RouteConfig {
+                hash_policies: vec![],
                 match_criteria: RouteConfigMatch {
                     path_specifier: PathSpecifierConfig::Prefix("/".into()),
                     headers: vec![HeaderMatcherConfig {
@@ -1233,6 +1237,7 @@ mod tests {
                 domains: vec!["*".into()],
                 routes: vec![
                     RouteConfig {
+                        hash_policies: vec![],
                         match_criteria: RouteConfigMatch {
                             path_specifier: PathSpecifierConfig::Prefix("/".into()),
                             headers: vec![HeaderMatcherConfig {
@@ -1291,6 +1296,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![
                 RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![HeaderMatcherConfig {
@@ -1331,6 +1337,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![
                 RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".into()),
                         headers: vec![HeaderMatcherConfig {
@@ -2157,6 +2164,34 @@ mod tests {
         };
         let decision = router.route(&input, &snapshot).unwrap();
         assert_eq!(decision.cluster, "late-cluster");
+    }
+
+    #[test]
+    fn request_hash_comes_from_the_matched_route() {
+        let mut route = simple_route("/sticky", "c");
+        route.hash_policies.push(HashPolicyConfig::Header {
+            header_name: Some(http::HeaderName::from_static("x-key")),
+            terminal: false,
+        });
+        let rc = Arc::new(simple_rc(vec![VirtualHostConfig {
+            name: "vh".into(),
+            domains: vec!["*".into()],
+            routes: vec![route, simple_route("/", "c")],
+        }]));
+        let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-key", "abc".parse().unwrap());
+        for (path, want) in [
+            ("/sticky", Some(xxhash_rust::xxh64::xxh64(b"abc", 0))),
+            ("/other", None),
+        ] {
+            assert_eq!(
+                resolve_route(&snapshot, "svc", path, &headers)
+                    .unwrap()
+                    .request_hash,
+                want
+            );
+        }
     }
 
     #[test]

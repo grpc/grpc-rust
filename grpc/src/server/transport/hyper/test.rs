@@ -250,7 +250,8 @@ impl ServerCredentials for InsecureTestCreds {
     ) -> Result<HandshakeOutput, String> {
         Ok(HandshakeOutput {
             endpoint: source,
-            security: SecurityInfo::new("insecure").with_security_level(SecurityLevel::NoSecurity),
+            security: SecurityInfo::new("insecure")
+                .with_security_level_and_scheme(SecurityLevel::NoSecurity, "http"),
         })
     }
 }

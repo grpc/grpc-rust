@@ -71,15 +71,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Creates recorders for loads reported to one LRS server. Cheap to clone.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct LoadStore {
     inner: Arc<LoadStoreInner>,
-}
-
-impl fmt::Debug for LoadStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoadStore").finish_non_exhaustive()
-    }
 }
 
 /// State shared by all the clones of a [`LoadStore`].
@@ -87,6 +81,14 @@ pub(super) struct LoadStoreInner {
     /// Shared with the worker's `LoadReporter`.
     registry: Arc<Mutex<Registry>>,
     // TODO: Add a worker handle that stops the worker when dropped.
+}
+
+/// Opaque: printing the registry would list the counters of every cluster and
+/// locality, while holding the registry's lock.
+impl fmt::Debug for LoadStoreInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadStoreInner").finish_non_exhaustive()
+    }
 }
 
 impl LoadStore {
@@ -133,15 +135,9 @@ impl LoadStore {
 
 /// Records stats for one (cluster, EDS service) that aren't specific to a
 /// locality. Cheap to clone.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ClusterLevelStats {
     counters: Arc<ClusterLevelCounters>,
-}
-
-impl fmt::Debug for ClusterLevelStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClusterLevelStats").finish_non_exhaustive()
-    }
 }
 
 impl ClusterLevelStats {
@@ -167,16 +163,9 @@ impl ClusterLevelStats {
 }
 
 /// Records calls for one (cluster, EDS service, locality). Cheap to clone.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ClusterLocalityStats {
     recorder: Arc<LocalityRecorder>,
-}
-
-impl fmt::Debug for ClusterLocalityStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClusterLocalityStats")
-            .finish_non_exhaustive()
-    }
 }
 
 impl ClusterLocalityStats {
@@ -197,6 +186,7 @@ impl ClusterLocalityStats {
 // TODO: follow-ups add the recorder's backend metric propagation config, and a
 // reference keeping the LRS worker running, to this struct. That's why
 // `ClusterLocalityStats` holds it, rather than the counters directly.
+#[derive(Debug)]
 struct LocalityRecorder {
     counters: Arc<LocalityCounters>,
 }
@@ -207,16 +197,11 @@ struct LocalityRecorder {
 /// without calling [`finish`](Self::finish), for example because the call's
 /// future was cancelled, the call is recorded as failed, so the in-progress
 /// count never leaks.
+#[derive(Debug)]
 #[must_use = "dropping the tracker immediately records the call as failed"]
 pub struct CallTracker {
     /// Set until the end of the call is recorded.
     recorder: Option<Arc<LocalityRecorder>>,
-}
-
-impl fmt::Debug for CallTracker {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CallTracker").finish_non_exhaustive()
-    }
 }
 
 impl CallTracker {
@@ -249,7 +234,7 @@ pub enum CallOutcome {
 }
 
 /// Counters of a [`ClusterLevelStats`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ClusterLevelCounters {
     uncategorized_drops: AtomicU64,
     /// Locked only by `record_drop` and snapshots.
@@ -278,7 +263,7 @@ impl ClusterLevelCounters {
 }
 
 /// Counters of a [`ClusterLocalityStats`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LocalityCounters {
     issued: AtomicU64,
     /// A gauge: not reset by snapshots.

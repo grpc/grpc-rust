@@ -24,7 +24,11 @@
 
 //! Channel picker that follows the cluster's CDS load-balancing policy.
 
-use indexmap::IndexMap;
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwapOption;
+use http::Request;
+use indexmap::{IndexMap, IndexSet};
 use tokio::sync::watch;
 use tower::load::Load;
 
@@ -32,6 +36,7 @@ use crate::client::endpoint::EndpointAddress;
 use crate::client::loadbalance::pickers::ChannelPicker;
 use crate::client::loadbalance::pickers::least_request::LeastRequestPicker;
 use crate::client::loadbalance::pickers::p2c::P2cPicker;
+use crate::client::loadbalance::pickers::ring_hash::{RingHashConfig, RingHashPicker};
 use crate::xds::resource::cluster::LbPolicy;
 
 /// Dispatches each pick to the picker for the cluster's current [`LbPolicy`].
@@ -40,25 +45,60 @@ use crate::xds::resource::cluster::LbPolicy;
 /// request without rebuilding the balancer.
 pub(crate) struct LbPolicyPicker {
     policy: watch::Receiver<LbPolicy>,
+    // Serialize seeding a new ring with EDS rebuilds, never with steady-state picks.
+    members: Mutex<IndexSet<EndpointAddress>>,
+    ring: ArcSwapOption<RingHashPicker>,
 }
 
 impl LbPolicyPicker {
     pub(crate) fn new(policy: watch::Receiver<LbPolicy>) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            members: Mutex::default(),
+            ring: ArcSwapOption::empty(),
+        }
+    }
+
+    fn seed_ring(&self, config: RingHashConfig) -> Arc<RingHashPicker> {
+        let members = self.members.lock().unwrap();
+        let picker = Arc::new(RingHashPicker::new(config));
+        picker.rebuild(&members);
+        self.ring.store(Some(picker.clone()));
+        picker
     }
 }
 
-impl<S, Req> ChannelPicker<S, Req> for LbPolicyPicker
+impl<S, B> ChannelPicker<S, Request<B>> for LbPolicyPicker
 where
     S: Load,
     S::Metric: PartialOrd,
 {
-    fn pick<'a>(&self, req: &Req, ready: &'a IndexMap<EndpointAddress, S>) -> Option<&'a S> {
+    fn pick<'a>(&self, req: &Request<B>, ready: &'a IndexMap<EndpointAddress, S>) -> Option<&'a S> {
         let policy = *self.policy.borrow();
+        if !matches!(policy, LbPolicy::RingHash(_)) && self.ring.load().is_some() {
+            self.ring.store(None);
+        }
         match policy {
+            LbPolicy::RoundRobin => P2cPicker.pick(req, ready),
             LbPolicy::LeastRequest(settings) => LeastRequestPicker::new(settings).pick(req, ready),
-            // Ring-hash is rejected at CDS until its picker is wired in here.
-            LbPolicy::RoundRobin | LbPolicy::RingHash(_) => P2cPicker.pick(req, ready),
+            LbPolicy::RingHash(settings) => {
+                let config = RingHashConfig {
+                    min_ring_size: settings.min_ring_size(),
+                    max_ring_size: settings.max_ring_size(),
+                };
+                if let Some(ring) = self.ring.load().as_ref().filter(|r| r.config == config) {
+                    return ring.pick(req, ready);
+                }
+                self.seed_ring(config).pick(req, ready)
+            }
+        }
+    }
+
+    fn on_members_changed(&self, members: &IndexSet<EndpointAddress>) {
+        let mut latest = self.members.lock().unwrap();
+        latest.clone_from(members);
+        if let Some(ring) = self.ring.load().as_ref() {
+            ring.rebuild(members);
         }
     }
 }
@@ -95,8 +135,9 @@ mod tests {
         picker: &LbPolicyPicker,
         ready: &IndexMap<EndpointAddress, MockChannel>,
     ) -> usize {
+        let req = Request::new(());
         (0..1_000)
-            .filter(|_| picker.pick(&(), ready).unwrap().load() == 100)
+            .filter(|_| picker.pick(&req, ready).unwrap().load() == 100)
             .count()
     }
 
@@ -136,5 +177,75 @@ mod tests {
 
         tx.send_replace(LbPolicy::RoundRobin);
         assert_eq!(busy_pick_count(&picker, &ready), 0);
+    }
+
+    fn members_changed(picker: &LbPolicyPicker, members: &IndexSet<EndpointAddress>) {
+        <LbPolicyPicker as ChannelPicker<MockChannel, Request<()>>>::on_members_changed(
+            picker, members,
+        );
+    }
+
+    #[test]
+    fn switching_to_ring_hash_seeds_and_tracks_eds_membership() {
+        use crate::xds::resource::cluster::RingHashSettings;
+
+        let ready = busy_and_idle();
+        let busy = ready.get_index(0).unwrap().0.clone();
+        let idle = ready.get_index(1).unwrap().0.clone();
+        let ring = LbPolicy::RingHash(RingHashSettings::validate(None).unwrap());
+        let req = Request::new(());
+        for initial in [LbPolicy::RoundRobin, least_request()] {
+            let (tx, rx) = watch::channel(initial);
+            let picker = LbPolicyPicker::new(rx);
+            members_changed(&picker, &IndexSet::from([busy.clone()]));
+            tx.send_replace(ring);
+            assert_eq!(picker.pick(&req, &ready).unwrap().load(), 100);
+            members_changed(&picker, &IndexSet::from([idle.clone()]));
+            assert_eq!(picker.pick(&req, &ready).unwrap().load(), 0);
+
+            tx.send_replace(initial);
+            picker.pick(&req, &ready).unwrap();
+            assert!(picker.ring.load().is_none());
+            members_changed(&picker, &IndexSet::from([busy.clone()]));
+            tx.send_replace(ring);
+            assert_eq!(picker.pick(&req, &ready).unwrap().load(), 100);
+        }
+    }
+
+    #[test]
+    fn changing_ring_bounds_rebuilds_without_an_eds_update() {
+        use crate::client::route::RouteDecision;
+        use crate::xds::resource::cluster::RingHashSettings;
+        use envoy_types::pb::envoy::config::cluster::v3::cluster;
+        use envoy_types::pb::google::protobuf::UInt64Value;
+
+        let ready = busy_and_idle();
+        let (tx, rx) = watch::channel(LbPolicy::RingHash(
+            RingHashSettings::validate(None).unwrap(),
+        ));
+        let picker = LbPolicyPicker::new(rx);
+        members_changed(&picker, &ready.keys().cloned().collect());
+        let mut req = Request::new(());
+        req.extensions_mut().insert(RouteDecision {
+            cluster: "c".into(),
+            request_hash: Some(xxhash_rust::xxh64::xxh64(b"127.0.0.1:8081_0", 0)),
+            retry_config: None,
+            max_stream_duration: None,
+            cluster_ref: None,
+            cluster_cds: None,
+        });
+        assert_eq!(picker.pick(&req, &ready).unwrap().load(), 0);
+
+        // A one-entry ring contains only the first member, even for this exact
+        // hash of the second member's first virtual node.
+        let config = cluster::RingHashLbConfig {
+            minimum_ring_size: Some(UInt64Value { value: 1 }),
+            maximum_ring_size: Some(UInt64Value { value: 1 }),
+            ..Default::default()
+        };
+        tx.send_replace(LbPolicy::RingHash(
+            RingHashSettings::validate(Some(cluster::LbConfig::RingHashLbConfig(config))).unwrap(),
+        ));
+        assert_eq!(picker.pick(&req, &ready).unwrap().load(), 100);
     }
 }

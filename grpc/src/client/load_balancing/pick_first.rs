@@ -67,7 +67,7 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 type ShufflerFn = dyn Fn(&mut [Endpoint]) + Send + Sync + 'static;
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Clone, Default)]
 pub(crate) struct PickFirstConfig {
     #[serde(default, rename = "shuffleAddressList")]
     shuffle_address_list: bool,

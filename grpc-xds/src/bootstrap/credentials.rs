@@ -82,7 +82,7 @@ impl ChannelCredentials for InsecureChannelCredentials {
         Ok(HandshakeOutput {
             endpoint: source,
             security_info: SecurityInfo::new(INSECURE_PROTOCOL_NAME)
-                .with_security_level(SecurityLevel::NoSecurity),
+                .with_security_level_and_scheme(SecurityLevel::NoSecurity, "http"),
             authority_validator: Box::new(InsecureAuthorityValidator),
         })
     }
@@ -153,6 +153,7 @@ mod tests {
             output.security_info.security_level(),
             SecurityLevel::NoSecurity
         );
+        assert_eq!(output.security_info.scheme(), "http");
         assert!(output.authority_validator.validate_authority(&authority));
 
         let (mut server_stream, _) = listener.accept().await.unwrap();

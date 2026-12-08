@@ -304,8 +304,9 @@ mod test {
 
         let (control_plane, cp_addr) = start_control_plane().await;
 
-        // LDS -> RDS "route-config"; both clusters and their endpoints are configured
-        // up front, and the route initially targets cluster-a.
+        // LDS -> RDS "route-config"; both clusters are in CDS, but only
+        // cluster-a has EDS initially so a route switch to cluster-b exercises
+        // completeness-gated snapshot holding before cluster-b's EDS arrives.
         control_plane.get_service().set_xds_config(
             &config::AdsTypeUrl::Lds,
             HashMap::from([(
@@ -327,16 +328,48 @@ mod test {
                 ("cluster-b".to_string(), config::build_cluster("cluster-b")),
             ]),
         );
+        let cla_a = config::build_cla(
+            "cluster-a",
+            &[(backend_a.addr.ip().to_string(), backend_a.addr.port())],
+        );
+        control_plane.get_service().set_xds_config(
+            &config::AdsTypeUrl::Eds,
+            HashMap::from([("cluster-a".to_string(), cla_a.clone())]),
+        );
+
+        let mut client = GreeterClient::new(build_channel_with_backend(cp_addr, "my-service", lb));
+
+        // Initially routed to cluster-a -> backend-a.
+        let reply = say_hello_until_prefix(&mut client, "backend-a:").await;
+        assert_eq!(reply, "backend-a: world", "{lb:?}");
+
+        // Switch RDS to cluster-b while cluster-b still has no EDS resource:
+        // XdsResourceManager must hold the previous snapshot so RPCs continue
+        // succeeding on backend-a until cluster-b's EDS arrives.
+        control_plane.get_service().set_xds_config(
+            &config::AdsTypeUrl::Rds,
+            HashMap::from([(
+                "route-config".to_string(),
+                config::build_route_config("route-config", "cluster-b"),
+            )]),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..5 {
+            let resp = client
+                .say_hello(HelloRequest {
+                    name: "world".into(),
+                })
+                .await
+                .expect("RPC must continue on held cluster-a snapshot");
+            assert_eq!(resp.into_inner().message, "backend-a: world", "{lb:?}");
+        }
+
+        // Now publish cluster-b's EDS; the new snapshot completes and traffic
+        // shifts to backend-b.
         control_plane.get_service().set_xds_config(
             &config::AdsTypeUrl::Eds,
             HashMap::from([
-                (
-                    "cluster-a".to_string(),
-                    config::build_cla(
-                        "cluster-a",
-                        &[(backend_a.addr.ip().to_string(), backend_a.addr.port())],
-                    ),
-                ),
+                ("cluster-a".to_string(), cla_a),
                 (
                     "cluster-b".to_string(),
                     config::build_cla(
@@ -347,23 +380,6 @@ mod test {
             ]),
         );
 
-        let mut client = GreeterClient::new(build_channel_with_backend(cp_addr, "my-service", lb));
-
-        // Initially routed to cluster-a -> backend-a.
-        let reply = say_hello_until_prefix(&mut client, "backend-a:").await;
-        assert_eq!(reply, "backend-a: world", "{lb:?}");
-
-        // Update the RDS route to target cluster-b; the control plane pushes the new
-        // RouteConfiguration to the connected client.
-        control_plane.get_service().set_xds_config(
-            &config::AdsTypeUrl::Rds,
-            HashMap::from([(
-                "route-config".to_string(),
-                config::build_route_config("route-config", "cluster-b"),
-            )]),
-        );
-
-        // Traffic shifts to cluster-b -> backend-b.
         let reply = say_hello_until_prefix(&mut client, "backend-b:").await;
         assert_eq!(reply, "backend-b: world", "{lb:?}");
 
@@ -1201,6 +1217,339 @@ mod test {
 
         let _ = backend.shutdown.send(());
     }
+
+    use envoy_types::pb::envoy::config::cluster::v3::{Cluster, cluster};
+
+    /// Answers every request at once, except one named `parked`: it reports the
+    /// backend that received it and never answers.
+    struct ParkingGreeter {
+        server: &'static str,
+        parked: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::testutil::grpc::Greeter for ParkingGreeter {
+        async fn say_hello(
+            &self,
+            req: tonic::Request<HelloRequest>,
+        ) -> Result<tonic::Response<crate::testutil::grpc::HelloReply>, tonic::Status> {
+            if req.get_ref().name == "parked" {
+                let _ = self.parked.send(self.server);
+                return std::future::pending().await;
+            }
+            Ok(tonic::Response::new(crate::testutil::grpc::HelloReply {
+                message: format!("{}: {}", self.server, req.remote_addr().expect("TCP peer")),
+            }))
+        }
+    }
+
+    /// The EDS cluster `my-cluster` with the given LB policy and, if set, a
+    /// least-request `choice_count`.
+    fn lb_cluster(policy: cluster::LbPolicy, choice_count: Option<u32>) -> Cluster {
+        Cluster {
+            lb_policy: policy as i32,
+            lb_config: choice_count.map(|c| {
+                cluster::LbConfig::LeastRequestLbConfig(cluster::LeastRequestLbConfig {
+                    choice_count: Some(UInt32Value { value: c }),
+                    ..Default::default()
+                })
+            }),
+            ..config::build_cluster("my-cluster")
+        }
+    }
+
+    const PARKING_BACKENDS: [&str; 5] = [
+        "backend-0",
+        "backend-1",
+        "backend-2",
+        "backend-3",
+        "backend-4",
+    ];
+    const HASH_HEADER: &str = "x-affinity";
+
+    struct ParkingEnv {
+        control_plane: RunningControlPlane,
+        client: GreeterClient<XdsChannelGrpc>,
+        servers: Vec<crate::testutil::grpc::TestServer>,
+        busy: &'static str,
+        parked_call: tokio::task::JoinHandle<()>,
+    }
+
+    /// Starts 5 backends and an `XdsLb` channel to them, waits until all 5 are
+    /// connected, then parks one RPC on one of them (`busy`).
+    async fn parking_env(initial: Cluster) -> ParkingEnv {
+        let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut servers = Vec::new();
+        for name in PARKING_BACKENDS {
+            servers.push(
+                crate::testutil::grpc::spawn_plaintext_server(ParkingGreeter {
+                    server: name,
+                    parked: parked_tx.clone(),
+                })
+                .await
+                .expect("spawn backend"),
+            );
+        }
+        let endpoints: Vec<(String, u16)> = servers
+            .iter()
+            .map(|s| (s.addr.ip().to_string(), s.addr.port()))
+            .collect();
+
+        let (control_plane, cp_addr) = start_control_plane().await;
+        let svc = control_plane.get_service();
+        let mut routes = config::build_route_config("routes", "my-cluster");
+        let Some(Action::Route(action)) = &mut routes.virtual_hosts[0].routes[0].action else {
+            panic!("expected a route action");
+        };
+        action.hash_policy.push(route_action::HashPolicy {
+            policy_specifier: Some(route_action::hash_policy::PolicySpecifier::Header(
+                route_action::hash_policy::Header {
+                    header_name: HASH_HEADER.into(),
+                    regex_rewrite: None,
+                },
+            )),
+            terminal: true,
+        });
+        svc.set_xds_config(
+            &config::AdsTypeUrl::Lds,
+            HashMap::from([(
+                "my-service".to_string(),
+                config::build_rds_listener("my-service", "routes"),
+            )]),
+        );
+        svc.set_xds_config(
+            &config::AdsTypeUrl::Rds,
+            HashMap::from([("routes".into(), routes)]),
+        );
+        svc.set_xds_config(
+            &config::AdsTypeUrl::Cds,
+            HashMap::from([("my-cluster".to_string(), initial)]),
+        );
+        svc.set_xds_config(
+            &config::AdsTypeUrl::Eds,
+            HashMap::from([(
+                "my-cluster".to_string(),
+                config::build_cla("my-cluster", &endpoints),
+            )]),
+        );
+
+        let mut client = GreeterClient::new(build_channel_with_backend(
+            cp_addr,
+            "my-service",
+            LbBackend::XdsLb,
+        ));
+        // Warm up until every backend has served an RPC, i.e. all are connected/ready.
+        let mut seen = std::collections::HashSet::new();
+        let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while seen.len() < PARKING_BACKENDS.len() {
+            assert!(
+                tokio::time::Instant::now() < warm_deadline,
+                "never reached all backends: {seen:?}"
+            );
+            match client
+                .say_hello(HelloRequest {
+                    name: "warm".to_string(),
+                })
+                .await
+            {
+                Ok(resp) => {
+                    let msg = resp.into_inner().message;
+                    seen.insert(msg.split(':').next().unwrap_or_default().to_string());
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+
+        let mut parker = client.clone();
+        let parked_call = tokio::spawn(async move {
+            let _ = parker
+                .say_hello(HelloRequest {
+                    name: "parked".to_string(),
+                })
+                .await;
+        });
+        let busy = tokio::time::timeout(Duration::from_secs(5), parked_rx.recv())
+            .await
+            .expect("parked request reached a backend")
+            .expect("sender alive");
+
+        ParkingEnv {
+            control_plane,
+            client,
+            servers,
+            busy,
+            parked_call,
+        }
+    }
+
+    impl ParkingEnv {
+        fn set_cluster(&self, cluster: Cluster) {
+            self.control_plane.get_service().set_xds_config(
+                &config::AdsTypeUrl::Cds,
+                HashMap::from([(cluster.name.clone(), cluster)]),
+            );
+        }
+
+        /// Returns the backend and its observed TCP peer, so a reconnect is visible.
+        async fn probe(&mut self, key: Option<&str>) -> (String, SocketAddr) {
+            let mut req = tonic::Request::new(HelloRequest { name: "w".into() });
+            if let Some(key) = key {
+                req.metadata_mut().insert(HASH_HEADER, key.parse().unwrap());
+            }
+            let reply = self
+                .client
+                .say_hello(req)
+                .await
+                .expect("rpc succeeds")
+                .into_inner()
+                .message;
+            let (backend, peer) = reply.split_once(": ").unwrap();
+            (backend.into(), peer.parse().unwrap())
+        }
+
+        /// Sends `n` quick RPCs; returns how many the busy backend served.
+        async fn busy_hits(&mut self, n: usize) -> usize {
+            let mut hits = 0;
+            for _ in 0..n {
+                if self.probe(None).await.0 == self.busy {
+                    hits += 1;
+                }
+            }
+            hits
+        }
+
+        fn finish(self) {
+            self.parked_call.abort();
+            for s in self.servers {
+                let _ = s.shutdown.send(());
+            }
+            drop(self.control_plane);
+        }
+    }
+
+    /// With one of 5 backends busy, the cluster's CDS policy decides how often it
+    /// is still picked: never under P2C; with probability (1/5)^choice_count under
+    /// A48 least-request, which samples with replacement (4% at the default
+    /// `choice_count` of 2, ~1e-7 at 10).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xds_channel_e2e_least_request_choice_count_from_cds() {
+        const N: usize = 500;
+
+        let mut env = parking_env(lb_cluster(cluster::LbPolicy::RoundRobin, None)).await;
+        let round_robin = env.busy_hits(N).await;
+        env.finish();
+
+        let mut env = parking_env(lb_cluster(cluster::LbPolicy::LeastRequest, None)).await;
+        let least_request = env.busy_hits(N).await;
+        env.finish();
+
+        let mut env = parking_env(lb_cluster(cluster::LbPolicy::LeastRequest, Some(10))).await;
+        let least_request_10 = env.busy_hits(N).await;
+        env.finish();
+
+        assert_eq!(round_robin, 0, "P2C always avoids a busy endpoint");
+        assert!(
+            (1..=60).contains(&least_request),
+            "choice_count 2 should pick the busy endpoint for ~4% of {N} requests, \
+             got {least_request}"
+        );
+        assert!(
+            least_request_10 <= 2,
+            "choice_count 10 should almost never pick the busy endpoint, got {least_request_10}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xds_channel_e2e_ring_hash_and_in_place_cds_updates() {
+        ring_hash_and_in_place_updates(
+            lb_cluster(cluster::LbPolicy::RingHash, None),
+            lb_cluster(cluster::LbPolicy::LeastRequest, None),
+            lb_cluster(cluster::LbPolicy::RoundRobin, None),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xds_channel_e2e_a52_ring_hash_and_in_place_cds_updates() {
+        use crate::testutil::load_balancing_policy;
+        use envoy_types::pb::envoy::extensions::load_balancing_policies::{
+            least_request::v3::LeastRequest, ring_hash::v3::RingHash, round_robin::v3::RoundRobin,
+        };
+        use envoy_types::util::pack_any;
+
+        let cluster = |config| Cluster {
+            load_balancing_policy: Some(load_balancing_policy([config])),
+            ..config::build_cluster("my-cluster")
+        };
+        ring_hash_and_in_place_updates(
+            cluster(pack_any(RingHash::default())),
+            cluster(pack_any(LeastRequest::default())),
+            cluster(pack_any(RoundRobin::default())),
+        )
+        .await;
+    }
+
+    async fn ring_hash_and_in_place_updates(
+        ring: Cluster,
+        least_request: Cluster,
+        round_robin: Cluster,
+    ) {
+        let mut env = parking_env(ring.clone()).await;
+
+        // Warm-up reached every endpoint without a header (random fallback).
+        // Each "{addr}_0" hashes to an exact ring entry, so these keys cover
+        // every backend deterministically, including the one with a parked RPC.
+        let keys: Vec<_> = env
+            .servers
+            .iter()
+            .map(|s| format!("{}_0", s.addr))
+            .collect();
+        let mut peers = HashMap::new();
+        for (&backend, key) in PARKING_BACKENDS.iter().zip(&keys) {
+            let (owner, peer) = env.probe(Some(key)).await;
+            assert_eq!(owner, backend);
+            peers.insert(backend, peer);
+            for _ in 0..3 {
+                assert_eq!(env.probe(Some(key)).await, (owner.clone(), peer));
+            }
+        }
+        let busy = PARKING_BACKENDS
+            .iter()
+            .position(|&b| b == env.busy)
+            .unwrap();
+        let idle_key = &keys[(busy + 1) % keys.len()];
+
+        env.set_cluster(least_request);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (owner, peer) = env.probe(Some(idle_key)).await;
+                assert_eq!(peer, peers[owner.as_str()]);
+                if owner == env.busy {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("only least-request can send the idle key to the busy backend");
+
+        env.set_cluster(round_robin);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while env.busy_hits(500).await != 0 {}
+        })
+        .await
+        .expect("P2C always avoids the busy backend");
+
+        env.set_cluster(ring);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while env.probe(Some(&keys[busy])).await.0 != env.busy {}
+        })
+        .await
+        .expect("ring hash should route the busy key to its owner again");
+        for (&backend, key) in PARKING_BACKENDS.iter().zip(&keys) {
+            assert_eq!(env.probe(Some(key)).await, (backend.into(), peers[backend]));
+        }
+        env.finish();
+    }
 }
 
 /// gRFC A65 end-to-end test
@@ -1271,6 +1620,7 @@ mod a65_ads_tls {
             return;
         }
         #[cfg(feature = "tls-ring")]
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         #[cfg(all(not(feature = "tls-ring"), feature = "tls-aws-lc"))]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

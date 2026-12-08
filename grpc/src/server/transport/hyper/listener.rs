@@ -31,8 +31,8 @@ use crate::private::SealedToken;
 use crate::rt::EndpointListener;
 use crate::rt::GrpcRuntime;
 use crate::rt::UnixSocketOptions;
-use crate::rt::address::ListenerAddress;
 use crate::server::Listener;
+use crate::server::ListenerAddress;
 use crate::server::http2_config::Http2Config;
 
 use super::connection::HyperTransport;
@@ -111,7 +111,7 @@ impl Listener for HyperListener {
             .map(|endpoint| HyperTransport::new(endpoint, self.creds.clone(), self.config.clone()))
     }
 
-    fn local_addr(&self) -> Box<dyn ListenerAddress> {
+    fn local_addr(&self) -> &dyn ListenerAddress {
         self.listener.local_addr()
     }
 }
@@ -135,10 +135,10 @@ mod tests {
     use crate::rt::EndpointListener;
     use crate::rt::TcpOptions;
     use crate::rt::UnixSocketOptions;
-    use crate::rt::address::ListenerAddress;
-    use crate::rt::address::TcpAddress;
-    use crate::rt::default_runtime;
+    use crate::rt::test_runtime;
     use crate::server::Listener;
+    use crate::server::ListenerAddress;
+    use crate::server::TcpAddress;
     use crate::server::http2_config::Http2Config;
 
     const FAKE_ACCEPT_ERROR: &str = "fake accept error";
@@ -155,8 +155,8 @@ mod tests {
             Err(FAKE_ACCEPT_ERROR.to_string())
         }
 
-        fn local_addr(&self) -> Box<dyn ListenerAddress> {
-            Box::new(TcpAddress(FAKE_LOCAL_ADDR))
+        fn local_addr(&self) -> &dyn ListenerAddress {
+            &TcpAddress(FAKE_LOCAL_ADDR)
         }
     }
 
@@ -169,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_tcp_listener_accepts_connection() {
-        let rt = default_runtime();
+        let rt = test_runtime();
         let listener = HyperListener::new_tcp_listener(
             "127.0.0.1:0".parse().unwrap(),
             Arc::new(LocalServerCredentials::new()),
@@ -178,7 +178,7 @@ mod tests {
         .await
         .unwrap();
         let local_addr = listener.local_addr();
-        let addr = (&*local_addr as &dyn Any)
+        let addr = (local_addr as &dyn Any)
             .downcast_ref::<TcpAddress>()
             .unwrap()
             .0;
@@ -189,7 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_tcp_listener_returns_error_when_address_in_use() {
-        let rt = default_runtime();
+        let rt = test_runtime();
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = occupied.local_addr().unwrap();
 
@@ -203,7 +203,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn new_unix_listener_accepts_connection() {
-        let rt = default_runtime();
+        let rt = test_runtime();
         let dir = tempdir().unwrap();
         let path = dir.path().join("hyper.sock");
         let listener = HyperListener::new_unix_listener(
@@ -224,7 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_unix_listener_returns_error_when_bind_fails() {
-        let rt = default_runtime();
+        let rt = test_runtime();
         let dir = tempdir().unwrap();
         let path = dir.path().join("missing").join("hyper.sock");
 
@@ -254,7 +254,7 @@ mod tests {
 
         let local_addr = listener.local_addr();
 
-        let addr = (&*local_addr as &dyn Any).downcast_ref::<TcpAddress>();
+        let addr = (local_addr as &dyn Any).downcast_ref::<TcpAddress>();
         assert_eq!(addr, Some(&TcpAddress(FAKE_LOCAL_ADDR)));
     }
 

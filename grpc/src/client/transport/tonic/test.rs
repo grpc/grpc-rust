@@ -84,8 +84,10 @@ use crate::echo_pb::EchoResponse;
 use crate::metadata::AsciiMetadataKey;
 use crate::metadata::MetadataMap;
 use crate::private;
+use crate::private::UnstableToken;
 use crate::rt::BoxEndpoint;
 use crate::rt::GrpcRuntime;
+use crate::rt::test_runtime;
 use crate::rt::tokio::TokioRuntime;
 use crate::stub_server::EchoStream;
 use crate::stub_server::StubServer;
@@ -151,7 +153,7 @@ pub(crate) async fn tonic_transport_rpc() {
     let (conn, _sec_info, mut disconnection_listener) = builder
         .connect(
             &address,
-            GrpcRuntime::new(TokioRuntime::default()),
+            GrpcRuntime::new(TokioRuntime::default(), UnstableToken),
             &securty_opts,
             &config,
         )
@@ -213,7 +215,7 @@ pub(crate) async fn tonic_transport_rpc() {
     );
     let (res, ()) = tokio::join!(
         async {
-            GrpcRuntime::default()
+            test_runtime()
                 .timeout(DEFAULT_TEST_DURATION, disconnection_listener)
                 .await
                 .unwrap()
@@ -231,7 +233,8 @@ async fn grpc_invoke_tonic_unary() {
 
     // Create the channel.
     let target = format!("dns:///{}", addr);
-    let channel = Channel::builder(&target, LocalChannelCredentials::new_arc()).build();
+    let channel =
+        Channel::builder(&target, LocalChannelCredentials::new_arc(), test_runtime()).build();
 
     let (headers, resp, trailers) = perform_unary_echo(&channel, "hello interop").await;
     assert_eq!(resp.message, "hello interop");
@@ -284,7 +287,8 @@ mod unix_tests {
     async fn run_unix_test(bind_path: &PathBuf, target: &str) {
         let listener = UnixListener::bind(bind_path).unwrap();
         let expected_remote_addr = bind_path.to_string_lossy().into_owned();
-        let channel = Channel::builder(target, LocalChannelCredentials::new_arc()).build();
+        let channel =
+            Channel::builder(target, LocalChannelCredentials::new_arc(), test_runtime()).build();
 
         let server = StubServer::new().start_with_incoming(UnixListenerStream::new(listener));
 
@@ -419,7 +423,7 @@ async fn grpc_invoke_failure_cases() {
             should_fail: None,
         });
         let composite_creds = CompositeChannelCredentials::new(creds, call_creds);
-        let channel = Channel::builder(&target, Arc::new(composite_creds)).build();
+        let channel = Channel::builder(&target, Arc::new(composite_creds), test_runtime()).build();
 
         let trailers = perform_unary_echo_failure(&channel).await;
         assert_eq!(
@@ -453,7 +457,7 @@ async fn grpc_invoke_failure_cases() {
             )),
         });
         let composite_creds = CompositeChannelCredentials::new(creds, call_creds);
-        let channel = Channel::builder(&target, Arc::new(composite_creds)).build();
+        let channel = Channel::builder(&target, Arc::new(composite_creds), test_runtime()).build();
 
         let trailers = perform_unary_echo_failure(&channel).await;
         assert_eq!(
@@ -495,7 +499,7 @@ async fn grpc_invoke_failure_cases() {
             )),
         });
         let composite_creds = CompositeChannelCredentials::new(creds, call_creds);
-        let channel = Channel::builder(&target, Arc::new(composite_creds)).build();
+        let channel = Channel::builder(&target, Arc::new(composite_creds), test_runtime()).build();
 
         let trailers = perform_unary_echo_failure(&channel).await;
         assert_eq!(
@@ -633,7 +637,7 @@ async fn tonic_transport_invalid_base64_headers() {
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
-            GrpcRuntime::new(TokioRuntime::default()),
+            GrpcRuntime::new(TokioRuntime::default(), UnstableToken),
             &securty_opts,
             &config,
         )
@@ -664,7 +668,7 @@ async fn tonic_transport_invalid_base64_headers() {
     };
     let req = WrappedEchoRequest(request);
 
-    GrpcRuntime::default()
+    test_runtime()
         .timeout(DEFAULT_TEST_DURATION, async {
             while tx.send(&req, SendOptions::default()).await.is_ok() {}
         })
@@ -697,7 +701,7 @@ async fn tonic_transport_recv_drop_cancels_send() {
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
-            GrpcRuntime::new(TokioRuntime::default()),
+            GrpcRuntime::new(TokioRuntime::default(), UnstableToken),
             &securty_opts,
             &config,
         )
@@ -719,7 +723,7 @@ async fn tonic_transport_recv_drop_cancels_send() {
     };
     let req = WrappedEchoRequest(request);
 
-    GrpcRuntime::default()
+    test_runtime()
         .timeout(DEFAULT_TEST_DURATION, async {
             while tx.send(&req, SendOptions::default()).await.is_ok() {}
         })
@@ -787,6 +791,7 @@ async fn connect_timeout_exceeded() {
     let channel = Channel::builder(
         &target,
         SlowChannelCredentials::new_arc(Duration::from_secs(21)),
+        test_runtime(),
     )
     .build();
 
@@ -794,7 +799,7 @@ async fn connect_timeout_exceeded() {
     let rpc_handle = tokio::spawn(async move { perform_unary_echo_failure(&channel).await });
 
     // Advance time to trigger the timeout in subchannel connect.
-    GrpcRuntime::default().sleep(Duration::from_secs(21)).await;
+    test_runtime().sleep(Duration::from_secs(21)).await;
 
     // The RPC should have failed with a timeout.
     let trailers = rpc_handle.await.unwrap();
@@ -828,7 +833,8 @@ async fn trailers_only_metadata() {
     let addr = server.addr();
 
     let target = format!("dns:///{}", addr);
-    let channel = Channel::builder(&target, LocalChannelCredentials::new_arc()).build();
+    let channel =
+        Channel::builder(&target, LocalChannelCredentials::new_arc(), test_runtime()).build();
 
     let trailers = perform_unary_echo_failure(&channel).await;
 
@@ -888,7 +894,8 @@ async fn error_trailers_after_headers_metadata() {
     let addr = server.addr();
 
     let target = format!("dns:///{}", addr);
-    let channel = Channel::builder(&target, LocalChannelCredentials::new_arc()).build();
+    let channel =
+        Channel::builder(&target, LocalChannelCredentials::new_arc(), test_runtime()).build();
 
     let (mut tx, mut rx) = channel
         .invoke(
@@ -1005,7 +1012,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
-            GrpcRuntime::new(TokioRuntime::default()),
+            GrpcRuntime::new(TokioRuntime::default(), UnstableToken),
             &securty_opts,
             &config,
         )
@@ -1024,7 +1031,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
     drop(rx);
 
     // Wait for the server to verify the reset.
-    GrpcRuntime::default()
+    test_runtime()
         .timeout(Duration::from_secs(5), server_handle)
         .await
         .expect("Test timed out waiting for server to verify reset")
@@ -1056,7 +1063,7 @@ async fn connect_transport(
     let (conn, _sec_info, disconnection_listener) = builder
         .connect(
             &address,
-            GrpcRuntime::new(TokioRuntime::default()),
+            GrpcRuntime::new(TokioRuntime::default(), UnstableToken),
             &security_opts,
             &TransportOptions::default(),
         )
@@ -1079,7 +1086,7 @@ impl CallCredentials for DelayedCallCredentials {
         _auth_info: &ClientConnectionSecurityInfo,
         _metadata: &mut MetadataMap,
     ) -> Result<(), crate::StatusError> {
-        GrpcRuntime::default().sleep(self.delay).await;
+        test_runtime().sleep(self.delay).await;
         Ok(())
     }
 
@@ -1205,7 +1212,7 @@ async fn read_request_stream_end(mut body: h2::RecvStream) -> RequestStreamEnd {
 /// tokio's paused clock in tests that use one.  RPC deadlines must be computed
 /// from this so that they are consistent with the clock used by the channel.
 fn now() -> Instant {
-    GrpcRuntime::default().now()
+    test_runtime().now()
 }
 
 fn call_options_with_deadline(deadline: Instant) -> CallOptions {
@@ -1238,6 +1245,7 @@ async fn deadline_exceeded_waiting_for_connection() {
     let channel = Channel::builder(
         &target,
         SlowChannelCredentials::new_arc(Duration::from_secs(5)),
+        test_runtime(),
     )
     .build();
 
@@ -1296,7 +1304,7 @@ async fn deadline_exceeded_during_recv() {
         }),
     );
     let target = format!("dns:///{}", server.addr);
-    let channel = Channel::builder(&target, Arc::new(composite_creds)).build();
+    let channel = Channel::builder(&target, Arc::new(composite_creds), test_runtime()).build();
     // Connect first, so that only the call credentials delay the RPC below.
     warm_up(&channel).await;
 
@@ -1346,7 +1354,8 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
     super::reg();
     let mut server = RawH2Server::start().await;
     let target = format!("dns:///{}", server.addr);
-    let channel = Channel::builder(&target, LocalChannelCredentials::new_arc()).build();
+    let channel =
+        Channel::builder(&target, LocalChannelCredentials::new_arc(), test_runtime()).build();
     warm_up(&channel).await;
 
     let (mut tx, mut rx) = channel
@@ -1378,9 +1387,7 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
     // Give the client time to (incorrectly) half-close the stream before it is
     // cancelled below.  The clock is paused, so this returns once the client
     // and server are otherwise idle.
-    GrpcRuntime::default()
-        .sleep(Duration::from_millis(100))
-        .await;
+    test_runtime().sleep(Duration::from_millis(100)).await;
 
     // The deadline is enforced (and the call cancelled) once rx is used.
     recv_deadline_exceeded(&mut rx).await;
@@ -1390,4 +1397,82 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
         matches!(end, RequestStreamEnd::Reset(Some(Reason::CANCEL))),
         "expected the request stream to be cancelled, got {end:?}"
     );
+}
+
+// Verifies that RPCs carry the :scheme from SecurityInfo, independent of security_protocol.
+#[tokio::test]
+async fn tonic_transport_uses_scheme_from_security_info() {
+    super::reg();
+    let scheme = request_scheme(PassthroughChannelCredentials::new_arc("tls", "https")).await;
+    assert_eq!(scheme.as_deref(), Some("https"));
+
+    let scheme = request_scheme(PassthroughChannelCredentials::new_arc("tls", "http")).await;
+    assert_eq!(scheme.as_deref(), Some("http"));
+
+    let scheme = request_scheme(PassthroughChannelCredentials::new_arc("special", "custom")).await;
+    assert_eq!(scheme.as_deref(), Some("custom"));
+}
+
+// Returns the :scheme of an RPC sent on a channel that uses `credentials`.
+async fn request_scheme(credentials: Arc<dyn ChannelCredentials>) -> Option<String> {
+    let mut server = RawH2Server::start().await;
+    let target = format!("dns:///{}", server.addr);
+    let channel = Channel::builder(&target, credentials, test_runtime()).build();
+    warm_up(&channel).await;
+    let (_tx, _rx) = channel
+        .invoke(
+            RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),
+            CallOptions::default(),
+        )
+        .await;
+    let (request, respond) = server.next_request().await;
+    respond_ok(respond);
+    // h2 exposes the :scheme pseudo-header as the request URI's scheme.
+    request.uri().scheme_str().map(str::to_owned)
+}
+
+// Channel credentials that perform no handshake and report `security_protocol`
+// and `scheme`, so that handshake-dependent behavior can be observed over a
+// plaintext connection.
+#[derive(Debug)]
+struct PassthroughChannelCredentials {
+    security_protocol: &'static str,
+    scheme: &'static str,
+}
+
+impl PassthroughChannelCredentials {
+    fn new_arc(security_protocol: &'static str, scheme: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            security_protocol,
+            scheme,
+        })
+    }
+}
+
+#[async_trait]
+impl ChannelCredentials for PassthroughChannelCredentials {
+    async fn connect(
+        &self,
+        _authority: &Authority,
+        source: BoxEndpoint,
+        _info: &ClientHandshakeInfo,
+        _runtime: &GrpcRuntime,
+        _token: private::UnstableToken,
+    ) -> Result<HandshakeOutput, String> {
+        Ok(HandshakeOutput {
+            endpoint: source,
+            security_info: SecurityInfo::new(self.security_protocol)
+                .with_security_level_and_scheme(SecurityLevel::NoSecurity, self.scheme),
+            authority_validator: Box::new(MockConnectionAuthorityValidator),
+        })
+    }
+
+    fn info(&self) -> &ProtocolInfo {
+        static INFO: ProtocolInfo = ProtocolInfo::new("passthrough");
+        &INFO
+    }
+
+    fn get_call_credentials(&self, _: private::UnstableToken) -> Option<&Arc<dyn CallCredentials>> {
+        None
+    }
 }

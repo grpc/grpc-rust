@@ -29,40 +29,50 @@ use std::path::PathBuf;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::net::unix::SocketAddr;
+use tokio::runtime::Handle;
 
-use crate::client::name_resolution::UNIX_NETWORK_TYPE;
-use crate::rt::EndpointListener;
-use crate::rt::GrpcEndpoint;
-use crate::rt::StreamEndpoint;
-use crate::rt::address::FailingSocketAddress;
-use crate::rt::address::ListenerAddress;
-use crate::rt::address::UnixListenerAddress;
-use crate::rt::tokio::TOKIO_ACCEPT_RETRY_POLICY;
-use crate::rt::tokio::accept_with_retry;
+use grpc::__unstable::UnstableToken;
+use grpc::__unstable::client::name_resolution::UNIX_NETWORK_TYPE;
+use grpc::__unstable::rt::EndpointListener;
+use grpc::__unstable::rt::GrpcEndpoint;
+use grpc::__unstable::rt::StreamEndpoint;
+use grpc::server::ListenerAddress;
+use grpc::server::UnixListenerAddress;
+
+use crate::runtime::InRuntime;
+use crate::runtime::TOKIO_ACCEPT_RETRY_POLICY;
+use crate::runtime::accept_with_retry;
 
 /// Connects to the Unix socket at `path`.
-pub async fn connect(path: PathBuf) -> Result<Box<dyn GrpcEndpoint>, String> {
+pub(crate) async fn connect(path: PathBuf) -> Result<Box<dyn GrpcEndpoint>, String> {
     let stream = UnixStream::connect(&path)
         .await
         .map_err(|err| err.to_string())?;
     endpoint(stream)
 }
 
-/// Binds a listener to the Unix socket at `path`.
-pub fn bind(path: PathBuf) -> Result<Box<dyn EndpointListener>, String> {
+/// Binds a listener to the Unix socket at `path`. The listener accepts
+/// connections within the context of `handle`'s runtime.
+pub(crate) fn bind(path: PathBuf, handle: Handle) -> Result<Box<dyn EndpointListener>, String> {
     let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
-    Ok(Box::new(TokioUnixListener { listener }))
+    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let local_addr = UnixListenerAddress::new(address_string(&local_addr), UnstableToken);
+    Ok(Box::new(TokioUnixListener {
+        listener,
+        local_addr,
+        handle,
+    }))
 }
 
 fn endpoint(stream: UnixStream) -> Result<Box<dyn GrpcEndpoint>, String> {
     let peer_addr = stream.peer_addr().map_err(|e| e.to_string())?;
     let local_addr = stream.local_addr().map_err(|e| e.to_string())?;
-    Ok(Box::new(StreamEndpoint {
-        peer_addr: address_string(&peer_addr).into_boxed_str(),
-        local_addr: address_string(&local_addr).into_boxed_str(),
-        network_type: UNIX_NETWORK_TYPE,
-        inner: stream,
-    }))
+    Ok(Box::new(StreamEndpoint::new(
+        stream,
+        address_string(&local_addr).into_boxed_str(),
+        address_string(&peer_addr).into_boxed_str(),
+        UNIX_NETWORK_TYPE,
+    )))
 }
 
 /// Creates an endpoint for a stream returned by `accept`, which also returned
@@ -72,12 +82,12 @@ fn accepted_endpoint(stream: UnixStream, peer_addr: SocketAddr) -> Box<dyn GrpcE
         .local_addr()
         .map(|addr| address_string(&addr))
         .unwrap_or_default();
-    Box::new(StreamEndpoint {
-        peer_addr: address_string(&peer_addr).into_boxed_str(),
-        local_addr: local_addr.into_boxed_str(),
-        network_type: UNIX_NETWORK_TYPE,
-        inner: stream,
-    })
+    Box::new(StreamEndpoint::new(
+        stream,
+        local_addr.into_boxed_str(),
+        address_string(&peer_addr).into_boxed_str(),
+        UNIX_NETWORK_TYPE,
+    ))
 }
 
 /// Formats a Unix socket address like gRPC C-core and name resolution do: the
@@ -99,22 +109,25 @@ fn address_string(addr: &SocketAddr) -> String {
 /// Wraps `tokio::net::UnixListener` as an [`EndpointListener`].
 struct TokioUnixListener {
     listener: UnixListener,
+    /// Determined when binding, so that binding fails if it can't be read.
+    local_addr: UnixListenerAddress,
+    /// The runtime the listener was bound in, which `accept` runs within.
+    handle: Handle,
 }
 
-#[crate::async_trait]
+#[grpc::async_trait]
 impl EndpointListener for TokioUnixListener {
     async fn accept(&self) -> Result<Box<dyn GrpcEndpoint>, String> {
-        let (stream, peer_addr) =
-            accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || self.listener.accept()).await;
+        let (stream, peer_addr) = InRuntime::new(
+            self.handle.clone(),
+            accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || self.listener.accept()),
+        )
+        .await;
         Ok(accepted_endpoint(stream, peer_addr))
     }
 
-    fn local_addr(&self) -> Box<dyn ListenerAddress> {
-        // TODO: Should the API return result or a FailingAddress type?
-        match self.listener.local_addr().map_err(|e| e.to_string()) {
-            Ok(addr) => Box::new(UnixListenerAddress::new(address_string(&addr))),
-            Err(err) => Box::new(FailingSocketAddress::new("unix", err)),
-        }
+    fn local_addr(&self) -> &dyn ListenerAddress {
+        &self.local_addr
     }
 }
 

@@ -280,6 +280,7 @@ mod tests {
                 Ok(HandshakeSignatureValid::assertion())
             }
 
+            #[allow(deprecated)]
             fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
                 tokio_rustls::rustls::crypto::ring::default_provider()
                     .signature_verification_algorithms

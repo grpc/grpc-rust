@@ -42,6 +42,126 @@ resolver = "2"
 [workspace.package]
 rust-version = "1.88"
 
+[workspace.dependencies]
+# All dependencies of workspace crates must be declared here, with
+# `default-features = false` and no features; crates inherit them with
+# `workspace = true` and enable the features they need.
+
+# Workspace crates.
+grpc = { path = "grpc", version = "0.10.0", default-features = false }
+grpc-google-cloud-auth = { path = "grpc-google-cloud-auth", default-features = false }
+grpc-protobuf = { path = "grpc-protobuf", version = "0.10.0", default-features = false }
+grpc-protobuf-build = { path = "grpc-protobuf-build", version = "0.10.0", default-features = false }
+grpc-rustls = { path = "grpc-rustls", version = "0.10.0", default-features = false }
+grpc-tokio = { path = "grpc-tokio", default-features = false }
+protoc-gen-grpc-rust = { path = "protoc-gen-grpc-rust", version = "0.10.0", default-features = false }
+tonic = { path = "tonic", version = "0.14.9", default-features = false }
+tonic-build = { path = "tonic-build", version = "0.14.9", default-features = false }
+tonic-health = { path = "tonic-health", default-features = false }
+tonic-prost = { path = "tonic-prost", version = "0.14.9", default-features = false }
+tonic-prost-build = { path = "tonic-prost-build", default-features = false }
+tonic-reflection = { path = "tonic-reflection", default-features = false }
+tonic-types = { path = "tonic-types", default-features = false }
+tonic-web = { path = "tonic-web", default-features = false }
+uuid = { package = "uuid1", path = "tests/extern_path/uuid", default-features = false }
+xds-client = { path = "xds-client", version = "0.1.0-alpha.6", default-features = false }
+xds-client-opentelemetry = { path = "xds-client-opentelemetry", version = "0.1.0-alpha.6", default-features = false }
+xds-test-util = { path = "xds-test-util", default-features = false }
+
+# External crates.
+arc-swap = { version = "1", default-features = false }
+async-stream = { version = "0.3.6", default-features = false }
+async-trait = { version = "0.1.13", default-features = false }
+axum = { version = "0.8", default-features = false }
+backoff = { version = "0.4", default-features = false }
+base64 = { version = "0.22", default-features = false }
+bencher = { version = "0.1.5", default-features = false }
+bytes = { version = "1.11.1", default-features = false }
+cmake = { version = "0.1", default-features = false }
+console = { version = "0.16", default-features = false }
+criterion = { version = "0.8", default-features = false }
+dashmap = { version = "6.1", default-features = false }
+envoy-types = { version = "0.7", default-features = false }
+fastrand = { version = "2", default-features = false }
+flate2 = { version = "1.0", default-features = false }
+futures-core = { version = "0.3.31", default-features = false }
+futures-executor = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+google-cloud-auth = { version = "1.9", default-features = false }
+h2 = { version = "0.4", default-features = false }
+hdrhistogram = { version = "7.5", default-features = false }
+hickory-resolver = { version = "0.26.4", default-features = false }
+hickory-server = { version = "0.26.4", default-features = false }
+http = { version = "1.1.0", default-features = false }
+http-body = { version = "1.0.1", default-features = false }
+http-body-util = { version = "0.1.0", default-features = false }
+httparse = { version = "1.9", default-features = false }
+hyper = { version = "1.13.1", default-features = false }
+hyper-rustls = { version = "0.27.0", default-features = false }
+hyper-timeout = { version = "0.5", default-features = false }
+hyper-util = { version = "0.1.11", default-features = false }
+indexmap = { version = "2", default-features = false }
+itoa = { version = "1.0", default-features = false }
+listenfd = { version = "1.0", default-features = false }
+nix = { version = "0.31.3", default-features = false }
+opentelemetry = { version = "0.32", default-features = false }
+opentelemetry_sdk = { version = "0.32", default-features = false }
+parking_lot = { version = "0.12.4", default-features = false }
+paste = { version = "1.0.12", default-features = false }
+percent-encoding = { version = "2.3", default-features = false }
+pico-args = { version = "0.5", default-features = false }
+pin-project = { version = "1.0.11", default-features = false }
+pin-project-lite = { version = "0.2.16", default-features = false }
+prettyplease = { version = "0.2.35", default-features = false }
+proc-macro2 = { version = "1.0", default-features = false }
+prost = { version = "0.14.0", default-features = false }
+prost-build = { version = "0.14", default-features = false }
+prost-types = { version = "0.14.0", default-features = false }
+protobuf = { version = "4.36.2-release", default-features = false }
+protobuf-codegen = { version = "4.36.2-release", default-features = false }
+protobuf-well-known-types = { version = "0.36.2-release", default-features = false }
+protox = { version = "0.9", default-features = false }
+quickcheck = { version = "1.0", default-features = false }
+quickcheck_macros = { version = "1.0", default-features = false }
+quote = { version = "1.0", default-features = false }
+rand = { version = "0.10", default-features = false }
+rcgen = { version = "0.14", default-features = false }
+regex = { version = "1", default-features = false }
+rustls = { version = "0.23", default-features = false }
+rustls-native-certs = { version = "0.8", default-features = false }
+rustls-pemfile = { version = "2.1", default-features = false }
+rustls-pki-types = { version = "1.8", default-features = false }
+rustls-platform-verifier = { version = "0.7", default-features = false }
+rustls-webpki = { version = "0.103.16", default-features = false }
+serde = { version = "1.0.219", default-features = false }
+serde_json = { version = "1.0.140", default-features = false }
+shared_http_body = { version = "0.1", default-features = false }
+socket2 = { version = "0.6", default-features = false }
+static_assertions = { version = "1.0", default-features = false }
+strum = { version = "0.28.0", default-features = false }
+syn = { version = "2.0.104", default-features = false }
+sync_wrapper = { version = "1.0.2", default-features = false }
+tempfile = { version = "3.27.0", default-features = false }
+thiserror = { version = "2.0.17", default-features = false }
+tokio = { version = "1.47.0", default-features = false }
+tokio-rustls = { version = "0.26.1", default-features = false }
+tokio-stream = { version = "0.1.18", default-features = false }
+tokio-util = { version = "0.7.8", default-features = false }
+tower = { version = "0.5", default-features = false }
+tower-http = { version = "0.6", default-features = false }
+tower-layer = { version = "0.3", default-features = false }
+tower-service = { version = "0.3", default-features = false }
+tracing = { version = "0.1.44", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false }
+trait-variant = { version = "0.1.2", default-features = false }
+trybuild = { version = "1", default-features = false }
+url = { version = "2.5.8", default-features = false }
+webpki-roots = { version = "1.0.10", default-features = false }
+which = { version = "8.0", default-features = false }
+x509-parser = { version = "0.17", default-features = false }
+xxhash-rust = { version = "0.8", default-features = false }
+zstd = { version = "0.14.3", default-features = false }
+
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
 missing_docs = "warn"

@@ -5,21 +5,21 @@ name = "test_web"
 license = "MIT"
 
 [dependencies]
-base64 = "0.22"
-bytes = "1.0"
-http-body-util = "0.1"
-hyper = "1.13.1"
-hyper-util = "0.1"
-prost = "0.14"
-tokio = { version = "1", features = ["macros", "rt", "net"] }
-tokio-stream = { version = "0.1", features = ["net"] }
-tonic = { path = "../../tonic" }
-tonic-prost = { path = "../../tonic-prost" }
+base64 = { workspace = true, default-features = true }
+bytes = { workspace = true, default-features = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+prost = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["macros", "rt", "net"] }
+tokio-stream = { workspace = true, default-features = true, features = ["net"] }
+tonic = { workspace = true, default-features = true }
+tonic-prost = { workspace = true }
 
 [dev-dependencies]
-tonic-web = { path = "../../tonic-web" }
+tonic-web = { workspace = true }
 
 [build-dependencies]
-tonic-prost-build = { path = "../../tonic-prost-build" }
+tonic-prost-build = { workspace = true, default-features = true }
 
 [lints]

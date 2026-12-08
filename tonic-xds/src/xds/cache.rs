@@ -366,6 +366,7 @@ mod tests {
                 name: "vh1".to_string(),
                 domains: vec!["*".to_string()],
                 routes: vec![RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix("/".to_string()),
                         headers: vec![],

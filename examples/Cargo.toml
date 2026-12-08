@@ -339,7 +339,7 @@ protobuf = { version = "4.36.2-release", optional = true }
 grpc = { path = "../grpc", optional = true }
 grpc-rustls = { path = "../grpc-rustls", optional = true }
 grpc-tokio = { path = "../grpc-tokio", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true}
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true}
 protobuf-well-known-types = { version = "0.36.2-release", optional = true }
 
 [build-dependencies]

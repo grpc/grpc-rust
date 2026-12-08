@@ -231,8 +231,8 @@ impl RustlsChannelCredentials {
             .and_then(|certs| certs.first())
             .map(|c| c.clone().into_owned());
 
-        let cs_info =
-            SecurityInfo::new("tls").with_security_level(SecurityLevel::PrivacyAndIntegrity);
+        let cs_info = SecurityInfo::new("tls")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "https");
         Ok((
             tls_stream,
             cs_info,

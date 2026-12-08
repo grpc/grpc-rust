@@ -81,50 +81,15 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macOS-latest, windows-latest]
-    env:
-      # By default we skip building this plugin; this is the only rule that
-      # needs to actually build it.
-      PROTOC_GEN_GRPC_RUST_NO_BUILD: ""
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           name: Cargo.lock
-      - uses: actions/cache@v4
-        id: protoc-binaries-cache
-        with:
-          path: protoc-cache
-          key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
       - uses: hecrj/setup-rust-action@v2
-        if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/protoc-cache
         with:
-          cache-targets: "false"
-      - name: Build protoc-gen-grpc-rust
-        if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
-        run: cargo build -p protoc-gen-grpc-rust --release
-      - name: Populate cache directory if needed
-        if: steps.protoc-binaries-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          # An example binary in protoc-gen-grpc-rust prints the location of
-          # output directory.  Copy the binaries we need from there.
-          bin_dir=$(cargo run -q -p protoc-gen-grpc-rust --release --example print_bin_dir)
-          # On Windows, this is a native path (e.g. D:\...); convert it.
-          if command -v cygpath >/dev/null; then
-            bin_dir=$(cygpath -u "$bin_dir")
-          fi
-          echo "protoc-gen-grpc-rust bin directory: $bin_dir"
-          if [ ! -d "$bin_dir" ]; then
-            echo "protoc-gen-grpc-rust bin directory does not exist"
-            exit 1
-          fi
-          mkdir -p protoc-cache
-          # Copy the whole install directory (bin/ and include/).
-          cp -r "$bin_dir/../." protoc-cache/
-          echo "Cached files:"
-          find protoc-cache/ -type f -exec ls -lh {} +
+          build: true
 
   clippy:
     runs-on: ubuntu-latest
@@ -137,16 +102,10 @@ jobs:
     - uses: hecrj/setup-rust-action@v2
       with:
         components: clippy
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo clippy --workspace --all-features --all-targets
 
   codegen:
@@ -158,16 +117,10 @@ jobs:
       with:
         name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo run --package codegen
     - run: git diff --exit-code
 
@@ -184,16 +137,10 @@ jobs:
         toolchain: nightly-2026-02-22
     - uses: taiki-e/install-action@cargo-hack
     - uses: taiki-e/install-action@cargo-udeps
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo hack udeps --workspace --exclude-features=_tls-any,_tonic-tls-any,tls,tls-aws-lc,tls-ring,tls-connect-info --each-feature
     - run: cargo udeps --package tonic --features tls-ring,transport
     - run: cargo udeps --package tonic --features tls-ring,server
@@ -218,17 +165,11 @@ jobs:
         name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: taiki-e/install-action@cargo-hack
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         # Windows is the long pole of a build. Caching it avoids adding ~5 minutes of build time
         cache-targets: ${{ matrix.os == 'windows-latest' }}
+    - uses: ./.github/actions/protoc-cache
     - name: Check features
       # `_tls-any` and `_tonic-tls-any` are internal features that only compile
       # together with a crypto backend (tls-ring / tls-aws-lc); exclude them
@@ -255,7 +196,7 @@ jobs:
 
   msrv:
     runs-on: ubuntu-latest
-    needs: generate-lockfile
+    needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
     - uses: actions/download-artifact@v4
@@ -269,21 +210,15 @@ jobs:
       with:
         rust-version: ${{ steps.msrv.outputs.version }}
     - uses: taiki-e/install-action@cargo-no-dev-deps
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo no-dev-deps --no-private check --all-features --workspace
 
   doc:
     runs-on: ubuntu-latest
-    needs: generate-lockfile
+    needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
     - uses: actions/download-artifact@v4
@@ -292,16 +227,10 @@ jobs:
     - uses: dtolnay/rust-toolchain@nightly
     - uses: dtolnay/install@cargo-docs-rs
     - uses: taiki-e/install-action@cargo-hack
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo +nightly hack --no-private docs-rs
       env:
         RUSTDOCFLAGS: "-D warnings"
@@ -320,24 +249,18 @@ jobs:
     - uses: hecrj/setup-rust-action@v2
     - uses: taiki-e/install-action@cargo-hack
     - uses: taiki-e/install-action@cargo-nextest
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         # Windows is the long pole of a build. Caching it avoids adding ~4 minutes of build time
         cache-targets: ${{ matrix.os == 'windows-latest' }}
+    - uses: ./.github/actions/protoc-cache
     - run: cargo nextest run --workspace --all-features
       env:
         QUICKCHECK_TESTS: 1000  # run a lot of quickcheck iterations
 
   doc-test:
     runs-on: ubuntu-latest
-    needs: generate-lockfile
+    needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
     - uses: actions/download-artifact@v4
@@ -345,16 +268,10 @@ jobs:
         name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: taiki-e/install-action@cargo-hack
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo hack --no-private test --doc --all-features
 
   interop:
@@ -370,16 +287,10 @@ jobs:
       with:
         name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo build -p interop
     - name: Run interop tests
       run: ./interop/test.sh
@@ -402,7 +313,7 @@ jobs:
 
   external-types:
     runs-on: ubuntu-latest
-    needs: generate-lockfile
+    needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
     - uses: actions/download-artifact@v4
@@ -416,16 +327,10 @@ jobs:
       with:
         tool: cargo-check-external-types@0.4.0
     - uses: taiki-e/install-action@cargo-hack
-    - uses: actions/cache@v4
-      with:
-        path: protoc-cache
-        key: protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs') }}
-    - name: Add cached binaries to PATH
-      shell: bash
-      run: echo "${{ github.workspace }}/protoc-cache/bin" >> $GITHUB_PATH
     - uses: Swatinem/rust-cache@v2
       with:
         cache-targets: "false"
+    - uses: ./.github/actions/protoc-cache
     - run: cargo hack --no-private check-external-types --all-features
       env:
         RUSTFLAGS: "-D warnings"

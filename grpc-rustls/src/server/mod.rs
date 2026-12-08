@@ -357,8 +357,8 @@ impl ServerCredentials for RustlsServerCredentials {
             return Err("Client ignored ALPN requirements".into());
         }
 
-        let auth_info =
-            SecurityInfo::new("tls").with_security_level(SecurityLevel::PrivacyAndIntegrity);
+        let auth_info = SecurityInfo::new("tls")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "https");
         let endpoint = tls_endpoint(tls_stream);
         Ok(HandshakeOutput {
             endpoint: Box::new(endpoint),

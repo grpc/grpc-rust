@@ -103,7 +103,7 @@ impl LoadStore {
         let counters = lock(&self.inner.registry)
             .entry(cluster_name, eds_service_name)
             .cluster_level
-            .get_or_insert_with(Arc::default)
+            .get_or_insert_default()
             .clone();
         ClusterLevelStats { counters }
     }
@@ -344,8 +344,8 @@ impl Registry {
                 ClusterSelection::All => true,
                 ClusterSelection::Only(names) => names.contains(&key.cluster_name),
             };
-            if let Some(stats) = stats.filter(|_| is_selected) {
-                reports.push(stats);
+            if is_selected {
+                reports.extend(stats);
             }
             !entry.is_empty()
         });

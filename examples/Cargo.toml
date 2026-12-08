@@ -314,7 +314,7 @@ async-stream = { workspace = true, optional = true }
 tokio-stream = { workspace = true, default-features = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
-rand = { version = "0.9", optional = true }
+rand = { workspace = true, default-features = true, optional = true }
 serde = { workspace = true, default-features = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, default-features = true, optional = true }
 tracing = { workspace = true, default-features = true, optional = true }

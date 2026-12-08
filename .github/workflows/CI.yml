@@ -206,6 +206,14 @@ jobs:
     - name: Check all targets
       run: cargo check --workspace --all-targets --all-features
 
+  check-dependencies:
+    # Ensures all dependencies are declared in [workspace.dependencies].
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: hecrj/setup-rust-action@v2
+    - run: python3 tools/check_dependencies.py
+
   msrv:
     runs-on: ubuntu-latest
     steps:

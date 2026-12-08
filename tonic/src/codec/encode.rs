@@ -353,6 +353,25 @@ impl EncodeState {
     }
 }
 
+fn is_cancelled(
+    cancellation_fut: Pin<&mut Option<WaitForCancellationFutureOwned>>,
+    cx: &mut Context<'_>,
+) -> bool {
+    cancellation_fut
+        .as_pin_mut()
+        .is_some_and(|fut| fut.poll(cx).is_ready())
+}
+
+fn cancelled_status() -> Status {
+    #[cfg_attr(not(feature = "h2"), allow(unused_mut))]
+    let mut status = Status::cancelled("client cancelled");
+    // h2 inspects the error's source chain to determine the RST code, so we
+    // set it here.
+    #[cfg(feature = "h2")]
+    status.set_source(std::sync::Arc::new(H2Error::from(H2Reason::CANCEL)));
+    status
+}
+
 impl<T, U> Body for EncodeBody<T, U>
 where
     T: Encoder<Error = Status>,
@@ -371,21 +390,8 @@ where
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut self_proj = self.project();
 
-        if let Some(cancellation_fut) = self_proj.cancellation_fut.as_mut().as_pin_mut()
-            && let Poll::Ready(()) = cancellation_fut.poll(cx)
-        {
-            #[cfg(feature = "h2")]
-            let status = {
-                let mut status = Status::cancelled("client cancelled");
-                // h2 inspects the error's source chain to determine the RST
-                // code, so we set it here.
-                status.set_source(std::sync::Arc::new(H2Error::from(H2Reason::CANCEL)));
-                status
-            };
-
-            #[cfg(not(feature = "h2"))]
-            let status = Status::cancelled("client cancelled");
-            return Poll::Ready(Some(Err(status)));
+        if is_cancelled(self_proj.cancellation_fut.as_mut(), cx) {
+            return Poll::Ready(Some(Err(cancelled_status())));
         }
 
         match ready!(self_proj.inner.as_mut().poll_next(cx)) {
@@ -394,11 +400,7 @@ where
                 // cancellation landing after the check above would go unseen.
                 if matches!(self_proj.state.role, Role::Client)
                     && self_proj.inner.is_end_stream
-                    && self_proj
-                        .cancellation_fut
-                        .as_mut()
-                        .as_pin_mut()
-                        .is_none_or(|fut| fut.poll(cx).is_pending())
+                    && !is_cancelled(self_proj.cancellation_fut.as_mut(), cx)
                 {
                     self_proj.state.is_end_stream = true;
                 }
@@ -411,6 +413,12 @@ where
                     Some(Ok(Frame::trailers(status.to_header_map()?))).into()
                 }
             },
+            // The request may have been cancelled after the check above and its
+            // source then ended.  Ending the body here would end the stream
+            // gracefully instead of resetting it.
+            None if is_cancelled(self_proj.cancellation_fut.as_mut(), cx) => {
+                Some(Err(cancelled_status())).into()
+            }
             None => self_proj
                 .state
                 .trailers()
@@ -471,38 +479,85 @@ mod tests {
             "Buffer must contain only initialized zero bytes."
         );
     }
-    struct IdentityEncoder;
 
-    impl Encoder for IdentityEncoder {
+    struct BytesEncoder;
+
+    impl Encoder for BytesEncoder {
         type Item = Bytes;
         type Error = Status;
 
         fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-            dst.put_slice(&item);
+            dst.put(item);
             Ok(())
         }
     }
 
-    fn client_body<U>(source: U) -> EncodeBody<IdentityEncoder, U>
+    /// A request source that ends, first cancelling the request if `cancel` is
+    /// set.  This is how a cancellation that races the end of the source looks
+    /// to `poll_frame`: not cancelled when it checks, cancelled once the source
+    /// has ended.
+    struct EndingSource {
+        cancel: Option<CancellationToken>,
+    }
+
+    impl Stream for EndingSource {
+        type Item = Result<Bytes, Status>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if let Some(token) = self.cancel.take() {
+                token.cancel();
+            }
+            Poll::Ready(None)
+        }
+    }
+
+    fn poll_ending_body(cancel: bool) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        let token = CancellationToken::new();
+        let source = EndingSource {
+            cancel: cancel.then(|| token.clone()),
+        };
+        let mut body = std::pin::pin!(EncodeBody::new_client_with_cancellation(
+            BytesEncoder,
+            source,
+            None,
+            None,
+            Some(token),
+        ));
+        body.as_mut()
+            .poll_frame(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[test]
+    fn client_body_ends_when_source_ends() {
+        assert!(matches!(poll_ending_body(false), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn client_body_fails_when_cancelled_as_source_ends() {
+        let Poll::Ready(Some(Err(status))) = poll_ending_body(true) else {
+            panic!("expected the body to fail");
+        };
+        assert_eq!(status.code(), crate::Code::Cancelled);
+    }
+    fn client_body<U>(source: U) -> EncodeBody<BytesEncoder, U>
     where
         U: Stream<Item = Result<Bytes, Status>>,
     {
-        EncodeBody::new_client(IdentityEncoder, source, None, None)
+        EncodeBody::new_client(BytesEncoder, source, None, None)
     }
 
-    async fn next_frame<T, U>(
-        body: &mut Pin<&mut EncodeBody<T, U>>,
+    async fn next_frame<U>(
+        body: &mut Pin<&mut EncodeBody<BytesEncoder, U>>,
     ) -> Option<Result<Frame<Bytes>, Status>>
     where
-        T: Encoder<Error = Status>,
-        U: Stream<Item = Result<T::Item, Status>>,
+        U: Stream<Item = Result<Bytes, Status>>,
     {
         std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await
     }
 
-    // A unary request must put END_STREAM on the message frame rather than on a
-    // separate empty one: h2 exempts final DATA frames from its small-frame
-    // budget, so the extra frame costs a GOAWAY under concurrency.
+    // h2 exempts final DATA frames from its small-frame budget, so a unary
+    // request that ends on a separate empty frame is charged for the message
+    // frame and trips the budget under concurrency.
     #[tokio::test]
     async fn one_message_source_ends_on_the_message_frame() {
         let mut body = pin!(client_body(tokio_stream::once(Ok(Bytes::from_static(
@@ -518,7 +573,6 @@ mod tests {
         assert!(next_frame(&mut body).await.is_none());
     }
 
-    // A source that is still open after a frame must not end the stream.
     #[tokio::test]
     async fn pending_source_does_not_end_the_stream() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -563,7 +617,7 @@ mod tests {
     fn cancelled_as_source_ends_does_not_end_the_stream() {
         let token = CancellationToken::new();
         let mut body = pin!(EncodeBody::new_client_with_cancellation(
-            IdentityEncoder,
+            BytesEncoder,
             CancellingSource {
                 message: Some(Bytes::from_static(b"hi")),
                 cancel: Some(token.clone()),

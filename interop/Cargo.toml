@@ -23,18 +23,19 @@ http-body-util = "0.1"
 prost = "0.14"
 tokio = {version = "1.0", features = ["rt-multi-thread", "time", "macros"]}
 tokio-stream = "0.1"
-tonic = {path = "../tonic", features = ["tls-ring", "tls-native-roots"]}
+tonic = {path = "../tonic", features = ["tls-aws-lc", "tls-native-roots"]}
 tonic-prost = {path = "../tonic-prost"}
 tower = "0.5"
 tracing-subscriber = {version = "0.3"}
 grpc = {path = "../grpc"}
 grpc-rustls = {path = "../grpc-rustls"}
+grpc-tokio = {path = "../grpc-tokio"}
 # TODO: Remove once the protobuf-codegen crate supports configuring the path to
 # the protobuf crate used in the generated message code, instead of defaulting
 # to `::protobuf`.
 protobuf = { version = "4.36.2-release" }
 grpc-protobuf = {path = "../grpc-protobuf"}
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 
 [features]
 protoc-gen-grpc-rust = ["dep:protoc-gen-grpc-rust", "grpc-protobuf-build/protoc-gen-grpc-rust"]
@@ -43,3 +44,5 @@ protoc-gen-grpc-rust = ["dep:protoc-gen-grpc-rust", "grpc-protobuf-build/protoc-
 tonic-prost-build = {path = "../tonic-prost-build"}
 grpc-protobuf-build = {path = "../grpc-protobuf-build", default-features = false}
 protoc-gen-grpc-rust = { path = "../protoc-gen-grpc-rust", optional = true }
+
+[lints]

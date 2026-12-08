@@ -34,27 +34,23 @@
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use http::Request;
 use tower::{BoxError, Service, load::Load};
 
-use crate::client::cluster::{ClusterChannel, ClusterChannelFactory};
+use crate::client::cluster::{ClusterChannel, ClusterChannelFactory, ConnectSignal};
 use crate::client::endpoint::MakeConnector;
 use crate::client::loadbalance::adapter::ClusterChannelAdapter;
-use crate::client::loadbalance::channel_state::ReadyChannel;
 use crate::client::loadbalance::loadbalancer::LoadBalancer;
 use crate::client::loadbalance::outcome::{OutcomeClassifier, OutcomeSource};
-use crate::client::loadbalance::pickers::ChannelPicker;
-use crate::client::loadbalance::pickers::p2c::P2cPicker;
-use crate::xds::cache::XdsCache;
+use crate::client::loadbalance::pickers::lb_policy::LbPolicyPicker;
+use crate::xds::cache::ClusterWatches;
 #[cfg(feature = "_tls-any")]
 use crate::xds::cert_provider::CertProviderRegistry;
 use crate::xds::connector::ClusterConnector;
 use crate::xds::endpoint_manager::discover_addresses;
-use crate::xds::resource::outlier_detection::OutlierDetectionConfig;
 
-/// Builds one [`LoadBalancer`] per cluster, fed by the xDS cache.
+/// Builds one [`LoadBalancer`] per cluster, fed by per-cluster [`ClusterWatches`].
 pub(crate) struct XdsLbClusterChannelFactory<MC> {
-    cache: Arc<XdsCache>,
     make_connector: Arc<MC>,
     /// Transport-specific mapping of call results to outlier-detection
     /// verdicts; gRPC and plain-HTTP channels supply different ones.
@@ -66,13 +62,11 @@ pub(crate) struct XdsLbClusterChannelFactory<MC> {
 impl<MC> XdsLbClusterChannelFactory<MC> {
     #[cfg(feature = "_tls-any")]
     pub(crate) fn new(
-        cache: Arc<XdsCache>,
         make_connector: MC,
         outcome_classifier: Arc<dyn OutcomeClassifier>,
         cert_registry: Arc<CertProviderRegistry>,
     ) -> Self {
         Self {
-            cache,
             make_connector: Arc::new(make_connector),
             outcome_classifier,
             cert_registry,
@@ -80,71 +74,54 @@ impl<MC> XdsLbClusterChannelFactory<MC> {
     }
 
     #[cfg(not(feature = "_tls-any"))]
-    pub(crate) fn new(
-        cache: Arc<XdsCache>,
-        make_connector: MC,
-        outcome_classifier: Arc<dyn OutcomeClassifier>,
-    ) -> Self {
+    pub(crate) fn new(make_connector: MC, outcome_classifier: Arc<dyn OutcomeClassifier>) -> Self {
         Self {
-            cache,
             make_connector: Arc::new(make_connector),
             outcome_classifier,
         }
     }
 }
 
-impl<MC, Req> ClusterChannelFactory<Req, <MC::Service as Service<Req>>::Response>
-    for XdsLbClusterChannelFactory<MC>
+impl<MC, B, Resp> ClusterChannelFactory<Request<B>, Resp> for XdsLbClusterChannelFactory<MC>
 where
     MC: MakeConnector,
-    MC::Service: Service<Req> + Load + Send + 'static,
-    <MC::Service as Load>::Metric: PartialOrd,
-    <MC::Service as Service<Req>>::Response: Send + 'static + OutcomeSource,
-    <MC::Service as Service<Req>>::Error: Into<BoxError>,
-    <MC::Service as Service<Req>>::Future: Send + 'static,
-    Req: Send + 'static,
+    MC::Service: Service<Request<B>, Response = Resp, Error: Into<BoxError>, Future: Send + 'static>
+        + Load<Metric: PartialOrd>,
+    Resp: Send + 'static + OutcomeSource,
+    B: Send + 'static,
 {
     fn make(
         &self,
         cluster_name: &str,
-    ) -> ClusterChannel<Req, <MC::Service as Service<Req>>::Response> {
+        watches: ClusterWatches,
+        connect: ConnectSignal,
+    ) -> ClusterChannel<Request<B>, Resp> {
         let connector = Arc::new(ClusterConnector::spawn(
-            &self.cache,
+            watches.cluster,
             cluster_name.to_string(),
             self.make_connector.clone(),
             #[cfg(feature = "_tls-any")]
             self.cert_registry.clone(),
         ));
-        let discovery = discover_addresses(self.cache.watch_endpoints(cluster_name));
+        let outlier_detection = connector.outlier_detection();
+        let lb_policy = connector.lb_policy();
+        let discovery = discover_addresses(watches.endpoints);
 
-        // TODO: apply CDS updates in place rather than rebuilding this channel.
-        // The balancer owns the live connections, and the ejection counters are
-        // `Arc`s shared with each `ReadyChannel`, so rebuilding drops both — and
-        // a fresh discovery stream replays every endpoint as a `Change::Insert`,
-        // which `poll_discover` handles by dropping the ready channel and
-        // reconnecting. The shape that fits: a per-cluster config watch drained
-        // by `LoadBalancer::poll_ready` alongside discovery, applying
-        //   * picker — seed the replacement via `on_members_changed(&members)`
-        //     before swapping, since ring-hash builds its ring from that set.
-        //     Blocked on `ClusterResource.lb_policy` modelling anything past
-        //     round-robin / least-request.
-        //   * outlier detection — `config.store` covers most fields because the
-        //     sweep re-reads them, but `interval` is captured by `spawn_actor`
-        //     and the actor only exists when the config was enabled at
-        //     construction, so both need an actor respawn or drop on change.
-        let picker: Arc<dyn ChannelPicker<ReadyChannel<MC::Service>, Req> + Send + Sync> =
-            Arc::new(P2cPicker);
-        // `default()` is the disabled config, so no ejection actor is spawned.
-        let config = Arc::new(ArcSwap::from_pointee(OutlierDetectionConfig::default()));
-
+        // CDS updates are applied in place rather than by rebuilding this
+        // channel, which would drop the live connections and the ejection
+        // counters shared with each `ReadyChannel`, and reconnect every
+        // endpoint since a fresh discovery stream replays them as
+        // `Change::Insert`s. The connector's CDS watch feeds the
+        // outlier-detection config to the sweep and the load-balancing policy
+        // to the picker.
         let lb = LoadBalancer::new(
             discovery,
             connector,
-            picker,
-            config,
+            Arc::new(LbPolicyPicker::new(lb_policy)),
+            outlier_detection,
             self.outcome_classifier.clone(),
         );
-        ClusterChannel::from_service(ClusterChannelAdapter::new(lb))
+        ClusterChannel::from_service(ClusterChannelAdapter::new(lb), connect)
     }
 }
 
@@ -153,17 +130,50 @@ mod tests {
     use super::*;
     use crate::client::endpoint::EndpointAddress;
     use crate::client::loadbalance::outcome::GrpcOutcomeClassifier;
-    use crate::testutil::grpc::{TestServer, spawn_greeter_server};
+    use crate::testutil::grpc::{
+        Greeter, HelloReply, HelloRequest, TestServer, spawn_greeter_server, spawn_plaintext_server,
+    };
     use crate::xds::cluster_discovery::GrpcMakeConnector;
     use crate::xds::resource::cluster::{ClusterResource, LbPolicy};
     use crate::xds::resource::endpoints::{
         EndpointsResource, HealthStatus, LocalityEndpoints, ResolvedEndpoint,
     };
     use std::collections::HashSet;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     use tonic::body::Body as TonicBody;
+    use tonic::{Request, Response, Status};
     use tower::ServiceExt;
 
     const CLUSTER: &str = "test-cluster";
+
+    /// Answers every request at once except [`ParkingGreeter::PARKED`], which
+    /// it announces on `arrived` and then never answers.
+    struct ParkingGreeter {
+        server: &'static str,
+        arrived: Arc<Notify>,
+    }
+
+    impl ParkingGreeter {
+        const PARKED: &'static str = "parked";
+    }
+
+    #[tonic::async_trait]
+    impl Greeter for ParkingGreeter {
+        async fn say_hello(
+            &self,
+            req: Request<HelloRequest>,
+        ) -> Result<Response<HelloReply>, Status> {
+            let name = req.into_inner().name;
+            if name == Self::PARKED {
+                self.arrived.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(Response::new(HelloReply {
+                message: format!("{}: {name}", self.server),
+            }))
+        }
+    }
 
     fn plaintext_cluster() -> Arc<ClusterResource> {
         Arc::new(ClusterResource {
@@ -172,7 +182,14 @@ mod tests {
             lb_policy: LbPolicy::RoundRobin,
             security: None,
             circuit_breaking: Default::default(),
+            outlier_detection: Default::default(),
         })
+    }
+
+    fn plaintext_cluster_with(lb_policy: LbPolicy) -> Arc<ClusterResource> {
+        let mut cluster = (*plaintext_cluster()).clone();
+        cluster.lb_policy = lb_policy;
+        Arc::new(cluster)
     }
 
     fn endpoints_for(servers: &[TestServer]) -> Arc<EndpointsResource> {
@@ -194,9 +211,8 @@ mod tests {
         })
     }
 
-    fn grpc_factory(cache: Arc<XdsCache>) -> XdsLbClusterChannelFactory<GrpcMakeConnector> {
+    fn grpc_factory() -> XdsLbClusterChannelFactory<GrpcMakeConnector> {
         XdsLbClusterChannelFactory::new(
-            cache,
             GrpcMakeConnector::new(),
             Arc::new(GrpcOutcomeClassifier),
             #[cfg(feature = "_tls-any")]
@@ -230,6 +246,22 @@ mod tests {
         seen
     }
 
+    /// Issues requests one at a time until two distinct servers have answered,
+    /// returning whether that happened within `within`.
+    async fn reaches_both_endpoints(
+        channel: &ClusterChannel<http::Request<TonicBody>, http::Response<TonicBody>>,
+        within: Duration,
+    ) -> bool {
+        tokio::time::timeout(within, async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                seen.extend(call_servers(channel, 1).await);
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     #[tokio::test]
     async fn balances_requests_across_cluster_endpoints() {
         let servers = vec![
@@ -237,13 +269,12 @@ mod tests {
             spawn_greeter_server("server-1", None, None).await.unwrap(),
         ];
 
-        let cache = Arc::new(XdsCache::new());
-        cache.update_cluster(CLUSTER, plaintext_cluster());
-        cache.update_endpoints(CLUSTER, endpoints_for(&servers));
+        let (_cluster_tx, _endpoints_tx, watches) =
+            ClusterWatches::channel(Some(plaintext_cluster()), Some(endpoints_for(&servers)));
 
-        let factory = grpc_factory(cache);
+        let factory = grpc_factory();
         let channel: ClusterChannel<http::Request<TonicBody>, http::Response<TonicBody>> =
-            factory.make(CLUSTER);
+            factory.make(CLUSTER, watches, ConnectSignal::default());
 
         let seen = call_servers(&channel, 50).await;
         assert_eq!(
@@ -253,19 +284,78 @@ mod tests {
         );
     }
 
+    /// CDS `lb_policy` updates reach the picker in place. With one endpoint
+    /// holding an unanswered request, P2C keeps every request off it, while
+    /// least-request, which samples with replacement, still picks it.
+    #[tokio::test]
+    async fn applies_cds_lb_policy_updates_in_place() {
+        use crate::testutil::grpc::GreeterClient;
+
+        let arrived = Arc::new(Notify::new());
+        let mut servers = Vec::new();
+        for server in ["server-0", "server-1"] {
+            let greeter = ParkingGreeter {
+                server,
+                arrived: arrived.clone(),
+            };
+            servers.push(spawn_plaintext_server(greeter).await.unwrap());
+        }
+
+        let (cluster_tx, _endpoints_tx, watches) =
+            ClusterWatches::channel(Some(plaintext_cluster()), Some(endpoints_for(&servers)));
+
+        let factory = grpc_factory();
+        let channel: ClusterChannel<http::Request<TonicBody>, http::Response<TonicBody>> =
+            factory.make(CLUSTER, watches, ConnectSignal::default());
+
+        assert!(
+            reaches_both_endpoints(&channel, Duration::from_secs(5)).await,
+            "both endpoints should become ready",
+        );
+
+        // Whichever endpoint receives this request counts it as in flight from
+        // dispatch, and it never completes.
+        let mut client = GreeterClient::new(channel.clone());
+        let parked = tokio::spawn(async move {
+            client
+                .say_hello(HelloRequest {
+                    name: ParkingGreeter::PARKED.to_string(),
+                })
+                .await
+        });
+        arrived.notified().await;
+
+        let seen = call_servers(&channel, 100).await;
+        assert_eq!(
+            seen.len(),
+            1,
+            "p2c should steer clear of the busy endpoint, saw {seen:?}",
+        );
+
+        cluster_tx.send(plaintext_cluster_with(LbPolicy::LeastRequest(
+            Default::default(),
+        )));
+        assert!(
+            reaches_both_endpoints(&channel, Duration::from_secs(5)).await,
+            "least-request should still send the busy endpoint a share",
+        );
+
+        parked.abort();
+    }
+
     /// The balancer is handed a connector up front and only resolves it when
     /// CDS lands, so a channel built before the cluster exists must still work.
     #[tokio::test]
     async fn serves_once_cds_arrives_after_construction() {
         let servers = vec![spawn_greeter_server("late", None, None).await.unwrap()];
 
-        let cache = Arc::new(XdsCache::new());
-        let factory = grpc_factory(cache.clone());
+        let (cluster_tx, endpoints_tx, watches) = ClusterWatches::channel(None, None);
+        let factory = grpc_factory();
         let mut channel: ClusterChannel<http::Request<TonicBody>, http::Response<TonicBody>> =
-            factory.make(CLUSTER);
+            factory.make(CLUSTER, watches, ConnectSignal::default());
 
-        cache.update_cluster(CLUSTER, plaintext_cluster());
-        cache.update_endpoints(CLUSTER, endpoints_for(&servers));
+        cluster_tx.send(plaintext_cluster());
+        endpoints_tx.send(endpoints_for(&servers));
 
         channel.ready().await.expect("channel becomes ready");
         let seen = call_servers(&channel, 1).await;

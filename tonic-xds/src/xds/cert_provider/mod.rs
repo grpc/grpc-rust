@@ -51,7 +51,10 @@ pub(crate) fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     if let Some(p) = rustls::crypto::CryptoProvider::get_default() {
         return p.clone();
     }
+    // rustls 0.23.48 deprecated the ring provider (no post-quantum key
+    // exchange), but `tls-ring` still selects it.
     #[cfg(feature = "tls-ring")]
+    #[allow(deprecated)]
     return Arc::new(rustls::crypto::ring::default_provider());
     #[cfg(all(not(feature = "tls-ring"), feature = "tls-aws-lc"))]
     return Arc::new(rustls::crypto::aws_lc_rs::default_provider());

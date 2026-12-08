@@ -37,11 +37,11 @@ use tokio::sync::Notify;
 use tokio::sync::SetOnce;
 use tokio::sync::mpsc;
 
-use crate::StatusCodeError;
 use crate::StatusError;
 use crate::client::CallOptions;
 use crate::client::ConnectivityState;
 use crate::client::Invoke;
+use crate::client::InvokeOnce;
 use crate::client::RecvStream;
 use crate::client::RequestHeaders;
 use crate::client::ResponseStreamItem;
@@ -88,7 +88,6 @@ use crate::client::subchannel::NopBackoff;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::TransportRegistry;
-#[cfg(feature = "_runtime-tokio")]
 use crate::client::transport::tonic as tonic_transport;
 use crate::core::Address;
 use crate::core::RecvMessage;
@@ -99,8 +98,6 @@ use crate::credentials::client::ClientHandshakeInfo;
 use crate::credentials::common::Authority;
 use crate::rt;
 use crate::rt::GrpcRuntime;
-#[cfg(feature = "_runtime-tokio")]
-use crate::rt::default_runtime;
 
 /// A virtual, persistent connection to a gRPC service.
 ///
@@ -120,8 +117,8 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// Creates a new channel builder for the given target. Target and
-    /// credentials are required to build a channel.
+    /// Creates a new channel builder for the given target, credentials, and
+    /// runtime. All three are required to build a channel.
     ///
     /// The [target name](https://github.com/grpc/grpc/blob/master/doc/naming.md)
     /// is a fully qualified, self contained URI defined by [rfc3986](https://datatracker.ietf.org/doc/html/rfc3986).
@@ -140,6 +137,9 @@ impl Channel {
     ///
     /// Credentials must implement the [`ChannelCredentials`] trait.
     ///
+    /// The runtime is used for all I/O, timers, and background tasks. Runtime
+    /// implementations are provided by separate crates, e.g. `grpc-tokio`,
+    /// whose `grpc_tokio::runtime()` returns a runtime backed by Tokio.
     ///
     ///# Example
     ///
@@ -148,24 +148,16 @@ impl Channel {
     /// use grpc::client::Channel;
     /// use grpc::credentials::LocalChannelCredentials;
     ///
-    /// let channel = Channel::builder("dns:///localhost:123", Arc::new(LocalChannelCredentials::new()))
-    ///     .build();
+    /// # fn example(runtime: grpc::rt::GrpcRuntime) {
+    /// let channel = Channel::builder(
+    ///     "dns:///localhost:123",
+    ///     Arc::new(LocalChannelCredentials::new()),
+    ///     runtime, // e.g.: grpc_tokio::runtime();
+    /// )
+    /// .build();
+    /// # }
     /// ```
-    #[cfg(feature = "_runtime-tokio")]
     pub fn builder(
-        target: impl Into<String>,
-        credentials: Arc<dyn ChannelCredentials>,
-    ) -> ChannelBuilder {
-        Self::builder_with_runtime(target, credentials, default_runtime())
-    }
-
-    /// Creates a new channel builder for the given target, credentials, and
-    /// runtime.
-    ///
-    /// Always available. When the `_runtime-tokio` feature is enabled,
-    /// [`builder()`](Channel::builder) can be used instead to use the default
-    /// Tokio runtime.
-    pub(crate) fn builder_with_runtime(
         target: impl Into<String>,
         credentials: Arc<dyn ChannelCredentials>,
         runtime: GrpcRuntime,
@@ -257,8 +249,14 @@ impl ChannelBuilder {
     /// use grpc::client::Channel;
     /// use grpc::credentials::LocalChannelCredentials;
     ///
-    /// let channel = Channel::builder("dns:///localhost:123", Arc::new(LocalChannelCredentials::new()))
-    ///     .build();
+    /// # fn example(runtime: grpc::rt::GrpcRuntime) {
+    /// let channel = Channel::builder(
+    ///     "dns:///localhost:123",
+    ///     Arc::new(LocalChannelCredentials::new()),
+    ///     runtime, // e.g.: grpc_tokio::runtime();
+    /// )
+    /// .build();
+    /// # }
     /// ```
     pub fn build(self) -> Channel {
         // TODO(nathanielford) This construction is currently a rough-cut placeholder.
@@ -458,7 +456,7 @@ impl Invoke for ActiveChannel {
     ) -> (Self::SendStream, Self::RecvStream) {
         let selected = self
             .config_selector
-            .select_config(SelectConfigOptions::default())
+            .select_config(SelectConfigOptions::new(&headers))
             .await;
         let config = match selected {
             Ok(config) => config,
@@ -506,29 +504,46 @@ impl Invoke for LbInvoker {
                 .pick(PickOptions::new(&headers, &options))
             {
                 PickResult::Pick(mut pr) => {
-                    let on_complete = pr.on_complete.take();
                     let Some(sc) = pr.subchannel.downcast_ref::<InternalSubchannel>() else {
                         panic!(
                             "picked subchannel is not an implementation provided by the channel"
                         );
                     };
-                    let (tx, rx) = sc.invoke(headers, options).await;
-                    // Notify the LB policy when the RPC completes (or is
-                    // abandoned) so it can release any per-call state.
-                    let rx = match on_complete {
-                        Some(on_complete) => {
-                            BoxRecvStream::new(CompletionRecvStream::new(rx, on_complete))
-                        }
-                        None => rx,
-                    };
-                    return (tx, rx);
+                    if let Ok(invoker) = sc.ready_invoker() {
+                        let on_complete = pr.on_complete.take();
+                        let (tx, rx) = invoker.invoke_once(headers, options).await;
+                        // Notify the LB policy when the RPC completes (or is
+                        // abandoned) so it can release any per-call state.
+                        let rx = match on_complete {
+                            Some(on_complete) => {
+                                BoxRecvStream::new(CompletionRecvStream::new(rx, on_complete))
+                            }
+                            None => rx,
+                        };
+                        return (tx, rx);
+                    }
+                    // The subchannel likely left READY before the LB policy
+                    // updated its picker, so queue the pick and wait for a new
+                    // picker.  Dropping the pick drops its completion callback
+                    // without invoking it, since the RPC never started.
                 }
                 PickResult::Queue => {}
+                // Failing picks for wait-for-ready RPCs queue instead.
+                PickResult::Fail(_status) if options.wait_for_ready() == Some(true) => {
+                    // TODO: save and propagate status so that it can be
+                    // returned when the deadline is reached.
+                }
                 PickResult::Fail(status) => {
-                    return FailingRecvStream::new_stream_pair(status, None);
+                    return FailingRecvStream::new_stream_pair(
+                        status.sanitize_control_plane_status("picker returned illegal status"),
+                        None,
+                    );
                 }
                 PickResult::Drop(status) => {
-                    todo!("dropped pick: {:?}", status);
+                    return FailingRecvStream::new_stream_pair(
+                        status.sanitize_control_plane_status("picker returned illegal status"),
+                        None,
+                    );
                 }
             }
             // Queued: wait for this snapshot to be superseded, then retry the
@@ -827,7 +842,10 @@ impl SharedConfigSelector {
 
     /// Waits for the resolver's first result, then selects the configuration
     /// for an RPC using `current`.
-    async fn select_config(&self, options: SelectConfigOptions) -> Result<RpcConfig, StatusError> {
+    async fn select_config(
+        &self,
+        options: SelectConfigOptions<'_>,
+    ) -> Result<RpcConfig, StatusError> {
         // Returns immediately if `resolved` is already set. `SetOnce` stays
         // set, so an `update` that races with this call can't be missed.
         self.inner.resolved.wait().await;
@@ -835,7 +853,7 @@ impl SharedConfigSelector {
             .current
             .load()
             .select_config(options)
-            .map_err(sanitize_config_selector_status)
+            .map_err(|s| s.sanitize_control_plane_status("config selector returned illegal status"))
     }
 
     fn update(&self, selector: Arc<dyn ConfigSelector>) {
@@ -844,19 +862,6 @@ impl SharedConfigSelector {
         // observe the new selector. This fails, harmlessly, on every update
         // after the first.
         let _ = self.inner.resolved.set(());
-    }
-}
-
-/// Replaces status codes that config selectors may not produce with INTERNAL,
-/// per gRFC A54.
-fn sanitize_config_selector_status(status: StatusError) -> StatusError {
-    if status.is_restricted_control_plane_code() {
-        StatusError::new(
-            StatusCodeError::Internal,
-            format!("config selector returned illegal status: {status}"),
-        )
-    } else {
-        status
     }
 }
 
@@ -869,22 +874,33 @@ fn setup_registeries() {
     name_resolution::unix::reg();
     #[cfg(target_os = "linux")]
     name_resolution::unix_abstract::reg();
-    #[cfg(feature = "_runtime-tokio")]
     tonic_transport::reg();
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use super::*;
+    use crate::StatusCodeError;
+    use crate::client::load_balancing::Pick;
+    use crate::client::load_balancing::test_utils::StubPolicyFuncs;
+    use crate::client::load_balancing::test_utils::reg_stub_policy;
+    use crate::client::name_resolution::Endpoint;
+    use crate::client::name_resolution::test_utils::FakeResolverBuilder;
+    use crate::client::test_util::NopRecvMessage;
     use crate::credentials::LocalChannelCredentials;
+    use crate::metadata::MetadataMap;
+    use crate::rt::test_runtime;
 
     fn new_channel() -> Channel {
         Channel::builder(
             "dns:///localhost:1234",
             Arc::new(LocalChannelCredentials::new()),
+            test_runtime(),
         )
         .build()
     }
@@ -935,7 +951,7 @@ mod tests {
     async fn assert_next<'a, T: 'a>(
         next: impl Future<Output = Snapshot<'a, T>>,
     ) -> Snapshot<'a, T> {
-        GrpcRuntime::default()
+        test_runtime()
             .timeout(Duration::from_secs(5), next)
             .await
             .expect("next() did not resolve")
@@ -944,7 +960,7 @@ mod tests {
     // Fails the test if next() resolves without a further update.
     async fn assert_no_next<'a, T: 'a>(next: impl Future<Output = Snapshot<'a, T>>) {
         assert!(
-            GrpcRuntime::default()
+            test_runtime()
                 .timeout(Duration::from_millis(10), next)
                 .await
                 .is_err(),
@@ -1012,5 +1028,456 @@ mod tests {
         watcher.update(1);
         let snapshot = assert_next(snapshot.next()).await;
         assert_eq!(*snapshot.value(), 1);
+    }
+
+    // Sets its flag when dropped.
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Picks `subchannel`, with a completion callback that records whether it
+    // was invoked or dropped.
+    #[derive(Debug)]
+    struct SubchannelPicker {
+        subchannel: Arc<dyn Subchannel>,
+        invoked: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Picker for SubchannelPicker {
+        fn pick(&self, _options: PickOptions<'_>) -> PickResult {
+            let invoked = self.invoked.clone();
+            let guard = DropFlag(self.dropped.clone());
+            PickResult::Pick(Pick {
+                subchannel: self.subchannel.clone(),
+                metadata: MetadataMap::new(),
+                on_complete: Some(Box::new(move |_| {
+                    let _guard = guard;
+                    invoked.store(true, Ordering::SeqCst);
+                })),
+            })
+        }
+    }
+
+    // Fails every pick with its status.
+    #[derive(Debug)]
+    struct FailPicker(StatusError);
+
+    impl Picker for FailPicker {
+        fn pick(&self, _options: PickOptions<'_>) -> PickResult {
+            PickResult::Fail(self.0.clone())
+        }
+    }
+
+    // Drops every pick with its status.
+    #[derive(Debug)]
+    struct DropPicker(StatusError);
+
+    impl Picker for DropPicker {
+        fn pick(&self, _options: PickOptions<'_>) -> PickResult {
+            PickResult::Drop(self.0.clone())
+        }
+    }
+
+    // Builds a channel that resolves to a single address and uses a stub LB
+    // policy registered as `policy_name` with `funcs`.  The channel is taken
+    // out of idle and the resolver update has been delivered on return.
+    async fn channel_with_stub_policy(
+        policy_name: &'static str,
+        funcs: StubPolicyFuncs,
+    ) -> Channel {
+        let runtime = test_runtime();
+        reg_stub_policy(policy_name, funcs);
+
+        let (scheme, mut resolver_rx) = FakeResolverBuilder::register();
+        let mut channel = Channel::builder(
+            format!("{scheme}:///unused"),
+            Arc::new(LocalChannelCredentials::new()),
+            runtime.clone(),
+        )
+        .build();
+        // Exit idle so the channel builds its resolver.
+        channel.get_state(true);
+        let resolver = runtime
+            .timeout(Duration::from_secs(5), resolver_rx.recv())
+            .await
+            .expect("timed out waiting for the channel to build its resolver")
+            .unwrap();
+        resolver
+            .update(ResolverUpdate {
+                endpoints: Ok(vec![Endpoint {
+                    addresses: vec![Address {
+                        network_type: name_resolution::TCP_IP_NETWORK_TYPE,
+                        address: "127.0.0.1:1".to_string().into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }]),
+                service_config: Ok(Some(
+                    ServiceConfig::parse(&format!(
+                        r#"{{"loadBalancingConfig": [{{"{policy_name}": {{}}}}]}}"#
+                    ))
+                    .unwrap(),
+                )),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        channel
+    }
+
+    // A pick of a subchannel that is no longer READY (the LB policy hasn't
+    // updated its picker yet) is queued until the next picker, instead of
+    // failing the RPC.
+    //
+    // Uses a paused clock so the timeout below only fires after the RPC has
+    // called the picker (and then queued again).
+    #[tokio::test(start_paused = true)]
+    async fn pick_of_non_ready_subchannel_waits_for_new_picker() {
+        const POLICY_NAME: &str = "channel_test_non_ready_pick";
+        let runtime = test_runtime();
+        let invoked = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        // An LB policy that creates a subchannel for the first address but
+        // never connects it, so it stays IDLE, while reporting READY with a
+        // picker that picks it.  It sends its work scheduler to the test, and
+        // publishes the LB states sent by the test when its work is scheduled.
+        let (work_scheduler_tx, mut work_scheduler_rx) = mpsc::unbounded_channel();
+        let (lb_state_tx, lb_state_rx) = mpsc::unbounded_channel::<LbState>();
+        let lb_state_rx = Arc::new(Mutex::new(lb_state_rx));
+        let channel = channel_with_stub_policy(
+            POLICY_NAME,
+            StubPolicyFuncs {
+                resolver_update: Some(Arc::new({
+                    let invoked = invoked.clone();
+                    let dropped = dropped.clone();
+                    move |data, update, _config, controller| {
+                        let address = update.endpoints.as_ref().unwrap()[0].addresses[0].clone();
+                        let (subchannel, _state) = controller.new_subchannel(
+                            &address,
+                            data.lb_policy_options.work_scheduler.clone(),
+                        );
+                        controller.update_picker(LbState {
+                            connectivity_state: ConnectivityState::Ready,
+                            picker: Arc::new(SubchannelPicker {
+                                subchannel,
+                                invoked: invoked.clone(),
+                                dropped: dropped.clone(),
+                            }),
+                        });
+                        let _ =
+                            work_scheduler_tx.send(data.lb_policy_options.work_scheduler.clone());
+                        Ok(())
+                    }
+                })),
+                work: Some(Arc::new(move |_data, _work_data, controller| {
+                    while let Ok(state) = lb_state_rx.lock().try_recv() {
+                        controller.update_picker(state);
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+        let lb_work_scheduler = work_scheduler_rx.recv().await.unwrap();
+
+        let mut call =
+            std::pin::pin!(channel.invoke(RequestHeaders::new(), CallOptions::default()));
+        assert!(
+            runtime
+                .timeout(Duration::from_millis(10), &mut call)
+                .await
+                .is_err(),
+            "the RPC should wait for a new picker"
+        );
+        // The pick was abandoned without starting the RPC.
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        // The next picker is used.
+        lb_state_tx
+            .send(LbState {
+                connectivity_state: ConnectivityState::TransientFailure,
+                picker: Arc::new(FailPicker(StatusError::new(
+                    StatusCodeError::Internal,
+                    "fail picker",
+                ))),
+            })
+            .unwrap();
+        lb_work_scheduler.schedule_work(None);
+        let (_tx, mut rx) = runtime
+            .timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the RPC should use the new picker");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        assert_eq!(
+            trailers.status().as_ref().unwrap_err().message(),
+            "fail picker"
+        );
+    }
+
+    // Performs an RPC on a channel whose LB policy uses `picker`, and returns
+    // the RPC's resulting status code.
+    async fn rpc_status_code_with_picker(
+        policy_name: &'static str,
+        picker: Arc<dyn Picker>,
+        call_options: CallOptions,
+    ) -> StatusCodeError {
+        let runtime = test_runtime();
+        let channel = channel_with_stub_policy(
+            policy_name,
+            StubPolicyFuncs {
+                resolver_update: Some(Arc::new(move |_data, _update, _config, controller| {
+                    controller.update_picker(LbState {
+                        connectivity_state: ConnectivityState::TransientFailure,
+                        picker: picker.clone(),
+                    });
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let (_tx, mut rx) = runtime
+            .timeout(
+                Duration::from_secs(5),
+                channel.invoke(RequestHeaders::new(), call_options),
+            )
+            .await
+            .expect("the RPC should fail");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        trailers.status().as_ref().unwrap_err().code()
+    }
+
+    // A picker that fails a pick with a restricted status code results in an
+    // INTERNAL status, per gRFC A54.
+    #[tokio::test]
+    async fn picker_fail_with_restricted_code_converted_to_internal() {
+        let code = rpc_status_code_with_picker(
+            "channel_test_restricted_fail_pick",
+            Arc::new(FailPicker(StatusError::new(
+                StatusCodeError::NotFound,
+                "restricted",
+            ))),
+            CallOptions::default(),
+        )
+        .await;
+        assert_eq!(code, StatusCodeError::Internal);
+    }
+
+    // A picker that drops a pick with a restricted status code results in an
+    // INTERNAL status, per gRFC A54.
+    #[tokio::test]
+    async fn picker_drop_with_restricted_code_converted_to_internal() {
+        let code = rpc_status_code_with_picker(
+            "channel_test_restricted_drop_pick",
+            Arc::new(DropPicker(StatusError::new(
+                StatusCodeError::NotFound,
+                "restricted",
+            ))),
+            CallOptions::default(),
+        )
+        .await;
+        assert_eq!(code, StatusCodeError::Internal);
+    }
+
+    fn wait_for_ready_call_option() -> CallOptions {
+        let mut options = CallOptions::default();
+        options.set_wait_for_ready(true);
+        options
+    }
+
+    // Builds a channel whose LB policy initially publishes the LB states sent
+    // on the returned sender whenever the returned work scheduler is invoked.
+    async fn channel_with_lb_states(
+        policy_name: &'static str,
+    ) -> (
+        Channel,
+        mpsc::UnboundedSender<LbState>,
+        Arc<dyn WorkScheduler>,
+    ) {
+        let (work_scheduler_tx, mut work_scheduler_rx) = mpsc::unbounded_channel();
+        let (lb_state_tx, lb_state_rx) = mpsc::unbounded_channel::<LbState>();
+        let lb_state_rx = Arc::new(Mutex::new(lb_state_rx));
+        let channel = channel_with_stub_policy(
+            policy_name,
+            StubPolicyFuncs {
+                resolver_update: Some(Arc::new(move |data, _update, _config, _controller| {
+                    let _ = work_scheduler_tx.send(data.lb_policy_options.work_scheduler.clone());
+                    Ok(())
+                })),
+                work: Some(Arc::new(move |_data, _work_data, controller| {
+                    while let Ok(state) = lb_state_rx.lock().try_recv() {
+                        controller.update_picker(state);
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+        let lb_work_scheduler = work_scheduler_rx.recv().await.unwrap();
+        (channel, lb_state_tx, lb_work_scheduler)
+    }
+
+    fn transient_failure(picker: impl Picker + 'static) -> LbState {
+        LbState {
+            connectivity_state: ConnectivityState::TransientFailure,
+            picker: Arc::new(picker),
+        }
+    }
+
+    // A wait-for-ready RPC is not failed by a picker that fails the pick; it
+    // waits for a new picker instead.
+    //
+    // Uses a paused clock so we can be sure the new picker is pushed at the
+    // proper instant and the RPC has an opportunity to use it.
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_ready_rpc_waits_through_failed_pick() {
+        let runtime = test_runtime();
+        let (channel, lb_state_tx, lb_work_scheduler) =
+            channel_with_lb_states("channel_test_wfr_failed_pick").await;
+        lb_state_tx
+            .send(transient_failure(FailPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "fail picker",
+            ))))
+            .unwrap();
+        lb_work_scheduler.schedule_work(None);
+
+        let mut call =
+            std::pin::pin!(channel.invoke(RequestHeaders::new(), wait_for_ready_call_option()));
+        assert!(
+            runtime
+                .timeout(Duration::from_millis(50), &mut call)
+                .await
+                .is_err(),
+            "the wait-for-ready RPC should wait for a new picker"
+        );
+
+        // A new picker that also fails the pick keeps the RPC queued.
+        lb_state_tx
+            .send(transient_failure(FailPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "fail picker 2",
+            ))))
+            .unwrap();
+        lb_work_scheduler.schedule_work(None);
+        assert!(
+            runtime
+                .timeout(Duration::from_millis(50), &mut call)
+                .await
+                .is_err(),
+            "the wait-for-ready RPC should still be waiting"
+        );
+
+        // The next picker is used; dropping the pick fails the RPC.
+        lb_state_tx
+            .send(transient_failure(DropPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "drop picker",
+            ))))
+            .unwrap();
+        lb_work_scheduler.schedule_work(None);
+        let (_tx, mut rx) = runtime
+            .timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the RPC should use the new picker");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        assert_eq!(
+            trailers.status().as_ref().unwrap_err().message(),
+            "drop picker"
+        );
+    }
+
+    // A wait-for-ready RPC queued behind failed picks fails with
+    // DEADLINE_EXCEEDED once its deadline is reached.
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_ready_rpc_deadline_exceeded_while_queued() {
+        let runtime = test_runtime();
+        let (channel, lb_state_tx, lb_work_scheduler) =
+            channel_with_lb_states("channel_test_wfr_deadline").await;
+        lb_state_tx
+            .send(transient_failure(FailPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "fail picker",
+            ))))
+            .unwrap();
+        lb_work_scheduler.schedule_work(None);
+
+        let mut options = wait_for_ready_call_option();
+        options.set_deadline(runtime.now() + Duration::from_millis(50));
+        let (_tx, mut rx) = runtime
+            .timeout(
+                Duration::from_secs(5),
+                channel.invoke(RequestHeaders::new(), options),
+            )
+            .await
+            .expect("the RPC should fail at its deadline");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        assert_eq!(
+            trailers.status().as_ref().unwrap_err().code(),
+            StatusCodeError::DeadlineExceeded
+        );
+    }
+
+    // A wait-for-ready RPC fails immediately when the picker drops the pick.
+    #[tokio::test]
+    async fn wait_for_ready_rpc_fails_on_dropped_pick() {
+        let code = rpc_status_code_with_picker(
+            "channel_test_wfr_dropped_pick",
+            Arc::new(DropPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "drop picker",
+            ))),
+            wait_for_ready_call_option(),
+        )
+        .await;
+        assert_eq!(code, StatusCodeError::Unavailable);
+    }
+
+    // An RPC is not wait-for-ready by default.
+    #[tokio::test]
+    async fn non_wait_for_ready_is_the_default() {
+        let code = rpc_status_code_with_picker(
+            "channel_test_non_wfr_default_failed_pick",
+            Arc::new(FailPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "fail picker",
+            ))),
+            CallOptions::default(),
+        )
+        .await;
+        assert_eq!(code, StatusCodeError::Unavailable);
+    }
+
+    // An RPC that explicitly disables wait-for-ready fails immediately when
+    // the picker fails the pick.
+    #[tokio::test]
+    async fn non_wait_for_ready_rpc_fails_on_failed_pick() {
+        let mut options = CallOptions::default();
+        options.set_wait_for_ready(false);
+        let code = rpc_status_code_with_picker(
+            "channel_test_non_wfr_failed_pick",
+            Arc::new(FailPicker(StatusError::new(
+                StatusCodeError::Unavailable,
+                "fail picker",
+            ))),
+            options,
+        )
+        .await;
+        assert_eq!(code, StatusCodeError::Unavailable);
     }
 }

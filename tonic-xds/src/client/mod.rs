@@ -31,6 +31,7 @@ pub(crate) mod lb;
 #[allow(dead_code)]
 pub(crate) mod loadbalance;
 pub(crate) mod pool;
+pub(crate) mod pre_lb;
 #[allow(dead_code)]
 pub(crate) mod retry;
 pub(crate) mod route;

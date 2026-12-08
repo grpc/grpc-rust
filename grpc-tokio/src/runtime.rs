@@ -27,40 +27,47 @@ use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+use grpc::__unstable::UnstableTrait;
+use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
+use grpc::__unstable::rt::BoxEndpoint;
+use grpc::__unstable::rt::BoxFuture;
+use grpc::__unstable::rt::DnsResolver;
+use grpc::__unstable::rt::EndpointListener;
+use grpc::__unstable::rt::GrpcEndpoint;
+use grpc::__unstable::rt::ResolverOptions;
+use grpc::__unstable::rt::Runtime;
+use grpc::__unstable::rt::StreamEndpoint;
+use grpc::__unstable::rt::TcpOptions;
+use grpc::__unstable::rt::UnixSocketOptions;
+use grpc::rt::BoxedTaskHandle;
+use grpc::rt::Sleep;
+use grpc::rt::TaskHandle;
+use grpc::server::ListenerAddress;
+use grpc::server::TcpAddress;
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
-use crate::rt::BoxEndpoint;
-use crate::rt::BoxFuture;
-use crate::rt::BoxedTaskHandle;
-use crate::rt::DnsResolver;
-use crate::rt::ResolverOptions;
-use crate::rt::Runtime;
-use crate::rt::Sleep;
-use crate::rt::StreamEndpoint;
-use crate::rt::TaskHandle;
-use crate::rt::TcpOptions;
-use crate::rt::address::FailingSocketAddress;
-use crate::rt::address::ListenerAddress;
-use crate::rt::address::TcpAddress;
-
 #[cfg(feature = "dns")]
-mod hickory_resolver;
+use crate::hickory_resolver;
 #[cfg(unix)]
-mod unix;
+use crate::unix;
 
 /// A DNS resolver that uses tokio::net::lookup_host for resolution. It only
 /// supports host lookups.
-struct TokioDefaultDnsResolver {
+#[cfg(any(test, not(feature = "dns")))]
+pub(crate) struct TokioDefaultDnsResolver {
     _priv: (),
 }
 
-#[crate::async_trait]
+#[cfg(any(test, not(feature = "dns")))]
+#[grpc::async_trait]
 impl DnsResolver for TokioDefaultDnsResolver {
     async fn lookup_host_name(&self, name: &str) -> Result<Vec<IpAddr>, String> {
         let name_with_port = match name.parse::<IpAddr>() {
@@ -80,43 +87,142 @@ impl DnsResolver for TokioDefaultDnsResolver {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct TokioRuntime {
-    _priv: (),
-}
-
-impl TaskHandle for JoinHandle<()> {
-    fn abort(&self) {
-        self.abort();
+#[cfg(any(test, not(feature = "dns")))]
+impl TokioDefaultDnsResolver {
+    pub(crate) fn new(opts: ResolverOptions) -> Result<Self, String> {
+        if opts.server_addr().is_some() {
+            return Err("Custom DNS servers are not supported, enable optional feature 'dns' to enable support.".to_string());
+        }
+        Ok(TokioDefaultDnsResolver { _priv: () })
     }
 }
 
-impl Sleep for tokio::time::Sleep {}
+/// A gRPC [`Runtime`] backed by a specific [Tokio](https://tokio.rs) runtime.
+///
+/// All tasks, timers, and I/O are bound to the runtime identified by `handle`,
+/// regardless of which thread or executor calls into gRPC. The runtime must
+/// have the IO and time drivers enabled.
+#[derive(Debug)]
+pub(crate) struct TokioRuntime {
+    handle: Handle,
+}
+
+impl TokioRuntime {
+    pub(crate) fn new(handle: Handle) -> Self {
+        Self { handle }
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Polls `fut` within the context of the Tokio runtime identified by
+    /// `handle`.
+    ///
+    /// Tokio registers sockets and timers with the runtime that is current
+    /// when they are created or first polled, and some libraries (e.g.
+    /// hickory) spawn tasks onto the current runtime. Wrapping a future in
+    /// `InRuntime` binds all of that to `handle`'s runtime, so the future can
+    /// be polled from any thread or executor.
+    pub(crate) struct InRuntime<F> {
+        handle: Handle,
+        #[pin]
+        fut: F,
+    }
+}
+
+impl<F> InRuntime<F> {
+    pub(crate) fn new(handle: Handle, fut: F) -> Self {
+        Self { handle, fut }
+    }
+}
+
+impl<F: Future> Future for InRuntime<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.project();
+        let _guard = this.handle.enter();
+        this.fut.poll(cx)
+    }
+}
+
+/// Runs a [`DnsResolver`]'s lookups within the context of a specific Tokio
+/// runtime.
+struct InRuntimeDnsResolver<R> {
+    handle: Handle,
+    inner: R,
+}
+
+#[grpc::async_trait]
+impl<R: DnsResolver> DnsResolver for InRuntimeDnsResolver<R> {
+    async fn lookup_host_name(&self, name: &str) -> Result<Vec<IpAddr>, String> {
+        InRuntime::new(self.handle.clone(), self.inner.lookup_host_name(name)).await
+    }
+
+    async fn lookup_txt(&self, name: &str) -> Result<Vec<String>, String> {
+        InRuntime::new(self.handle.clone(), self.inner.lookup_txt(name)).await
+    }
+}
+
+/// Wraps a Tokio [`JoinHandle`] as a [`TaskHandle`].
+struct TokioTaskHandle(JoinHandle<()>);
+
+impl UnstableTrait for TokioTaskHandle {}
+
+impl TaskHandle for TokioTaskHandle {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Wraps a Tokio [`Sleep`](tokio::time::Sleep) future as a [`Sleep`].
+    struct TokioSleep {
+        #[pin]
+        inner: tokio::time::Sleep,
+    }
+}
+
+impl Future for TokioSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().inner.poll(cx)
+    }
+}
+
+impl UnstableTrait for TokioSleep {}
+
+impl Sleep for TokioSleep {}
 
 impl Runtime for TokioRuntime {
     fn spawn(&self, task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> BoxedTaskHandle {
-        Box::new(tokio::spawn(task))
+        Box::new(TokioTaskHandle(self.handle.spawn(task)))
     }
 
     fn get_dns_resolver(&self, opts: ResolverOptions) -> Result<Box<dyn DnsResolver>, String> {
+        let _guard = self.handle.enter();
         #[cfg(feature = "dns")]
-        {
-            Ok(Box::new(hickory_resolver::DnsResolver::new(opts)?))
-        }
+        let inner = hickory_resolver::DnsResolver::new(opts)?;
         #[cfg(not(feature = "dns"))]
-        {
-            Ok(Box::new(TokioDefaultDnsResolver::new(opts)?))
-        }
+        let inner = TokioDefaultDnsResolver::new(opts)?;
+        Ok(Box::new(InRuntimeDnsResolver {
+            handle: self.handle.clone(),
+            inner,
+        }))
     }
 
-    #[allow(clippy::disallowed_methods)] // This is Tokio's runtime implementation.
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
-        Box::pin(tokio::time::sleep(duration))
+        // A Tokio timer is bound to the runtime that is current when it is
+        // created.
+        let _guard = self.handle.enter();
+        Box::pin(TokioSleep {
+            inner: tokio::time::sleep(duration),
+        })
     }
 
-    #[allow(clippy::disallowed_methods)] // This is Tokio's runtime implementation.
     fn now(&self) -> Instant {
         // Use tokio's clock so that a paused/advanced test clock is respected.
+        let _guard = self.handle.enter();
         tokio::time::Instant::now().into_std()
     }
 
@@ -125,14 +231,14 @@ impl Runtime for TokioRuntime {
         target: SocketAddr,
         opts: TcpOptions,
     ) -> BoxFuture<Result<BoxEndpoint, String>> {
-        Box::pin(async move {
+        Box::pin(InRuntime::new(self.handle.clone(), async move {
             let stream = TcpStream::connect(target)
                 .await
                 .map_err(|err| err.to_string())?;
             stream
-                .set_nodelay(opts.enable_nodelay)
+                .set_nodelay(opts.enable_nodelay())
                 .map_err(|err| err.to_string())?;
-            if let Some(duration) = opts.keepalive {
+            if let Some(duration) = opts.keepalive() {
                 let sock_ref = socket2::SockRef::from(&stream);
                 let mut ka = socket2::TcpKeepalive::new();
                 ka = ka.with_time(duration);
@@ -140,102 +246,103 @@ impl Runtime for TokioRuntime {
                     .set_tcp_keepalive(&ka)
                     .map_err(|err| err.to_string())?;
             }
-            let stream: Box<dyn super::GrpcEndpoint> =
-                Box::new(StreamEndpoint::new_from_tcp(stream)?);
+            let stream: Box<dyn GrpcEndpoint> = Box::new(tcp_endpoint(stream)?);
             Ok(stream)
-        })
+        }))
     }
 
     #[cfg(unix)]
     fn unix_stream(
         &self,
         path: std::path::PathBuf,
-        _opts: super::UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn super::GrpcEndpoint>, String>> {
-        Box::pin(unix::connect(path))
+        _opts: UnixSocketOptions,
+    ) -> BoxFuture<Result<Box<dyn GrpcEndpoint>, String>> {
+        Box::pin(InRuntime::new(self.handle.clone(), unix::connect(path)))
     }
 
     fn tcp_listener(
         &self,
         addr: SocketAddr,
-    ) -> BoxFuture<Result<Box<dyn super::EndpointListener>, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
+        let handle = self.handle.clone();
+        Box::pin(InRuntime::new(self.handle.clone(), async move {
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(Box::new(TokioTcpListener { listener }) as Box<dyn super::EndpointListener>)
-        })
+            let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
+            Ok(Box::new(TokioTcpListener {
+                listener,
+                local_addr,
+                handle,
+            }) as Box<dyn EndpointListener>)
+        }))
     }
 
     #[cfg(unix)]
     fn unix_listener(
         &self,
         path: std::path::PathBuf,
-        _opts: super::UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn super::EndpointListener>, String>> {
-        Box::pin(async move { unix::bind(path) })
+        _opts: UnixSocketOptions,
+    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
+        let handle = self.handle.clone();
+        Box::pin(InRuntime::new(self.handle.clone(), async move {
+            unix::bind(path, handle)
+        }))
     }
 
     #[cfg(not(unix))]
     fn unix_listener(
         &self,
         _path: std::path::PathBuf,
-        _opts: super::UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn super::EndpointListener>, String>> {
+        _opts: UnixSocketOptions,
+    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
         Box::pin(
             async move { Err("Unix listeners are not supported on this platform".to_string()) },
         )
     }
 }
 
-impl TokioDefaultDnsResolver {
-    pub fn new(opts: ResolverOptions) -> Result<Self, String> {
-        if opts.server_addr.is_some() {
-            return Err("Custom DNS server are not supported, enable optional feature 'dns' to enable support.".to_string());
-        }
-        Ok(TokioDefaultDnsResolver { _priv: () })
-    }
+/// Creates an endpoint for a connected TCP stream.
+fn tcp_endpoint(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, String> {
+    let local_addr = stream
+        .local_addr()
+        .map_err(|err| err.to_string())?
+        .to_string()
+        .into_boxed_str();
+    let peer_addr = stream
+        .peer_addr()
+        .map_err(|err| err.to_string())?
+        .to_string()
+        .into_boxed_str();
+    Ok(StreamEndpoint::new(
+        stream,
+        local_addr,
+        peer_addr,
+        TCP_IP_NETWORK_TYPE,
+    ))
 }
 
-impl StreamEndpoint<TcpStream> {
-    pub(crate) fn new_from_tcp(stream: TcpStream) -> Result<Self, String> {
-        Ok(StreamEndpoint {
-            local_addr: stream
-                .local_addr()
-                .map_err(|err| err.to_string())?
-                .to_string()
-                .into_boxed_str(),
-            peer_addr: stream
-                .peer_addr()
-                .map_err(|err| err.to_string())?
-                .to_string()
-                .into_boxed_str(),
-            network_type: TCP_IP_NETWORK_TYPE,
-            inner: stream,
-        })
-    }
-
-    /// Creates an endpoint for a stream returned by `accept`, which also
-    /// returned `peer_addr`. Looking the peer address up again could fail if
-    /// the client has already reset the connection. If the local address can't
-    /// be read, it is left empty.
-    fn new_from_accepted_tcp(stream: TcpStream, peer_addr: SocketAddr) -> Self {
-        StreamEndpoint {
-            local_addr: stream
-                .local_addr()
-                .map(|addr| addr.to_string())
-                .unwrap_or_default()
-                .into_boxed_str(),
-            peer_addr: peer_addr.to_string().into_boxed_str(),
-            network_type: TCP_IP_NETWORK_TYPE,
-            inner: stream,
-        }
-    }
+/// Creates an endpoint for a stream returned by `accept`, which also returned
+/// `peer_addr`. Looking the peer address up again could fail if the client has
+/// already reset the connection. If the local address can't be read, it is left
+/// empty.
+fn accepted_tcp_endpoint(stream: TcpStream, peer_addr: SocketAddr) -> StreamEndpoint<TcpStream> {
+    let local_addr = stream
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_default()
+        .into_boxed_str();
+    StreamEndpoint::new(
+        stream,
+        local_addr,
+        peer_addr.to_string().into_boxed_str(),
+        TCP_IP_NETWORK_TYPE,
+    )
 }
 
 /// How [`accept_with_retry`] backs off after accept failures that aren't
 /// per-connection.
-struct AcceptRetryPolicy {
+pub(crate) struct AcceptRetryPolicy {
     /// Delay after the first such failure.
     initial_backoff: Duration,
     /// Upper bound on the delay between retries.
@@ -243,7 +350,7 @@ struct AcceptRetryPolicy {
 }
 
 /// Policy used by the tokio TCP and Unix listeners.
-const TOKIO_ACCEPT_RETRY_POLICY: AcceptRetryPolicy = AcceptRetryPolicy {
+pub(crate) const TOKIO_ACCEPT_RETRY_POLICY: AcceptRetryPolicy = AcceptRetryPolicy {
     initial_backoff: Duration::from_millis(5),
     max_backoff: Duration::from_secs(1),
 };
@@ -269,7 +376,7 @@ fn is_connection_error(err: &io::Error) -> bool {
 // TODO: Every accept error is retried, because there's no simple cross-platform way
 // to tell retryable errors from permanent ones. Following other Rust servers is our
 // best guess for now.
-async fn accept_with_retry<T, F, Fut>(policy: &AcceptRetryPolicy, mut accept: F) -> T
+pub(crate) async fn accept_with_retry<T, F, Fut>(policy: &AcceptRetryPolicy, mut accept: F) -> T
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = io::Result<T>>,
@@ -286,33 +393,30 @@ where
             backoff = policy.initial_backoff;
             continue;
         }
-        #[allow(clippy::disallowed_methods)] // This is Tokio's runtime implementation.
         sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(policy.max_backoff);
     }
 }
 
-/// Wraps `tokio::net::TcpListener` as an [`EndpointListener`](super::EndpointListener).
+/// Wraps `tokio::net::TcpListener` as an [`EndpointListener`](EndpointListener).
 struct TokioTcpListener {
     listener: tokio::net::TcpListener,
+    /// Determined when binding, so that binding fails if it can't be read.
+    local_addr: TcpAddress,
+    /// The runtime the listener was bound in, which `accept` runs within.
+    handle: Handle,
 }
 
-#[crate::async_trait]
-impl super::EndpointListener for TokioTcpListener {
-    async fn accept(&self) -> Result<Box<dyn super::GrpcEndpoint>, String> {
-        let (stream, peer_addr) =
-            accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || self.listener.accept()).await;
-        Ok(Box::new(StreamEndpoint::new_from_accepted_tcp(
-            stream, peer_addr,
-        )))
+#[grpc::async_trait]
+impl EndpointListener for TokioTcpListener {
+    async fn accept(&self) -> Result<Box<dyn GrpcEndpoint>, String> {
+        let accept = accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || self.listener.accept());
+        let (stream, peer_addr) = InRuntime::new(self.handle.clone(), accept).await;
+        Ok(Box::new(accepted_tcp_endpoint(stream, peer_addr)))
     }
 
-    fn local_addr(&self) -> Box<dyn ListenerAddress> {
-        // TODO: Should the API return result or a FailingAddress type?
-        match self.listener.local_addr().map_err(|e| e.to_string()) {
-            Ok(addr) => Box::new(TcpAddress(addr)),
-            Err(err) => Box::new(FailingSocketAddress::new("tcp", err)),
-        }
+    fn local_addr(&self) -> &dyn ListenerAddress {
+        &self.local_addr
     }
 }
 
@@ -322,7 +426,12 @@ mod tests {
     use std::future::Ready;
     use std::future::ready;
     use std::io;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
     use std::time::Duration;
+
+    use grpc::__unstable::rt::TcpOptions;
+    use tokio::runtime::Handle;
 
     use super::AcceptRetryPolicy;
     use super::DnsResolver;
@@ -352,7 +461,7 @@ mod tests {
     async fn run_script(script: Vec<io::Result<u32>>) -> (u32, usize, Duration) {
         let mut script = VecDeque::from(script);
         let mut calls = 0;
-        let runtime = TokioRuntime::default();
+        let runtime = TokioRuntime::new(Handle::current());
         let start = runtime.now();
         let result = accept_with_retry(&TEST_POLICY, || -> Ready<io::Result<u32>> {
             calls += 1;
@@ -419,7 +528,7 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_hostname() {
-        let runtime = TokioRuntime::default();
+        let runtime = TokioRuntime::new(Handle::current());
 
         let dns = runtime
             .get_dns_resolver(ResolverOptions::default())
@@ -441,16 +550,14 @@ mod tests {
 
     #[tokio::test]
     async fn default_resolver_custom_authority() {
-        let opts = ResolverOptions {
-            server_addr: Some("8.8.8.8:53".parse().unwrap()),
-        };
+        let opts = ResolverOptions::default().with_server_addr(Some("8.8.8.8:53".parse().unwrap()));
         let default_resolver = TokioDefaultDnsResolver::new(opts);
         assert!(default_resolver.is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn now_reflects_paused_clock() {
-        let runtime = TokioRuntime::default();
+        let runtime = TokioRuntime::new(Handle::current());
         let start = runtime.now();
 
         tokio::time::advance(Duration::from_secs(3600)).await;
@@ -458,5 +565,64 @@ mod tests {
 
         runtime.sleep(Duration::from_secs(60)).await;
         assert_eq!(runtime.now() - start, Duration::from_secs(3660));
+    }
+
+    /// Builds a multi-threaded Tokio runtime. Tests that use it run outside
+    /// any Tokio runtime context themselves, as a non-Tokio caller would.
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn spawn_from_outside_runtime() {
+        let rt = multi_thread_runtime();
+        let runtime = TokioRuntime::new(rt.handle().clone());
+        assert!(Handle::try_current().is_err());
+
+        let (tx, rx) = mpsc::channel();
+        runtime.spawn(Box::pin(async move {
+            tx.send(()).unwrap();
+        }));
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("spawned task did not run");
+    }
+
+    #[test]
+    fn sleep_created_and_polled_outside_runtime() {
+        let rt = multi_thread_runtime();
+        let runtime = TokioRuntime::new(rt.handle().clone());
+
+        // Both creating and polling the timer happen outside any Tokio
+        // runtime context; the timer is driven by `rt`.
+        let sleep = runtime.sleep(Duration::from_millis(10));
+        futures_executor::block_on(sleep);
+    }
+
+    #[test]
+    fn tcp_stream_polled_outside_runtime() {
+        let rt = multi_thread_runtime();
+        let runtime = TokioRuntime::new(rt.handle().clone());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let endpoint =
+            futures_executor::block_on(runtime.tcp_stream(addr, TcpOptions::default())).unwrap();
+        assert_eq!(endpoint.get_peer_address(), addr.to_string());
+    }
+
+    #[test]
+    fn dns_lookup_polled_outside_runtime() {
+        let rt = multi_thread_runtime();
+        let runtime = TokioRuntime::new(rt.handle().clone());
+
+        let dns = runtime
+            .get_dns_resolver(ResolverOptions::default())
+            .unwrap();
+        let ips = futures_executor::block_on(dns.lookup_host_name("localhost")).unwrap();
+        assert!(!ips.is_empty());
     }
 }

@@ -37,7 +37,7 @@ use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use xds_client::Error;
 
 /// Validated `envoy.type.matcher.v3.StringMatcher`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StringMatcher {
     Exact { value: String, ignore_case: bool },
     Prefix { value: String, ignore_case: bool },

@@ -32,11 +32,11 @@ use grpc::__unstable::UnstableToken;
 use grpc::__unstable::credentials::server::HandshakeOutput;
 use grpc::__unstable::rt::BoxEndpoint;
 use grpc::__unstable::rt::EndpointIoStream;
-use grpc::__unstable::rt::GrpcRuntime;
 use grpc::credentials::ProtocolInfo;
 use grpc::credentials::SecurityInfo;
 use grpc::credentials::SecurityLevel;
 use grpc::credentials::ServerCredentials;
+use grpc::rt::GrpcRuntime;
 use rustls::crypto::CryptoProvider;
 use rustls::server::ClientHello;
 use rustls::server::ProducesTickets;
@@ -357,8 +357,8 @@ impl ServerCredentials for RustlsServerCredentials {
             return Err("Client ignored ALPN requirements".into());
         }
 
-        let auth_info =
-            SecurityInfo::new("tls").with_security_level(SecurityLevel::PrivacyAndIntegrity);
+        let auth_info = SecurityInfo::new("tls")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "https");
         let endpoint = tls_endpoint(tls_stream);
         Ok(HandshakeOutput {
             endpoint: Box::new(endpoint),

@@ -27,6 +27,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use grpc::client::Channel;
 use grpc::client::interceptor::InvokeExt as _;
 use grpc::credentials::LocalChannelCredentials;
 use grpc_rustls::RootCertificates;
@@ -175,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Codec::Protobuf => {
             let target = format!("dns:///{host_port}");
             let channel = if matches.use_tls {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
                 let creds = if use_test_ca {
                     let root_certs = RootCertificates::from_pem(std::fs::read_to_string(ca_file)?);
@@ -186,7 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     RustlsChannelCredentials::new(GrpcClientTlsConfig::new())?
                 };
-                let mut builder = grpc::client::Channel::builder(&target, Arc::new(creds));
+                let mut builder = Channel::builder(&target, Arc::new(creds), grpc_tokio::runtime());
                 let authority = matches
                     .server_host_override
                     .as_deref()
@@ -196,9 +197,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 builder.build()
             } else {
-                let mut builder = grpc::client::Channel::builder(
+                let mut builder = Channel::builder(
                     &target,
                     Arc::new(LocalChannelCredentials::new()),
+                    grpc_tokio::runtime(),
                 );
                 if let Some(authority) = &matches.server_host_override {
                     builder = builder.authority(authority);

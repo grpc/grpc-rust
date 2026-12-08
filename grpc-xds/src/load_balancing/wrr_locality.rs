@@ -54,8 +54,8 @@ use grpc::__unstable::client::load_balancing::child_manager::Child;
 use grpc::__unstable::client::load_balancing::registry::GLOBAL_LB_REGISTRY;
 use grpc::__unstable::client::name_resolution::Endpoint;
 use grpc::__unstable::client::name_resolution::ResolverUpdate;
-use grpc::__unstable::rt::GrpcRuntime;
 use grpc::client::ConnectivityState;
+use grpc::rt::GrpcRuntime;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -294,8 +294,8 @@ mod tests {
     use grpc::__unstable::client::load_balancing::test_utils;
     use grpc::__unstable::client::load_balancing::test_utils::StubPolicyFuncs;
     use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
-    use grpc::__unstable::rt::default_runtime;
     use grpc::core::Address;
+    use grpc::rt::test_runtime;
 
     use super::*;
 
@@ -676,7 +676,7 @@ mod tests {
             child_policy_name,
             ..WrrLocalityBuilder.build(LbPolicyOptions {
                 work_scheduler,
-                runtime: default_runtime(),
+                runtime: test_runtime(),
             })
         })
     }

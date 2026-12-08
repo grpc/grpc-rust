@@ -35,11 +35,7 @@ use super::outlier_detection::OutlierDetectionConfig;
 use super::security::{ClusterSecurityConfig, parse_transport_socket};
 
 // Re-exported so other modules keep using the `cluster::LbPolicy` path.
-pub(crate) use super::lb_policy::{LbPolicy, RingHashSettings};
-
-/// Gate for accepting RING_HASH clusters. Flip to `true` once ring-hash is wired
-/// into the client; until then such clusters are NACKed.
-const RING_HASH_ENABLED: bool = false;
+pub(crate) use super::lb_policy::{LbPolicy, LeastRequestSettings, RingHashSettings};
 
 /// Validated Cluster resource.
 #[derive(Debug, Clone)]
@@ -86,21 +82,23 @@ impl Resource for ClusterResource {
             .map(|eds| eds.service_name)
             .filter(|s| !s.is_empty());
 
-        let lb_policy = match cluster::LbPolicy::try_from(message.lb_policy) {
-            Ok(cluster::LbPolicy::RoundRobin) => LbPolicy::RoundRobin,
-            Ok(cluster::LbPolicy::LeastRequest) => LbPolicy::LeastRequest,
-            Ok(cluster::LbPolicy::RingHash) => {
-                let settings = RingHashSettings::validate(message.lb_config)?;
-                if !RING_HASH_ENABLED {
-                    return Err(Error::Validation("RING_HASH is not yet supported".into()));
+        let lb_policy = if let Some(policy) = message.load_balancing_policy {
+            LbPolicy::from_extensions(policy)?
+        } else {
+            match cluster::LbPolicy::try_from(message.lb_policy) {
+                Ok(cluster::LbPolicy::RoundRobin) => LbPolicy::RoundRobin,
+                Ok(cluster::LbPolicy::LeastRequest) => {
+                    LbPolicy::LeastRequest(LeastRequestSettings::validate(message.lb_config)?)
                 }
-                LbPolicy::RingHash(settings)
-            }
-            _ => {
-                return Err(Error::Validation(format!(
-                    "unsupported load balancing policy: {}",
-                    message.lb_policy
-                )));
+                Ok(cluster::LbPolicy::RingHash) => {
+                    LbPolicy::RingHash(RingHashSettings::validate(message.lb_config)?)
+                }
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "unsupported load balancing policy: {}",
+                        message.lb_policy
+                    )));
+                }
             }
         };
 
@@ -239,7 +237,41 @@ mod tests {
             ..Default::default()
         };
         let validated = ClusterResource::validate(cluster).unwrap();
-        assert_eq!(validated.lb_policy, LbPolicy::LeastRequest);
+        assert_eq!(
+            validated.lb_policy,
+            LbPolicy::LeastRequest(LeastRequestSettings::default())
+        );
+    }
+
+    #[test]
+    fn test_least_request_choice_count() {
+        use envoy_types::pb::google::protobuf::UInt32Value;
+
+        // Detailed config validation is covered in `lb_policy`.
+        let least_request = |choice_count| Cluster {
+            name: "lr-cluster".to_string(),
+            lb_policy: cluster::LbPolicy::LeastRequest as i32,
+            lb_config: Some(cluster::LbConfig::LeastRequestLbConfig(
+                cluster::LeastRequestLbConfig {
+                    choice_count: Some(UInt32Value {
+                        value: choice_count,
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+
+        let LbPolicy::LeastRequest(settings) = ClusterResource::validate(least_request(5))
+            .unwrap()
+            .lb_policy
+        else {
+            panic!("expected a least-request policy");
+        };
+        assert_eq!(settings.choice_count(), 5);
+
+        let err = ClusterResource::validate(least_request(1)).unwrap_err();
+        assert!(err.to_string().contains("choice_count"));
     }
 
     #[test]
@@ -273,6 +305,48 @@ mod tests {
     }
 
     #[test]
+    fn a52_overrides_unsupported_or_invalid_legacy_policy() {
+        use crate::testutil::load_balancing_policy;
+        use envoy_types::pb::envoy::extensions::load_balancing_policies::round_robin::v3::RoundRobin;
+        use envoy_types::pb::google::protobuf::UInt32Value;
+        use envoy_types::util::pack_any;
+
+        for policy in [cluster::LbPolicy::Maglev, cluster::LbPolicy::LeastRequest] {
+            let legacy = Cluster {
+                lb_policy: policy as i32,
+                lb_config: Some(cluster::LbConfig::LeastRequestLbConfig(
+                    cluster::LeastRequestLbConfig {
+                        choice_count: Some(UInt32Value { value: 1 }),
+                        ..Default::default()
+                    },
+                )),
+                ..make_cluster("c")
+            };
+            assert!(matches!(
+                ClusterResource::validate(legacy.clone()),
+                Err(Error::Validation(_))
+            ));
+            let validated = ClusterResource::validate(Cluster {
+                load_balancing_policy: Some(load_balancing_policy([pack_any(
+                    RoundRobin::default(),
+                )])),
+                ..legacy
+            })
+            .unwrap();
+            assert_eq!(validated.lb_policy, LbPolicy::RoundRobin);
+        }
+
+        let empty = Cluster {
+            load_balancing_policy: Some(Default::default()),
+            ..make_cluster("c")
+        };
+        assert!(matches!(
+            ClusterResource::validate(empty),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    #[test]
     fn test_unsupported_lb_policy_is_rejected() {
         // A policy we don't support (e.g. MAGLEV) is still NACKed.
         let cluster = Cluster {
@@ -288,22 +362,17 @@ mod tests {
     }
 
     #[test]
-    fn test_ring_hash_lb_policy_nacked_while_disabled() {
-        // Valid ring-hash config is still rejected until RING_HASH_ENABLED is
-        // flipped. Detailed config validation is covered in `lb_policy`.
+    fn test_ring_hash_lb_policy() {
         let cluster = Cluster {
             name: "rh-cluster".to_string(),
             lb_policy: cluster::LbPolicy::RingHash as i32,
             ..Default::default()
         };
-        let result = ClusterResource::validate(cluster);
-        if RING_HASH_ENABLED {
-            let validated = result.unwrap();
-            assert!(matches!(validated.lb_policy, LbPolicy::RingHash(_)));
-        } else {
-            let err = result.unwrap_err();
-            assert!(err.to_string().contains("RING_HASH is not yet supported"));
-        }
+        let validated = ClusterResource::validate(cluster).unwrap();
+        assert_eq!(
+            validated.lb_policy,
+            LbPolicy::RingHash(RingHashSettings::validate(None).unwrap())
+        );
     }
 
     #[test]

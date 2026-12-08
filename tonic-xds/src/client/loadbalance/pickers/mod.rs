@@ -22,6 +22,8 @@
  *
  */
 
+pub(crate) mod lb_policy;
+pub(crate) mod least_request;
 pub(crate) mod p2c;
 pub(crate) mod ring_hash;
 

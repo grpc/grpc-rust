@@ -25,7 +25,7 @@
 use crate::client::circuit_breaking::{
     CircuitBreakingMakeConnector, ClusterCircuitBreakerRegistry,
 };
-use crate::client::cluster::{ClusterChannelFactory, ClusterRef};
+use crate::client::cluster::{ClusterChannelFactory, ClusterRef, ConnectSignal};
 use crate::client::deadline::{DeadlinePolicy, set_grpc_timeout_header};
 use crate::client::endpoint::{EndpointAddress, MakeConnector};
 use crate::client::lb::{ClusterDiscovery, TowerP2cClusterChannelFactory, XdsLbService};
@@ -34,9 +34,11 @@ use crate::client::loadbalance::outcome::{
     GrpcOutcomeClassifier, HttpOutcomeClassifier, OutcomeClassifier,
 };
 use crate::client::pool::{XdsClientPool, XdsClientPoolBuilder};
+use crate::client::pre_lb::{PreLbHook, PreLbInterceptor};
 use crate::client::route::{PreRouteInterceptor, Router, XdsRoutingLayer};
+use crate::common::async_util::BoxFuture;
 use crate::xds::bootstrap::{BootstrapConfig, BootstrapError};
-use crate::xds::cache::XdsCache;
+use crate::xds::cache::{CacheWatch, XdsCache, XdsConfigResult};
 #[cfg(feature = "_tls-any")]
 use crate::xds::cert_provider::{CertProviderError, CertProviderRegistry, CertificateProvider};
 use crate::xds::cluster_discovery::{GrpcMakeConnector, XdsClusterDiscovery};
@@ -240,14 +242,18 @@ pub enum BuildError {
     /// the pool instead.
     #[error("xDS client settings must be set on the XdsClientPool, not the channel")]
     ConflictsWithXdsClientPool,
+    /// A non-gRPC channel was built with a
+    /// [pre-LB interceptor](XdsChannelBuilder::with_pre_lb_interceptor), which
+    /// only gRPC channels support.
+    #[error("a pre-LB interceptor is only supported on gRPC channels")]
+    PreLbInterceptorRequiresGrpc,
 }
 
 /// Holds owned resources whose background tasks must live as long as the channel.
 ///
-/// Stored as `Option<Arc<...>>` on [`XdsChannel`] so clones share ownership
-/// cheaply. When the last clone drops, the resource manager cascade task and
-/// ADS worker are aborted. The `XdsCache` is kept alive separately by
-/// `XdsClusterDiscovery` in the service stack.
+/// Owned by the state every [`XdsChannel`] clone shares. When the last clone
+/// drops, the resource manager cascade task (which owns the [`XdsCache`]
+/// writer) and ADS worker are aborted.
 ///
 /// A pooled client is shared with other channels and stops only once all of
 /// them have dropped it.
@@ -272,50 +278,85 @@ struct XdsRuntimeParts {
 ///
 /// It routes requests according to the xDS configuration that it fetches from the xDS management server.
 /// The routing implementation is based on the [Google gRPC xDS features](https://grpc.github.io/grpc/core/md_doc_grpc_xds_features.html).
-pub struct XdsChannel<S> {
+///
+/// A new channel resolves its xDS configuration right away, but runs a
+/// cluster's load balancer only while requests wait on it.
+/// [`connect`](Self::connect), or the first request, starts connecting ahead of
+/// traffic; [`xds_config`](Self::xds_config) shows what there is to connect to.
+///
+/// `Send + Sync + Clone`; clones are cheap and share one xDS runtime.
+pub struct XdsChannel<B, ResBody> {
+    inner: BoxCloneSyncService<Request<B>, Response<ResBody>, BoxError>,
+    shared: Arc<ChannelShared>,
+}
+
+/// State shared by every clone of an [`XdsChannel`].
+struct ChannelShared {
     config: Arc<XdsChannelConfig>,
-    inner: S,
+    connect: ConnectSignal,
+    cache: Arc<XdsCache>,
     /// Keeps background tasks alive. `None` when built from parts in tests.
-    _resources: Option<Arc<XdsChannelResources>>,
+    _resources: Option<XdsChannelResources>,
+}
+
+impl<B, ResBody> XdsChannel<B, ResBody> {
+    /// Starts connecting to the endpoints of every cluster the route
+    /// configuration references, without waiting for any connection, like
+    /// gRPC's `ClientConn.Connect`. Idempotent; the first request has the same
+    /// effect.
+    ///
+    /// Each cluster's load balancer then runs ahead of traffic, handing
+    /// endpoints to the [`MakeConnector`]'s connector as they're discovered,
+    /// including ones added later. The built-in connector's connections dial
+    /// on their first request; a custom [`MakeConnector`] can dial eagerly.
+    pub fn connect(&self) {
+        self.shared.connect.set();
+    }
+
+    /// Watches the xDS configuration the channel routes requests by: the
+    /// matched route configuration's clusters and their endpoints.
+    ///
+    /// Together with a custom [`MakeConnector`], this tells when every
+    /// endpoint has been connected after [`connect`](Self::connect).
+    pub fn xds_config(&self) -> CacheWatch<XdsConfigResult> {
+        self.shared.cache.watch()
+    }
 }
 
 #[allow(clippy::missing_fields_in_debug)]
-impl<S> Debug for XdsChannel<S> {
+impl<B, ResBody> Debug for XdsChannel<B, ResBody> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("XdsChannel")
-            .field("config", &self.config)
+            .field("config", &self.shared.config)
             .finish()
     }
 }
 
-impl<S: Clone> Clone for XdsChannel<S> {
+impl<B, ResBody> Clone for XdsChannel<B, ResBody> {
     fn clone(&self) -> Self {
         Self {
-            config: self.config.clone(),
             inner: self.inner.clone(),
-            _resources: self._resources.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
 
-impl<Req, S> Service<Req> for XdsChannel<S>
-where
-    S: Service<Req, Error = BoxError>,
-{
-    type Response = S::Response;
+impl<B, ResBody> Service<Request<B>> for XdsChannel<B, ResBody> {
+    type Response = Response<ResBody>;
     type Error = BoxError;
-    type Future = S::Future;
+    type Future = BoxFuture<Result<Response<ResBody>, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Req) -> Self::Future {
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        self.shared.connect.set();
         self.inner.call(request)
     }
 }
 
-/// A type-erased xDS channel over an arbitrary transport body pair.
+/// An [`XdsChannel`] over an arbitrary transport body pair.
 ///
 /// Generalizes [`XdsChannelGrpc`] to any request/response body: the channel is
 /// a `Service<Request<B>, Response = Response<ResBody>>`. The routing, retry,
@@ -325,8 +366,7 @@ where
 ///
 /// `Send + Sync + Clone`; cloning is cheap (the inner stack is
 /// reference-counted).
-pub type XdsTransportChannel<B, ResBody> =
-    BoxCloneSyncService<Request<B>, Response<ResBody>, BoxError>;
+pub type XdsTransportChannel<B, ResBody> = XdsChannel<B, ResBody>;
 
 /// A [`tonic::client::GrpcService`] implementation that can route and load-balance
 /// gRPC requests based on xDS configuration.
@@ -353,6 +393,7 @@ pub struct XdsChannelBuilder {
     config: Arc<XdsChannelConfig>,
     recorder: Option<Arc<dyn MetricsRecorder>>,
     pre_route: Option<Arc<dyn PreRouteInterceptor>>,
+    pre_lb: Option<Arc<dyn PreLbInterceptor>>,
     retry_classifier_factory: Option<Arc<dyn RetryClassifierFactory>>,
     lb_backend: LbBackend,
     xds_client_pool: Option<XdsClientPool>,
@@ -376,6 +417,13 @@ impl Debug for XdsChannelBuilder {
                 "pre_route",
                 &self
                     .pre_route
+                    .as_deref()
+                    .map_or("None", |i| std::any::type_name_of_val(i)),
+            )
+            .field(
+                "pre_lb",
+                &self
+                    .pre_lb
                     .as_deref()
                     .map_or("None", |i| std::any::type_name_of_val(i)),
             )
@@ -405,6 +453,7 @@ impl XdsChannelBuilder {
             config: Arc::new(config),
             recorder: None,
             pre_route: None,
+            pre_lb: None,
             retry_classifier_factory: None,
             lb_backend: LbBackend::default(),
             xds_client_pool: None,
@@ -438,6 +487,20 @@ impl XdsChannelBuilder {
     #[must_use]
     pub fn with_pre_route_interceptor(mut self, interceptor: Arc<dyn PreRouteInterceptor>) -> Self {
         self.pre_route = Some(interceptor);
+        self
+    }
+
+    /// Registers a [`PreLbInterceptor`] that runs on every attempt of a call,
+    /// after routing and the retry layer, just before the routed cluster's
+    /// load balancer.
+    ///
+    /// See [`PreLbInterceptor`] and [`PreLbAction`](crate::PreLbAction) for
+    /// lifecycle and failure semantics. Only gRPC channels support this hook;
+    /// [`build_transport_channel`](Self::build_transport_channel) fails with
+    /// [`BuildError::PreLbInterceptorRequiresGrpc`] when one is set.
+    #[must_use]
+    pub fn with_pre_lb_interceptor(mut self, interceptor: Arc<dyn PreLbInterceptor>) -> Self {
+        self.pre_lb = Some(interceptor);
         self
     }
 
@@ -605,8 +668,12 @@ impl XdsChannelBuilder {
         let xds_client = pool.get_or_create(key)?;
 
         let cache = Arc::new(XdsCache::new());
-        let resource_manager =
-            XdsResourceManager::new((*xds_client).clone(), cache.clone(), listener_name);
+        let resource_manager = XdsResourceManager::new(
+            (*xds_client).clone(),
+            cache.clone(),
+            listener_name,
+            self.authority(),
+        );
 
         Ok(XdsRuntimeParts {
             cache,
@@ -629,6 +696,8 @@ impl XdsChannelBuilder {
     /// [`RetrySharedConfig::connection_default`]). `deadline` likewise picks
     /// how much of the call deadline the transport can enforce (see
     /// [`DeadlinePolicy::grpc`] vs [`DeadlinePolicy::headers_only`]).
+    /// `pre_lb` is the pre-LB interceptor, which only the gRPC path supplies.
+    #[allow(clippy::too_many_arguments)]
     fn build_channel<MC, B, ReqBody, ResBody, F>(
         &self,
         parts: XdsRuntimeParts,
@@ -637,6 +706,7 @@ impl XdsChannelBuilder {
         fallback_retry: Arc<RetrySharedConfig>,
         deadline: DeadlinePolicy<ResBody>,
         outcome_classifier: Arc<dyn OutcomeClassifier>,
+        pre_lb: Option<Arc<dyn PreLbInterceptor<ReqBody, ResBody>>>,
     ) -> XdsTransportChannel<B, ResBody>
     where
         MC: MakeConnector,
@@ -654,7 +724,6 @@ impl XdsChannelBuilder {
         ResBody: Send + 'static,
     {
         let cluster_factory = self.lb_backend.cluster_factory::<MC, ReqBody, ResBody>(
-            parts.cache.clone(),
             make_connector,
             #[cfg(feature = "_tls-any")]
             parts.cert_provider_registry.clone(),
@@ -666,6 +735,7 @@ impl XdsChannelBuilder {
             to_endpoint_req,
             fallback_retry,
             deadline,
+            pre_lb,
         )
     }
 
@@ -679,6 +749,7 @@ impl XdsChannelBuilder {
         to_endpoint_req: F,
         fallback_retry: Arc<RetrySharedConfig>,
         deadline: DeadlinePolicy<ResBody>,
+        pre_lb: Option<Arc<dyn PreLbInterceptor<ReqBody, ResBody>>>,
     ) -> XdsTransportChannel<B, ResBody>
     where
         F: Fn(Request<SharedBody<B>>) -> Request<ReqBody> + Clone + Send + Sync + 'static,
@@ -692,11 +763,18 @@ impl XdsChannelBuilder {
             .retry_classifier_factory
             .clone()
             .unwrap_or_else(|| Arc::new(GrpcRetryClassifierFactory));
+        let connect = ConnectSignal::default();
         let router: Arc<dyn Router> = Arc::new(XdsRouter::new(
-            parts.cache.clone(),
+            &parts.cache,
             retry_factory,
             self.config.route_ready_timeout,
-            move |name| ClusterRef::from_channel(name, cluster_factory.make(name)),
+            {
+                let connect = connect.clone();
+                move |name, watches| {
+                    let channel = cluster_factory.make(name, watches, connect.clone());
+                    ClusterRef::from_channel(name, channel)
+                }
+            },
         ));
 
         // Fallback retry config for requests that carry no per-route config
@@ -707,9 +785,16 @@ impl XdsChannelBuilder {
         // configs come from RDS via the request's `RouteDecision`; see `RetryLayer`.
         let retry_layer = RetryLayer::new(fallback_retry);
 
-        let resources = Arc::new(XdsChannelResources {
+        let resources = XdsChannelResources {
             _resource_manager: parts.resource_manager,
             _xds_client: parts.xds_client,
+        };
+        let pre_lb = pre_lb.map(|interceptor| {
+            Arc::new(PreLbHook::new(
+                interceptor,
+                #[cfg(feature = "_tls-any")]
+                parts.cert_provider_registry,
+            ))
         });
 
         let routing_layer =
@@ -718,6 +803,9 @@ impl XdsChannelBuilder {
             routing_layer,
             retry_layer,
             to_endpoint_req,
+            pre_lb,
+            connect,
+            parts.cache,
             Some(resources),
         )
     }
@@ -764,11 +852,12 @@ impl XdsChannelBuilder {
             Arc::new(RetrySharedConfig::grpc_default()),
             DeadlinePolicy::grpc(),
             Arc::new(GrpcOutcomeClassifier),
+            self.pre_lb.clone(),
         )
     }
 
     /// Assembles the routing / retry / load-balancing service stack shared by
-    /// every transport, and type-erases it into an [`XdsTransportChannel`].
+    /// every transport into an [`XdsTransportChannel`].
     ///
     /// The stack is, outermost to innermost: the routing layer (stamps the
     /// matched `RouteDecision`, and bounds the whole call by the app and xDS
@@ -777,18 +866,26 @@ impl XdsChannelBuilder {
     /// route's config), a
     /// `map_request` that reconstructs the endpoint's request body from the
     /// buffered `SharedBody`, and the load balancer that dispatches to the
-    /// cluster client carried by the request's `RouteDecision`.
+    /// cluster client carried by the request's `RouteDecision`, after running
+    /// the `pre_lb` interceptor, if any.
     ///
     /// `to_endpoint_req` adapts `Request<SharedBody<B>>` to the endpoint's
     /// `Request<ReqBody>`: the built-in gRPC path rewraps into [`TonicBody`]
     /// (and advertises the remaining deadline), while transport-generic callers
     /// pass the body through unchanged (`ReqBody = SharedBody<B>`).
+    ///
+    /// `connect` must be the signal the router's cluster channels were built
+    /// with, and `cache` the one it watches.
+    #[allow(clippy::too_many_arguments)]
     fn assemble_channel_stack<B, ReqBody, ResBody, F>(
         &self,
         routing_layer: XdsRoutingLayer<ResBody>,
         retry_layer: RetryLayer,
         to_endpoint_req: F,
-        resources: Option<Arc<XdsChannelResources>>,
+        pre_lb: Option<Arc<PreLbHook<ReqBody, ResBody>>>,
+        connect: ConnectSignal,
+        cache: Arc<XdsCache>,
+        resources: Option<XdsChannelResources>,
     ) -> XdsTransportChannel<B, ResBody>
     where
         F: Fn(Request<SharedBody<B>>) -> Request<ReqBody> + Clone + Send + Sync + 'static,
@@ -798,18 +895,22 @@ impl XdsChannelBuilder {
         ReqBody: Send + 'static,
         ResBody: Send + 'static,
     {
-        let lb_service = XdsLbService::<Request<ReqBody>, Response<ResBody>>::new();
+        let lb_service = XdsLbService::new(pre_lb);
         let inner = ServiceBuilder::new()
             .layer(routing_layer)
             .layer(retry_layer)
             .map_request(to_endpoint_req)
             .service(lb_service);
 
-        BoxCloneSyncService::new(XdsChannel {
-            config: self.config.clone(),
-            inner,
-            _resources: resources,
-        })
+        XdsChannel {
+            inner: BoxCloneSyncService::new(inner),
+            shared: Arc::new(ChannelShared {
+                config: self.config.clone(),
+                connect,
+                cache,
+                _resources: resources,
+            }),
+        }
     }
 
     /// Builds an `XdsChannelGrpc`, which is a type-erased gRPC channel.
@@ -955,6 +1056,12 @@ impl XdsChannelBuilder {
     /// [`build_grpc_channel`](Self::build_grpc_channel) and
     /// [`build_grpc_channel_with_connector`](Self::build_grpc_channel_with_connector);
     /// a transport-generic channel does not limit in-flight requests.
+    ///
+    /// # Pre-LB interceptor
+    ///
+    /// A [pre-LB interceptor](Self::with_pre_lb_interceptor) is gRPC-only;
+    /// with one set, this fails with
+    /// [`BuildError::PreLbInterceptorRequiresGrpc`].
     pub fn build_transport_channel<MC, B, ResBody>(
         &self,
         make_connector: MC,
@@ -972,6 +1079,9 @@ impl XdsChannelBuilder {
         B::Error: Clone + Send + Sync,
         ResBody: Send + 'static,
     {
+        if self.pre_lb.is_some() {
+            return Err(BuildError::PreLbInterceptorRequiresGrpc);
+        }
         let parts = self.build_xds_parts()?;
         Ok(self.build_channel::<MC, B, SharedBody<B>, ResBody, _>(
             parts,
@@ -980,6 +1090,7 @@ impl XdsChannelBuilder {
             Arc::new(RetrySharedConfig::connection_default()),
             DeadlinePolicy::headers_only(),
             Arc::new(HttpOutcomeClassifier),
+            None,
         ))
     }
 
@@ -1009,14 +1120,19 @@ fn grpc_make_connector<MC>(
 #[non_exhaustive]
 pub enum LbBackend {
     /// Tower's power-of-two-choices `Balance` over already-connected endpoints.
+    ///
+    /// It picks by power-of-two-choices whatever the cluster's CDS policy.
     #[default]
     TowerP2c,
     /// This crate's own balancer, which owns the endpoint connection lifecycle
     /// and so can eject outliers and run pluggable pickers.
     ///
-    /// Still maturing: outlier detection is compiled in but left disabled, and
-    /// only the power-of-two-choices picker is selected, so the two backends
-    /// behave the same today.
+    /// Picks by the cluster's CDS `load_balancing_policy` (gRFC A52) or legacy
+    /// `lb_policy`: power-of-two-choices for
+    /// `ROUND_ROBIN`, least-request (gRFC A48) for `LEAST_REQUEST`, and
+    /// header-based ring hash (gRFC A42) for `RING_HASH`.
+    ///
+    /// Still maturing: outlier detection is compiled in but left disabled.
     XdsLb,
 }
 
@@ -1027,7 +1143,6 @@ impl LbBackend {
     /// the arm that does outlier detection.
     fn cluster_factory<MC, ReqBody, ResBody>(
         self,
-        cache: Arc<XdsCache>,
         make_connector: MC,
         #[cfg(feature = "_tls-any")] cert_registry: Arc<CertProviderRegistry>,
         outcome_classifier: Arc<dyn OutcomeClassifier>,
@@ -1047,7 +1162,6 @@ impl LbBackend {
             Self::TowerP2c => {
                 let discovery: Arc<dyn ClusterDiscovery<EndpointAddress, MC::Service>> =
                     Arc::new(XdsClusterDiscovery::new(
-                        cache,
                         make_connector,
                         #[cfg(feature = "_tls-any")]
                         cert_registry,
@@ -1055,7 +1169,6 @@ impl LbBackend {
                 Arc::new(TowerP2cClusterChannelFactory::new(discovery))
             }
             Self::XdsLb => Arc::new(XdsLbClusterChannelFactory::new(
-                cache,
                 make_connector,
                 outcome_classifier,
                 #[cfg(feature = "_tls-any")]
@@ -1094,16 +1207,14 @@ mod test_backends {
     pub(crate) const LB_BACKENDS: [LbBackend; 2] = [LbBackend::TowerP2c, LbBackend::XdsLb];
 
     impl LbBackend {
-        /// This backend's gRPC cluster-channel factory over `cache`, wired as
-        /// production wires it. Circuit-breaker counters are private to the
-        /// factory so concurrent tests cannot exhaust each other's limits.
+        /// This backend's gRPC cluster-channel factory, wired as production
+        /// wires it. Circuit-breaker counters are private to the factory so
+        /// concurrent tests cannot exhaust each other's limits.
         pub(crate) fn grpc_factory(
             self,
-            cache: Arc<XdsCache>,
             #[cfg(feature = "_tls-any")] cert_registry: Arc<CertProviderRegistry>,
         ) -> GrpcClusterChannelFactory {
             self.cluster_factory::<_, TonicBody, TonicBody>(
-                cache,
                 grpc_make_connector(
                     GrpcMakeConnector::new(),
                     ClusterCircuitBreakerRegistry::new_for_test(),
@@ -1131,7 +1242,9 @@ mod tests {
     use crate::XdsUri;
     use crate::client::channel::XdsChannelGrpc;
     use crate::client::channel::{GrpcClusterChannelFactory, LB_BACKENDS, LbBackend};
-    use crate::client::cluster::{ClusterChannel, ClusterChannelFactory, ClusterRef};
+    use crate::client::cluster::{
+        ClusterChannel, ClusterChannelFactory, ClusterRef, ConnectSignal,
+    };
     use crate::client::deadline::DeadlinePolicy;
     use crate::client::endpoint::EndpointAddress;
     use crate::client::endpoint::EndpointChannel;
@@ -1151,7 +1264,9 @@ mod tests {
     use crate::testutil::grpc::GreeterClient;
     use crate::testutil::grpc::HelloRequest;
     use crate::testutil::grpc::TestServer;
-    use crate::xds::cache::XdsCache;
+    use crate::xds::cache::{
+        ClusterError, ClusterSnapshot, ClusterWatches, XdsCache, XdsConfig, XdsConfigError,
+    };
     use crate::xds::resource::EndpointsResource;
     use crate::xds::resource::circuit_breaking::CircuitBreakingConfig;
     use crate::xds::resource::route_config::RouteConfigResource;
@@ -1177,20 +1292,31 @@ mod tests {
         ) -> XdsChannelGrpc {
             let factory: GrpcClusterChannelFactory =
                 Arc::new(TowerP2cClusterChannelFactory::new(discovery));
+            let connect = ConnectSignal::default();
+            let router = LazyClusters::wrap(router, {
+                let connect = connect.clone();
+                move |name| {
+                    let watches = ClusterWatches::closed();
+                    ClusterRef::from_channel(name, factory.make(name, watches, connect.clone()))
+                }
+            });
             self.build_grpc_channel_from_router(
-                LazyClusters::wrap(router, move |name| {
-                    ClusterRef::from_channel(name, factory.make(name))
-                }),
+                router,
+                connect,
+                Arc::new(XdsCache::new()),
                 retry,
                 interceptor,
             )
         }
 
         /// Builds an `XdsChannelGrpc` that sends each request to the cluster
-        /// client its `router` attaches to the routing decision.
+        /// client its `router` attaches to the routing decision. `connect` and
+        /// `cache` are the ones `router` was built with.
         pub(crate) fn build_grpc_channel_from_router(
             &self,
             router: Arc<dyn Router>,
+            connect: ConnectSignal,
+            cache: Arc<XdsCache>,
             retry: Arc<RetrySharedConfig>,
             interceptor: Option<Arc<dyn PreRouteInterceptor>>,
         ) -> XdsChannelGrpc {
@@ -1209,6 +1335,9 @@ mod tests {
                 routing_layer,
                 retry_layer,
                 super::grpc_endpoint_request,
+                None,
+                connect,
+                cache,
                 None,
             )
         }
@@ -1255,19 +1384,15 @@ mod tests {
                 let cluster = clusters
                     .entry(decision.cluster.clone())
                     .or_insert_with_key(|name| (self.provision)(name));
-                decision.cluster_ref = Some(cluster.clone());
+                decision.cluster_ref = Some(Ok(cluster.clone()));
             }
             Ok(decision)
         }
     }
 
-    /// Builds the cluster-channel factory for `backend`, reading from `cache`.
-    fn grpc_cluster_factory(
-        cache: &Arc<XdsCache>,
-        backend: LbBackend,
-    ) -> GrpcClusterChannelFactory {
+    /// Builds the cluster-channel factory for `backend`.
+    fn grpc_cluster_factory(backend: LbBackend) -> GrpcClusterChannelFactory {
         backend.grpc_factory(
-            cache.clone(),
             #[cfg(feature = "_tls-any")]
             LbBackend::empty_cert_registry(),
         )
@@ -1330,6 +1455,7 @@ mod tests {
                 retry_config: None,
                 max_stream_duration: None,
                 cluster_ref: None,
+                cluster_cds: None,
             })
         }
     }
@@ -1338,6 +1464,7 @@ mod tests {
         fn discover_cluster(
             &self,
             _cluster_name: &str,
+            _watches: ClusterWatches,
         ) -> BoxDiscover<EndpointAddress, EndpointChannel<Channel>> {
             let endpoints = self.endpoints.clone();
             let (tx, rx) = mpsc::channel(16);
@@ -1537,6 +1664,7 @@ mod tests {
                 name: "default".to_string(),
                 domains: vec!["*".to_string()],
                 routes: vec![RouteConfig {
+                    hash_policies: vec![],
                     match_criteria: RouteConfigMatch {
                         path_specifier: PathSpecifierConfig::Prefix(String::new()),
                         headers: vec![],
@@ -1574,10 +1702,32 @@ mod tests {
         })
     }
 
+    /// Publishes a single-cluster `XdsConfig` snapshot routing all traffic to
+    /// `cluster_name`.
+    fn publish_single_cluster_config(
+        cache: &XdsCache,
+        cluster_name: &str,
+        cluster: Arc<crate::xds::resource::ClusterResource>,
+        endpoints: Arc<EndpointsResource>,
+    ) {
+        cache.publish(Arc::new(XdsConfig {
+            route_config: make_test_route_config(cluster_name),
+            virtual_host_index: 0,
+            clusters: HashMap::from([(
+                cluster_name.to_string(),
+                Ok(ClusterSnapshot {
+                    cluster,
+                    endpoints: Some(endpoints),
+                    resolution_note: None,
+                }),
+            )]),
+        }));
+    }
+
     /// Builds an XdsChannelGrpc using a real XdsRouter over the given cache,
     /// load-balanced by `backend`.
     fn build_xds_channel_from_cache(cache: &Arc<XdsCache>, backend: LbBackend) -> XdsChannelGrpc {
-        build_xds_channel_from_factory(cache, grpc_cluster_factory(cache, backend))
+        build_xds_channel_from_factory(cache, grpc_cluster_factory(backend))
     }
 
     /// Builds an XdsChannelGrpc using a real XdsRouter over the given cache,
@@ -1589,14 +1739,22 @@ mod tests {
         use crate::client::retry::GrpcRetryClassifierFactory;
         use crate::xds::routing::{DEFAULT_READY_TIMEOUT, XdsRouter};
 
+        let connect = ConnectSignal::default();
         let router = XdsRouter::new(
-            cache.clone(),
+            cache,
             Arc::new(GrpcRetryClassifierFactory),
             Some(DEFAULT_READY_TIMEOUT),
-            move |name| ClusterRef::from_channel(name, factory.make(name)),
+            {
+                let connect = connect.clone();
+                move |name, watches| {
+                    ClusterRef::from_channel(name, factory.make(name, watches, connect.clone()))
+                }
+            },
         );
         XdsChannelBuilder::new(test_config()).build_grpc_channel_from_router(
             Arc::new(router),
+            connect,
+            Arc::clone(cache),
             Arc::new(RetrySharedConfig::grpc_default()),
             None,
         )
@@ -1619,9 +1777,12 @@ mod tests {
         let (_, servers) = setup_grpc_servers(num_servers).await;
 
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(cluster_name, make_test_cluster(cluster_name));
-        cache.update_endpoints(cluster_name, make_test_endpoints(cluster_name, &servers));
+        publish_single_cluster_config(
+            &cache,
+            cluster_name,
+            make_test_cluster(cluster_name),
+            make_test_endpoints(cluster_name, &servers),
+        );
 
         let channel = build_xds_channel_from_cache(&cache, backend);
         let client = GreeterClient::new(channel);
@@ -1660,11 +1821,12 @@ mod tests {
         let (_, servers) = setup_grpc_servers(2).await;
 
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(cluster_name, make_test_cluster(cluster_name));
+        let cluster = make_test_cluster(cluster_name);
         // Start with only the first server.
-        cache.update_endpoints(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
+            cluster.clone(),
             make_test_endpoints(cluster_name, &servers[..1]),
         );
 
@@ -1682,7 +1844,12 @@ mod tests {
         );
 
         // Add second server.
-        cache.update_endpoints(cluster_name, make_test_endpoints(cluster_name, &servers));
+        publish_single_cluster_config(
+            &cache,
+            cluster_name,
+            cluster,
+            make_test_endpoints(cluster_name, &servers),
+        );
         // Give the endpoint diff loop time to process the update.
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
@@ -1728,28 +1895,244 @@ mod tests {
     }
 
     async fn releases_cache_on_drop(backend: LbBackend) {
+        use crate::client::endpoint::{ClusterConfig, Connector, MakeConnector, XdsEndpoint};
+
+        /// Wraps the production gRPC connector factory with a shared token so
+        /// tests can observe when the router and all per-cluster CDS/EDS/LB
+        /// background tasks have released their connector state.
+        struct TrackedMakeConnector<MC>(MC, Arc<()>);
+        struct TrackedConnector<S>(
+            Arc<dyn Connector<Service = S> + Send + Sync>,
+            #[allow(dead_code)] Arc<()>,
+        );
+
+        impl<S> Connector for TrackedConnector<S> {
+            type Service = S;
+            fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
+                self.0.connect(endpoint)
+            }
+        }
+
+        impl<MC: MakeConnector> MakeConnector for TrackedMakeConnector<MC> {
+            type Service = MC::Service;
+            fn make_connector(
+                &self,
+                cluster: ClusterConfig<'_>,
+            ) -> Result<Arc<dyn Connector<Service = Self::Service> + Send + Sync>, BoxError>
+            {
+                Ok(Arc::new(TrackedConnector(
+                    self.0.make_connector(cluster)?,
+                    self.1.clone(),
+                )))
+            }
+        }
+
         let cluster_name = "test-cluster";
         let (_, servers) = setup_grpc_servers(1).await;
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(cluster_name, make_test_cluster(cluster_name));
-        cache.update_endpoints(cluster_name, make_test_endpoints(cluster_name, &servers));
+        publish_single_cluster_config(
+            &cache,
+            cluster_name,
+            make_test_cluster(cluster_name),
+            make_test_endpoints(cluster_name, &servers),
+        );
 
-        let channel = build_xds_channel_from_cache(&cache, backend);
+        let token = Arc::new(());
+        let weak_token = Arc::downgrade(&token);
+        let factory = backend.cluster_factory::<_, TonicBody, TonicBody>(
+            TrackedMakeConnector(
+                super::grpc_make_connector(
+                    crate::GrpcMakeConnector::new(),
+                    super::ClusterCircuitBreakerRegistry::new_for_test(),
+                ),
+                token,
+            ),
+            #[cfg(feature = "_tls-any")]
+            LbBackend::empty_cert_registry(),
+            Arc::new(super::GrpcOutcomeClassifier),
+        );
+
+        let channel = build_xds_channel_from_factory(&cache, factory);
         let (successful, error_types, _) =
             send_grpc_requests(GreeterClient::new(channel.clone()), 5).await;
         assert_eq!(successful, 5, "{backend:?}: {error_types:?}");
+        assert!(weak_token.strong_count() > 0);
 
-        let weak_cache = Arc::downgrade(&cache);
-        drop(cache);
+        // Dropping the channel while `cache` stays alive must stop the router
+        // watch task and every per-cluster CDS/EDS/LB background task.
         drop(channel);
-        let released = tokio::time::timeout(tokio::time::Duration::from_secs(1), async {
-            while weak_cache.strong_count() > 0 {
+        let tasks_stopped = tokio::time::timeout(tokio::time::Duration::from_secs(1), async {
+            while weak_token.strong_count() > 0 {
                 tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
             }
         })
         .await;
-        assert!(released.is_ok(), "{backend:?}: cache outlived the channel");
+        assert!(
+            tasks_stopped.is_ok(),
+            "{backend:?}: router or cluster tasks outlived the channel",
+        );
+
+        let weak_cache = Arc::downgrade(&cache);
+        drop(cache);
+        assert_eq!(
+            weak_cache.strong_count(),
+            0,
+            "{backend:?}: cache retained outside XdsResourceManager",
+        );
+
+        shutdown(servers).await;
+    }
+
+    /// Once activated by `connect()` or a first request, a channel's balancers
+    /// connect every endpoint its config view lists, including ones published
+    /// later or for a cluster recovering from an EDS failure, without waiting
+    /// for traffic.
+    #[tokio::test]
+    async fn test_xds_channel_connects_ahead_of_traffic() {
+        for by_request in [false, true] {
+            connects_ahead_of_traffic(by_request).await;
+        }
+    }
+
+    async fn connects_ahead_of_traffic(by_request: bool) {
+        use crate::client::endpoint::{ClusterConfig, Connector, MakeConnector, XdsEndpoint};
+        use crate::xds::cache::{CacheWatch, XdsConfigResult};
+        use std::collections::HashSet;
+
+        type Connects = mpsc::UnboundedSender<EndpointAddress>;
+
+        /// Reports every endpoint its connectors are asked to connect.
+        struct RecordingMakeConnector<MC>(MC, Connects);
+        struct RecordingConnector<S>(Arc<dyn Connector<Service = S> + Send + Sync>, Connects);
+
+        impl<S> Connector for RecordingConnector<S> {
+            type Service = S;
+            fn connect(&self, endpoint: &XdsEndpoint) -> BoxFuture<Self::Service> {
+                let _ = self.1.send(endpoint.address().clone());
+                self.0.connect(endpoint)
+            }
+        }
+
+        impl<MC: MakeConnector> MakeConnector for RecordingMakeConnector<MC> {
+            type Service = MC::Service;
+            fn make_connector(
+                &self,
+                cluster: ClusterConfig<'_>,
+            ) -> Result<Arc<dyn Connector<Service = Self::Service> + Send + Sync>, BoxError>
+            {
+                let connector = self.0.make_connector(cluster)?;
+                Ok(Arc::new(RecordingConnector(connector, self.1.clone())))
+            }
+        }
+
+        /// The endpoints the next config lists for the channel's one cluster.
+        async fn listed(view: &mut CacheWatch<XdsConfigResult>) -> HashSet<EndpointAddress> {
+            let config = view.next().await.unwrap().unwrap();
+            let (_, cluster) = config.clusters().next().unwrap();
+            let endpoints = cluster.unwrap().endpoints().unwrap();
+            endpoints.map(|ep| ep.address().clone()).collect()
+        }
+
+        let cluster_name = "test-cluster";
+        let (_, servers) = setup_grpc_servers(3).await;
+        let cache = Arc::new(XdsCache::new());
+        let publish = |servers: &[TestServer]| {
+            publish_single_cluster_config(
+                &cache,
+                cluster_name,
+                make_test_cluster(cluster_name),
+                make_test_endpoints(cluster_name, servers),
+            )
+        };
+        publish(&servers[..2]);
+
+        // XdsLb connects only while polled; TowerP2c's discovery connects
+        // eagerly either way.
+        let (connects_tx, mut connects) = mpsc::unbounded_channel();
+        let factory = LbBackend::XdsLb.cluster_factory::<_, TonicBody, TonicBody>(
+            RecordingMakeConnector(
+                super::grpc_make_connector(
+                    crate::GrpcMakeConnector::new(),
+                    super::ClusterCircuitBreakerRegistry::new_for_test(),
+                ),
+                connects_tx,
+            ),
+            #[cfg(feature = "_tls-any")]
+            LbBackend::empty_cert_registry(),
+            Arc::new(super::GrpcOutcomeClassifier),
+        );
+        let channel = build_xds_channel_from_factory(&cache, factory);
+        let mut view = channel.xds_config();
+        let initial = listed(&mut view).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        assert!(
+            connects.is_empty(),
+            "by_request={by_request}: connected idle"
+        );
+
+        let mut connected = HashSet::new();
+        let mut expect_connected =
+            async |connected: &mut HashSet<EndpointAddress>,
+                   expected: &HashSet<EndpointAddress>| {
+                let all = async {
+                    while connected != expected {
+                        connected.insert(connects.recv().await.unwrap());
+                    }
+                };
+                let waited = tokio::time::timeout(tokio::time::Duration::from_secs(5), all).await;
+                assert!(
+                    waited.is_ok(),
+                    "by_request={by_request}: connected {connected:?}"
+                );
+            };
+        if by_request {
+            let client = GreeterClient::new(channel.clone());
+            let (successful, error_types, _) = send_grpc_requests(client, 1).await;
+            assert_eq!(successful, 1, "{error_types:?}");
+        } else {
+            channel.connect();
+        }
+        expect_connected(&mut connected, &initial).await;
+
+        publish(&servers);
+        let all = listed(&mut view).await;
+        assert_eq!(all.len(), 3);
+        expect_connected(&mut connected, &all).await;
+
+        // An EDS failure drops the cluster's balancer, so RPCs fail with the
+        // note. Once EDS recovers, the new balancer connects every endpoint
+        // again.
+        cache.publish(Arc::new(XdsConfig {
+            route_config: make_test_route_config(cluster_name),
+            virtual_host_index: 0,
+            clusters: HashMap::from([(
+                cluster_name.to_string(),
+                Ok(ClusterSnapshot {
+                    cluster: make_test_cluster(cluster_name),
+                    endpoints: None,
+                    resolution_note: Some("EDS resource 'test-cluster': does not exist".into()),
+                }),
+            )]),
+        }));
+        let config = view.next().await.unwrap().unwrap();
+        let (_, cluster) = config.clusters().next().unwrap();
+        assert!(cluster.unwrap().endpoints().is_none());
+        let mut client = GreeterClient::new(channel.clone());
+        let failed = async {
+            loop {
+                if let Err(status) = client.say_hello(HelloRequest::default()).await {
+                    break status;
+                }
+            }
+        };
+        let status = tokio::time::timeout(tokio::time::Duration::from_secs(5), failed)
+            .await
+            .expect("RPCs fail once the cluster has no endpoints");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.message().contains("EDS resource 'test-cluster'"));
+        publish(&servers);
+        assert_eq!(listed(&mut view).await, all);
+        expect_connected(&mut HashSet::new(), &all).await;
 
         shutdown(servers).await;
     }
@@ -1774,10 +2157,10 @@ mod tests {
         let (_, servers) = setup_grpc_servers(2).await;
 
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(cluster_name, make_test_cluster(cluster_name));
-        cache.update_endpoints(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
+            make_test_cluster(cluster_name),
             make_test_endpoints(cluster_name, &servers[..1]),
         );
         let channel = build_xds_channel_from_cache(&cache, backend);
@@ -1791,21 +2174,21 @@ mod tests {
             "{backend:?}"
         );
 
-        // The cluster leaves the route config, and the resource manager drops
-        // its resources. It then rejoins, served by the other server.
-        cache.update_route_config(make_test_route_config("other-cluster"));
+        // The cluster leaves the route config and then rejoins with complete
+        // resources pointing at the second server.
+        publish_single_cluster_config(
+            &cache,
+            "other-cluster",
+            make_test_cluster("other-cluster"),
+            make_test_endpoints("other-cluster", &[]),
+        );
         if !coalesced {
             settle().await;
         }
-        cache.remove_cluster(cluster_name);
-        cache.remove_endpoints(cluster_name);
-        if !coalesced {
-            settle().await;
-        }
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(cluster_name, make_test_cluster(cluster_name));
-        cache.update_endpoints(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
+            make_test_cluster(cluster_name),
             make_test_endpoints(cluster_name, &servers[1..]),
         );
         settle().await;
@@ -1837,13 +2220,15 @@ mod tests {
         fn make(
             &self,
             cluster_name: &str,
+            _watches: ClusterWatches,
+            connect: ConnectSignal,
         ) -> ClusterChannel<http::Request<TonicBody>, http::Response<TonicBody>> {
             let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
             let _ = self.built.send((cluster_name.to_string(), dropped_rx));
             let name = cluster_name.to_string();
             let called = self.called.clone();
             let released = self.released.clone();
-            ClusterChannel::from_service(tower::service_fn(
+            let svc = tower::service_fn(
                 move |_| -> BoxFuture<Result<http::Response<TonicBody>, BoxError>> {
                     // Owned by the service, so it closes once the channel is gone.
                     let _ = &dropped_tx;
@@ -1854,7 +2239,8 @@ mod tests {
                         Err("released".into())
                     })
                 },
-            ))
+            );
+            ClusterChannel::from_service(svc, connect)
         }
     }
 
@@ -1868,7 +2254,7 @@ mod tests {
         let (called_tx, mut called) = mpsc::unbounded_channel();
         let (release, released) = watch::channel(false);
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config("cluster-a"));
+        cache.publish_route_config_for_test(make_test_route_config("cluster-a"));
         let factory = HeldClusters {
             built: built_tx,
             called: called_tx,
@@ -1887,7 +2273,7 @@ mod tests {
 
         // The cluster leaves the route config while the RPC is in flight, which
         // keeps the client alive.
-        cache.update_route_config(make_test_route_config("cluster-b"));
+        cache.publish_route_config_for_test(make_test_route_config("cluster-b"));
         let (name, mut b_dropped) = built.recv().await.unwrap();
         assert_eq!(name, "cluster-b");
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -1916,8 +2302,8 @@ mod tests {
         let cluster_name = "test-cluster";
         let (_, servers) = setup_grpc_servers(1).await;
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
             make_test_cluster_with_circuit_breaking(
                 cluster_name,
@@ -1925,8 +2311,8 @@ mod tests {
                     max_requests: Some(0),
                 },
             ),
+            make_test_endpoints(cluster_name, &servers),
         );
-        cache.update_endpoints(cluster_name, make_test_endpoints(cluster_name, &servers));
 
         let error = GreeterClient::new(build_xds_channel_from_cache(&cache, backend))
             .say_hello(HelloRequest {
@@ -1939,8 +2325,8 @@ mod tests {
         shutdown(servers).await;
     }
 
-    /// Endpoints are only connected once CDS arrives, so the first request
-    /// waits for the cluster and then sees its limit.
+    /// Before the initial CDS-completed snapshot publishes, requests wait
+    /// rather than slipping past or failing early, then see the cluster limit.
     #[tokio::test]
     async fn test_xds_channel_waits_for_cds_before_circuit_breaking() {
         for backend in LB_BACKENDS {
@@ -1953,9 +2339,6 @@ mod tests {
         let (_, servers) = setup_grpc_servers(1).await;
 
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_endpoints(cluster_name, make_test_endpoints(cluster_name, &servers));
-
         let mut client = GreeterClient::new(build_xds_channel_from_cache(&cache, backend));
         let mut request = Box::pin(client.say_hello(HelloRequest {
             name: "wait-for-cds".to_string(),
@@ -1964,7 +2347,8 @@ mod tests {
             tokio::time::timeout(tokio::time::Duration::from_millis(20), request.as_mut()).await;
         assert!(early.is_err(), "{backend:?}: request should wait for CDS");
 
-        cache.update_cluster(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
             make_test_cluster_with_circuit_breaking(
                 cluster_name,
@@ -1972,12 +2356,95 @@ mod tests {
                     max_requests: Some(0),
                 },
             ),
+            make_test_endpoints(cluster_name, &servers),
         );
         let error = tokio::time::timeout(tokio::time::Duration::from_secs(2), request)
             .await
             .expect("request should complete after CDS update")
             .unwrap_err();
         assert_circuit_breaker_drop(&error, 0);
+
+        shutdown(servers).await;
+    }
+
+    /// Top-level `XdsConfigError` and per-cluster `ClusterError` both surface
+    /// `tonic::Code::Unavailable` to gRPC callers, and a subsequent valid
+    /// snapshot recovers cleanly.
+    #[tokio::test]
+    async fn test_xds_channel_surfaces_unavailable_on_config_and_cluster_errors() {
+        for backend in LB_BACKENDS {
+            surfaces_unavailable_on_config_and_cluster_errors(backend).await;
+        }
+    }
+
+    async fn surfaces_unavailable_on_config_and_cluster_errors(backend: LbBackend) {
+        let cluster_name = "test-cluster";
+        let (_, servers) = setup_grpc_servers(1).await;
+        let cache = Arc::new(XdsCache::new());
+        let channel = build_xds_channel_from_cache(&cache, backend);
+        let mut client = GreeterClient::new(channel);
+
+        // 1. Per-cluster CDS/EDS failure surfaces UNAVAILABLE.
+        cache.publish(Arc::new(XdsConfig {
+            route_config: make_test_route_config(cluster_name),
+            virtual_host_index: 0,
+            clusters: HashMap::from([(
+                cluster_name.to_string(),
+                Err(ClusterError(
+                    "CDS resource 'test-cluster': does not exist".into(),
+                )),
+            )]),
+        }));
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+
+        let status = client
+            .say_hello(HelloRequest {
+                name: "cluster-err".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{backend:?}");
+        assert!(
+            status.message().contains("CDS resource 'test-cluster'"),
+            "{backend:?}: {}",
+            status.message()
+        );
+
+        // 2. Top-level LDS/RDS failure surfaces UNAVAILABLE.
+        cache.publish_error(XdsConfigError(
+            "LDS resource 'test-service': does not exist".into(),
+        ));
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+
+        let status = client
+            .say_hello(HelloRequest {
+                name: "config-err".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{backend:?}");
+        assert!(
+            status.message().contains("LDS resource 'test-service'"),
+            "{backend:?}: {}",
+            status.message()
+        );
+
+        // 3. Subsequent valid snapshot recovers RPCs cleanly.
+        publish_single_cluster_config(
+            &cache,
+            cluster_name,
+            make_test_cluster(cluster_name),
+            make_test_endpoints(cluster_name, &servers),
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        let resp = client
+            .say_hello(HelloRequest {
+                name: "recovered".into(),
+            })
+            .await
+            .expect("RPC succeeds after valid snapshot");
+        assert!(resp.into_inner().message.contains("recovered"));
 
         shutdown(servers).await;
     }
@@ -2145,8 +2612,12 @@ mod tests {
 
         let cache = Arc::new(XdsCache::new());
         let xds_client = xds_client::XdsClient::disconnected();
-        let resource_manager =
-            XdsResourceManager::new(xds_client.clone(), cache.clone(), "test-listener".into());
+        let resource_manager = XdsResourceManager::new(
+            xds_client.clone(),
+            cache.clone(),
+            "test-listener".into(),
+            "test-listener",
+        );
         let xds_client = Arc::new(xds_client);
 
         let builder = XdsChannelBuilder::new(test_config());
@@ -2175,12 +2646,16 @@ mod tests {
         // Construction should succeed without panicking.
     }
 
-    fn test_runtime_parts(cache: Arc<XdsCache>) -> super::XdsRuntimeParts {
+    fn test_runtime_parts(cache: &Arc<XdsCache>) -> super::XdsRuntimeParts {
         use crate::xds::resource_manager::XdsResourceManager;
 
         let xds_client = xds_client::XdsClient::disconnected();
-        let resource_manager =
-            XdsResourceManager::new(xds_client.clone(), cache.clone(), "test-listener".into());
+        let resource_manager = XdsResourceManager::new(
+            xds_client.clone(),
+            cache.clone(),
+            "test-listener".into(),
+            "test-listener",
+        );
         let xds_client = Arc::new(xds_client);
 
         #[cfg(feature = "_tls-any")]
@@ -2191,7 +2666,7 @@ mod tests {
                     .unwrap(),
             );
             super::XdsRuntimeParts {
-                cache,
+                cache: cache.clone(),
                 xds_client,
                 resource_manager,
                 cert_provider_registry,
@@ -2200,7 +2675,7 @@ mod tests {
         #[cfg(not(feature = "_tls-any"))]
         {
             super::XdsRuntimeParts {
-                cache,
+                cache: cache.clone(),
                 xds_client,
                 resource_manager,
             }
@@ -2213,17 +2688,17 @@ mod tests {
         let (_, servers) = setup_grpc_servers(1).await;
 
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
         // CDS omits circuit_breakers (`max_requests: None`).
-        cache.update_cluster(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
             make_test_cluster_with_circuit_breaking(cluster_name, CircuitBreakingConfig::default()),
+            make_test_endpoints(cluster_name, &servers),
         );
-        cache.update_endpoints(cluster_name, make_test_endpoints(cluster_name, &servers));
 
         // 1. Custom fallback limit `Some(0)` drops requests when CDS omits circuit_breakers.
         let zero_channel = XdsChannelBuilder::new(test_config().with_default_max_requests(Some(0)))
-            .build_grpc_channel_from_runtime(test_runtime_parts(cache.clone()));
+            .build_grpc_channel_from_runtime(test_runtime_parts(&cache));
         let error = GreeterClient::new(zero_channel)
             .say_hello(HelloRequest {
                 name: "zero-fallback".to_string(),
@@ -2236,7 +2711,7 @@ mod tests {
         //    while still enforcing explicit CDS `max_requests`.
         let unlimited_channel =
             XdsChannelBuilder::new(test_config().with_default_max_requests(None))
-                .build_grpc_channel_from_runtime(test_runtime_parts(cache.clone()));
+                .build_grpc_channel_from_runtime(test_runtime_parts(&cache));
         let mut client = GreeterClient::new(unlimited_channel);
         client
             .say_hello(HelloRequest {
@@ -2245,7 +2720,8 @@ mod tests {
             .await
             .expect("unconfigured cluster should not be limited when default_max_requests is None");
 
-        cache.update_cluster(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
             make_test_cluster_with_circuit_breaking(
                 cluster_name,
@@ -2253,7 +2729,10 @@ mod tests {
                     max_requests: Some(0),
                 },
             ),
+            make_test_endpoints(cluster_name, &servers),
         );
+        // Give the router watch task time to forward the CDS update.
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         let error = client
             .say_hello(HelloRequest {
                 name: "explicit-cds-zero".to_string(),
@@ -2265,6 +2744,127 @@ mod tests {
         shutdown(servers).await;
     }
 
+    /// End-to-end check of `with_pre_lb_interceptor`: runs on every attempt
+    /// (with `Override` failures retried like cluster failures) and pins a
+    /// call's retries to the CDS resource it was routed with even after a
+    /// mid-flight CDS update reaches new calls.
+    #[tokio::test]
+    async fn pre_lb_interceptor_runs_on_each_attempt_and_keeps_routed_cds() {
+        use crate::testutil::grpc::spawn_greeter_server;
+        use crate::xds::resource::route_config::RouteRetryConfig;
+        use crate::{PreLbAction, RoutedCluster};
+        use tokio::sync::{Notify, oneshot};
+
+        let cluster_name = "test-cluster";
+        let prod = spawn_greeter_server("prod", None, None).await.unwrap();
+        let mut route_config = Arc::unwrap_or_clone(make_test_route_config(cluster_name));
+        route_config.virtual_hosts[0].routes[0].retry_config = Some(Arc::new(RouteRetryConfig {
+            retry_on: "unavailable".to_string(),
+            num_retries: Some(1),
+            base_interval: None,
+            max_interval: None,
+        }));
+        let route_config = Arc::new(route_config);
+        let endpoints = make_test_endpoints(cluster_name, std::slice::from_ref(&prod));
+        let cache = Arc::new(XdsCache::new());
+        let publish = |max_requests| {
+            cache.publish(Arc::new(XdsConfig {
+                route_config: Arc::clone(&route_config),
+                virtual_host_index: 0,
+                clusters: HashMap::from([(
+                    cluster_name.to_string(),
+                    Ok(ClusterSnapshot {
+                        cluster: make_test_cluster_with_circuit_breaking(
+                            cluster_name,
+                            CircuitBreakingConfig { max_requests },
+                        ),
+                        endpoints: Some(Arc::clone(&endpoints)),
+                        resolution_note: None,
+                    }),
+                )]),
+            }));
+        };
+        publish(None);
+
+        // Records (cluster, grpc-previous-rpc-attempts, max_requests).
+        // The first attempt pauses until `release`, then fails with UNAVAILABLE
+        // so the retry layer retries it.
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let first_attempt = Arc::new(Notify::new());
+        let (release, released) = oneshot::channel::<()>();
+        let interceptor = {
+            let attempts = Arc::clone(&attempts);
+            let first_attempt = Arc::clone(&first_attempt);
+            let released = Mutex::new(Some(released));
+            move |request: http::Request<TonicBody>, cluster: &RoutedCluster| {
+                let previous = request
+                    .headers()
+                    .get("grpc-previous-rpc-attempts")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                attempts.lock().unwrap().push((
+                    cluster.config().name().to_owned(),
+                    previous,
+                    cluster.config().circuit_breaking.max_requests,
+                ));
+                let Some(released) = released.lock().unwrap().take() else {
+                    return PreLbAction::Continue(request);
+                };
+                first_attempt.notify_one();
+                PreLbAction::Override(Box::pin(async move {
+                    let _ = released.await;
+                    Ok(tonic::Status::unavailable("retry").into_http())
+                }))
+            }
+        };
+        let channel = XdsChannelBuilder::new(test_config())
+            .with_pre_lb_interceptor(Arc::new(interceptor))
+            .build_grpc_channel_from_runtime(test_runtime_parts(&cache));
+        let mut client = GreeterClient::new(channel);
+
+        let routed = tokio::spawn({
+            let mut client = client.clone();
+            async move {
+                client
+                    .say_hello(HelloRequest {
+                        name: "routed".to_string(),
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            first_attempt.notified(),
+        )
+        .await
+        .expect("first attempt reaches interceptor");
+
+        publish(Some(100));
+        tokio::task::yield_now().await;
+        client
+            .say_hello(HelloRequest {
+                name: "updated".to_string(),
+            })
+            .await
+            .expect("new call sees updated CDS and succeeds");
+
+        release.send(()).unwrap();
+        let reply = routed
+            .await
+            .unwrap()
+            .expect("retry continues to cluster and succeeds");
+        assert_eq!(reply.into_inner().message, "prod: routed");
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [
+                (cluster_name.to_owned(), None, None),
+                (cluster_name.to_owned(), None, Some(100)),
+                (cluster_name.to_owned(), Some("1".to_owned()), None),
+            ],
+        );
+
+        shutdown(vec![prod]).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn channel_respects_route_ready_timeout_knob() {
         // 1. Custom short route_ready_timeout fires after 2s instead of 30s.
@@ -2272,7 +2872,7 @@ mod tests {
         let short_channel = XdsChannelBuilder::new(
             test_config().with_route_ready_timeout(Some(std::time::Duration::from_secs(2))),
         )
-        .build_grpc_channel_from_runtime(test_runtime_parts(short_cache));
+        .build_grpc_channel_from_runtime(test_runtime_parts(&short_cache));
         let mut short_client = GreeterClient::new(short_channel);
         let mut call = Box::pin(short_client.say_hello(HelloRequest {
             name: "short-wait".to_string(),
@@ -2296,7 +2896,7 @@ mod tests {
         //    while per-RPC deadlines (`grpc-timeout`) still cancel the call.
         let disabled_cache = Arc::new(XdsCache::new());
         let disabled_channel = XdsChannelBuilder::new(test_config().with_route_ready_timeout(None))
-            .build_grpc_channel_from_runtime(test_runtime_parts(disabled_cache));
+            .build_grpc_channel_from_runtime(test_runtime_parts(&disabled_cache));
         let mut no_deadline_client = GreeterClient::new(disabled_channel.clone());
         let mut no_deadline_call = Box::pin(no_deadline_client.say_hello(HelloRequest {
             name: "wait-indefinitely".to_string(),
@@ -2364,6 +2964,7 @@ mod tests {
         fn discover_cluster(
             &self,
             _cluster_name: &str,
+            _watches: ClusterWatches,
         ) -> BoxDiscover<EndpointAddress, EndpointChannel<EchoEndpoint>> {
             let (tx, rx) = mpsc::channel(16);
             tokio::spawn(async move {
@@ -2392,6 +2993,7 @@ mod tests {
                 retry_config: None,
                 max_stream_duration: None,
                 cluster_ref: None,
+                cluster_cds: None,
             })
         }
     }
@@ -2408,11 +3010,18 @@ mod tests {
         let discovery: Arc<dyn ClusterDiscovery<EndpointAddress, EndpointChannel<EchoEndpoint>>> =
             Arc::new(MockHttpDiscovery);
         let factory = TowerP2cClusterChannelFactory::new(discovery);
-        let router = LazyClusters::wrap(Arc::new(StaticRouter), move |name| {
-            ClusterRef::from_channel::<
-                super::Request<shared_http_body::SharedBody<TestBody>>,
-                super::Response<TestBody>,
-            >(name, factory.make(name))
+        let connect = ConnectSignal::default();
+        let router = LazyClusters::wrap(Arc::new(StaticRouter), {
+            let connect = connect.clone();
+            move |name| {
+                ClusterRef::from_channel::<
+                    super::Request<shared_http_body::SharedBody<TestBody>>,
+                    super::Response<TestBody>,
+                >(
+                    name,
+                    factory.make(name, ClusterWatches::closed(), connect.clone()),
+                )
+            }
         });
         let routing_layer = XdsRoutingLayer::new(
             router,
@@ -2431,6 +3040,9 @@ mod tests {
             routing_layer,
             retry_layer,
             |req| req,
+            None,
+            connect,
+            Arc::new(XdsCache::new()),
             None,
         );
 
@@ -2480,6 +3092,21 @@ mod tests {
         let _ =
             XdsChannelBuilder::build_transport_channel::<MockHttpMakeConnector, TestBody, TestBody>;
     };
+
+    #[test]
+    fn transport_channel_rejects_a_pre_lb_interceptor() {
+        let builder = XdsChannelBuilder::new(test_config()).with_pre_lb_interceptor(Arc::new(
+            |request: http::Request<TonicBody>, _: &crate::RoutedCluster| {
+                crate::PreLbAction::Continue(request)
+            },
+        ));
+        let result =
+            builder.build_transport_channel::<_, TestBody, TestBody>(MockHttpMakeConnector);
+        assert!(matches!(
+            result,
+            Err(super::BuildError::PreLbInterceptorRequiresGrpc)
+        ));
+    }
 
     type GrpcConnector = Arc<
         dyn crate::client::endpoint::Connector<Service = EndpointChannel<Channel>> + Send + Sync,
@@ -2535,10 +3162,10 @@ mod tests {
         let port = servers[0].addr.port();
 
         let cache = Arc::new(XdsCache::new());
-        cache.update_route_config(make_test_route_config(cluster_name));
-        cache.update_cluster(cluster_name, make_test_cluster(cluster_name));
-        cache.update_endpoints(
+        publish_single_cluster_config(
+            &cache,
             cluster_name,
+            make_test_cluster(cluster_name),
             Arc::new(EndpointsResource {
                 cluster_name: cluster_name.to_string(),
                 localities: vec![LocalityEndpoints {
@@ -2559,7 +3186,6 @@ mod tests {
         );
 
         let factory = backend.cluster_factory::<HostnameMakeConnector, TonicBody, TonicBody>(
-            cache.clone(),
             HostnameMakeConnector,
             #[cfg(feature = "_tls-any")]
             LbBackend::empty_cert_registry(),

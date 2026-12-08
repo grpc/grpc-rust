@@ -33,9 +33,15 @@
 //! Please see [our website] for everything you should need to get started using
 //! gRPC.
 //!
+//! # Runtimes
+//!
+//! This crate is runtime-agnostic: all I/O, timers, and task spawning are
+//! performed through a pluggable runtime that must be provided when creating
+//! a channel or server. Tokio support is provided by the `grpc-tokio` crate.
+//!
 //! # Feature Flags
 //!
-//! The only currently-supported feature flags are the defaults.
+//! There are currently no supported feature flags.
 //!
 //! # Modules
 //!
@@ -44,6 +50,7 @@
 //! * [`metadata`] - Data sent with all RPCs typically used by interceptors
 //! * [`core`] - Common types shared between clients and servers
 //! * [`attributes`] - Generic key/value storage used by gRPC plugins
+//! * [`rt`] - The runtime used for I/O, timers, and background tasks
 //!
 //! [gRPC]: https://grpc.io
 //! [our website]: https://grpc.io/docs/languages/rust
@@ -55,12 +62,12 @@ pub(crate) mod codec;
 pub mod core;
 pub mod credentials;
 pub mod metadata;
+pub mod rt;
 pub mod server;
 
 mod byte_str;
 mod inmemory;
 mod macros;
-mod rt;
 mod send_future;
 mod status;
 
@@ -78,7 +85,7 @@ pub mod __unstable {
     pub use crate::private::UnstableTrait;
 
     pub mod rt {
-        pub use crate::rt::*;
+        pub use crate::rt::unstable::*;
     }
     pub mod client {
         pub mod boxed {
@@ -92,14 +99,6 @@ pub mod __unstable {
         }
         pub mod service_config {
             pub use crate::client::service_config::*;
-        }
-
-        pub fn channel_builder_with_runtime(
-            target: impl Into<String>,
-            credentials: std::sync::Arc<dyn crate::credentials::ChannelCredentials>,
-            runtime: crate::rt::GrpcRuntime,
-        ) -> crate::client::ChannelBuilder {
-            crate::client::Channel::builder_with_runtime(target, credentials, runtime)
         }
     }
     pub mod credentials {
@@ -126,6 +125,14 @@ pub mod __unstable {
 pub mod __internal {
     pub use crate::private::InternalToken;
     pub use crate::private::InternalTrait;
+
+    pub mod client {
+        pub mod name_resolution {
+            pub mod config_selector {
+                pub use crate::client::name_resolution::config_selector::*;
+            }
+        }
+    }
 }
 
 /// These private types are only intended to be used in exported traits, where

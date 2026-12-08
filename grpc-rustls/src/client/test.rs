@@ -29,13 +29,14 @@ use std::sync::Once;
 
 use rustls::HandshakeKind;
 use rustls::ServerConfig;
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::PrivateKeyDer;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -46,18 +47,33 @@ use crate::StaticProvider;
 use crate::client::ClientTlsConfig;
 use crate::client::RustlsChannelCredentials;
 use grpc::__unstable::UnstableToken;
+use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use grpc::__unstable::credentials::client::ClientHandshakeInfo;
 use grpc::__unstable::credentials::common::Authority;
-use grpc::__unstable::rt;
+use grpc::__unstable::rt::BoxEndpoint;
 use grpc::__unstable::rt::EndpointIoStream;
-use grpc::__unstable::rt::TcpOptions;
+use grpc::__unstable::rt::StreamEndpoint;
 use grpc::credentials::ChannelCredentials;
+use grpc::credentials::SecurityLevel;
 
 static INIT: Once = Once::new();
 
+/// Connects to `addr` and wraps the connection as a gRPC endpoint.
+async fn connect_endpoint(addr: SocketAddr) -> BoxEndpoint {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let local_addr = stream.local_addr().unwrap();
+    let peer_addr = stream.peer_addr().unwrap();
+    Box::new(StreamEndpoint::new(
+        stream,
+        local_addr.to_string().into_boxed_str(),
+        peer_addr.to_string().into_boxed_str(),
+        TCP_IP_NETWORK_TYPE,
+    ))
+}
+
 fn init_provider() {
     INIT.call_once(|| {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -162,11 +178,8 @@ async fn test_tls_key_log() {
 
     let creds = RustlsChannelCredentials::new(config).unwrap();
 
-    let runtime = rt::default_runtime();
-    let endpoint = runtime
-        .tcp_stream(addr, TcpOptions::default())
-        .await
-        .unwrap();
+    let runtime = grpc_tokio::runtime();
+    let endpoint = connect_endpoint(addr).await;
     let authority = Authority::new("localhost".to_string(), Some(addr.port()));
 
     let result = creds
@@ -212,11 +225,8 @@ async fn test_tls_handshake_wrong_server_name() {
 
     let creds = RustlsChannelCredentials::new(config).unwrap();
 
-    let runtime = rt::default_runtime();
-    let endpoint = runtime
-        .tcp_stream(addr, TcpOptions::default())
-        .await
-        .unwrap();
+    let runtime = grpc_tokio::runtime();
+    let endpoint = connect_endpoint(addr).await;
 
     let authority = Authority::new(
         // Use a hostname not in the server cert's SANs
@@ -269,11 +279,8 @@ async fn test_tls_validate_authority() {
 
     let creds = RustlsChannelCredentials::new(config).unwrap();
 
-    let runtime = rt::default_runtime();
-    let endpoint = runtime
-        .tcp_stream(addr, TcpOptions::default())
-        .await
-        .unwrap();
+    let runtime = grpc_tokio::runtime();
+    let endpoint = connect_endpoint(addr).await;
 
     let authority = Authority::new("localhost".to_string(), Some(addr.port()));
 
@@ -312,11 +319,8 @@ async fn test_mtls_handshake_no_identity() {
         .with_root_certificates_provider(StaticProvider::new(load_root_certs("ca.pem")));
 
     let creds = RustlsChannelCredentials::new(config).unwrap();
-    let runtime = rt::default_runtime();
-    let endpoint = runtime
-        .tcp_stream(addr, TcpOptions::default())
-        .await
-        .unwrap();
+    let runtime = grpc_tokio::runtime();
+    let endpoint = connect_endpoint(addr).await;
     let authority = Authority::new("localhost".to_string(), Some(addr.port()));
 
     // In TLS 1.3, the client considers the handshake complete immediately after
@@ -367,11 +371,8 @@ async fn test_mtls_handshake_with_identitiy() {
         .with_identity_provider(identity_provider);
 
     let creds = RustlsChannelCredentials::new(config).unwrap();
-    let runtime = rt::default_runtime();
-    let endpoint = runtime
-        .tcp_stream(addr, TcpOptions::default())
-        .await
-        .unwrap();
+    let runtime = grpc_tokio::runtime();
+    let endpoint = connect_endpoint(addr).await;
     let authority = Authority::new("localhost".to_string(), Some(addr.port()));
 
     let result = creds
@@ -401,7 +402,7 @@ async fn check_client_resumption_disabled(
     // Server setup: Support resumption
     let certs = load_certs("server.pem");
     let key = load_private_key("server.key");
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&versions)
         .expect("invalid versions")
@@ -424,11 +425,7 @@ async fn check_client_resumption_disabled(
     let creds = RustlsChannelCredentials::new(config).unwrap();
 
     for i in 0..2 {
-        let runtime = rt::default_runtime();
-        let endpoint = runtime
-            .tcp_stream(addr, TcpOptions::default())
-            .await
-            .unwrap();
+        let endpoint = connect_endpoint(addr).await;
         let authority = Authority::new("localhost".to_string(), Some(addr.port()));
 
         let (mut tls_stream, _security, _authority_validator) = creds
@@ -587,11 +584,8 @@ async fn run_handshake_test(server_alpn: Vec<Vec<u8>>, expect_success: bool) {
 
     let creds = RustlsChannelCredentials::new(config).unwrap();
 
-    let runtime = rt::default_runtime();
-    let endpoint = runtime
-        .tcp_stream(addr, TcpOptions::default())
-        .await
-        .unwrap();
+    let runtime = grpc_tokio::runtime();
+    let endpoint = connect_endpoint(addr).await;
 
     let authority = Authority::new("localhost".to_string(), Some(addr.port()));
 
@@ -608,6 +602,11 @@ async fn run_handshake_test(server_alpn: Vec<Vec<u8>>, expect_success: bool) {
     if expect_success {
         assert!(result.is_ok(), "Handshake failed: {:?}", result.err());
         let result = result.unwrap();
+        assert_eq!(
+            result.security_info.security_level(),
+            SecurityLevel::PrivacyAndIntegrity
+        );
+        assert_eq!(result.security_info.scheme(), "https");
         let stream = result.endpoint;
         let mut buf = Vec::new();
         // Ignore read errors if server closed connection abruptly (which happens in failure cases, but here we expect success)

@@ -127,13 +127,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 server_protobuf::InteropTestService::default(),
             );
 
-            let server = GrpcServer::builder()
+            let rt = grpc_tokio::runtime();
+            let server = GrpcServer::builder(rt.clone())
                 .interceptor(server_protobuf::EchoHeaders::new())
                 .add_service(test_service)
                 .build();
 
             let creds: Arc<dyn ServerCredentials> = if matches.use_tls {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
                 let cert = std::fs::read("interop/data/server1.pem")?;
                 let key = std::fs::read("interop/data/server1.key")?;
                 let identity = GrpcIdentity::from_pem(cert, key);
@@ -144,7 +145,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 Arc::new(LocalServerCredentials::new())
             };
 
-            let listener = GrpcServer::tcp_listener(addr, creds, Http2Config::default()).await?;
+            let listener =
+                GrpcServer::tcp_listener(addr, creds, Http2Config::default(), rt).await?;
             server.serve(listener).await?;
         }
     };

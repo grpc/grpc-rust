@@ -128,6 +128,9 @@ pub mod __internal {
 
     pub mod client {
         pub mod name_resolution {
+            pub mod backoff {
+                pub use crate::client::name_resolution::backoff::*;
+            }
             pub mod config_selector {
                 pub use crate::client::name_resolution::config_selector::*;
             }

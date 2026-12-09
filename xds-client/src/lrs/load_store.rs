@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::mem;
+use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -138,20 +139,9 @@ impl LoadStore {
 
 /// Records stats for one (cluster, EDS service) that aren't specific to a
 /// locality. Cheap to clone.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ClusterLevelStats {
     counters: Arc<ClusterLevelCounters>,
-}
-
-/// Prints only the address of the counters, which is the same for all the
-/// recorders of a cluster: printing their contents would lock the categorized
-/// drops.
-impl fmt::Debug for ClusterLevelStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClusterLevelStats")
-            .field("counters", &Arc::as_ptr(&self.counters))
-            .finish()
-    }
 }
 
 impl ClusterLevelStats {
@@ -248,13 +238,23 @@ pub enum CallOutcome {
 }
 
 /// Counters of a [`ClusterLevelStats`].
-///
-/// Deliberately not `Debug`: formatting the mutex would lock it.
 #[derive(Default)]
 struct ClusterLevelCounters {
     uncategorized_drops: AtomicU64,
     /// Locked only by `record_drop` and snapshots.
     categorized_drops: Mutex<HashMap<String, u64>>,
+}
+
+/// Prints the address of the categorized drops, which is the same for all the
+/// recorders of a cluster, rather than their contents: formatting the mutex
+/// would lock it.
+impl fmt::Debug for ClusterLevelCounters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterLevelCounters")
+            .field("uncategorized_drops", &self.uncategorized_drops)
+            .field("categorized_drops", &ptr::from_ref(&self.categorized_drops))
+            .finish()
+    }
 }
 
 impl ClusterLevelCounters {

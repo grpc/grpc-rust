@@ -31,6 +31,7 @@ use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
 use std::{
     fmt, future,
+    num::NonZeroUsize,
     pin::Pin,
     task::ready,
     task::{Context, Poll},
@@ -57,6 +58,7 @@ struct StreamingInner {
     decompress_buf: BytesMut,
     encoding: Option<CompressionEncoding>,
     max_message_size: Option<usize>,
+    message_alignment: Option<NonZeroUsize>,
 }
 
 impl<T> Unpin for Streaming<T> {}
@@ -99,6 +101,30 @@ impl<T> Streaming<T> {
             Direction::Response(status_code),
             encoding,
             max_message_size,
+            None,
+        )
+    }
+
+    pub(crate) fn new_response_with_alignment<B, D>(
+        decoder: D,
+        body: B,
+        status_code: StatusCode,
+        encoding: Option<CompressionEncoding>,
+        max_message_size: Option<usize>,
+        message_alignment: Option<NonZeroUsize>,
+    ) -> Self
+    where
+        B: HttpBody + Send + 'static,
+        B::Error: Into<crate::BoxError>,
+        D: Decoder<Item = T, Error = Status> + Send + 'static,
+    {
+        Self::new(
+            decoder,
+            body,
+            Direction::Response(status_code),
+            encoding,
+            max_message_size,
+            message_alignment,
         )
     }
 
@@ -109,7 +135,7 @@ impl<T> Streaming<T> {
         B::Error: Into<crate::BoxError>,
         D: Decoder<Item = T, Error = Status> + Send + 'static,
     {
-        Self::new(decoder, body, Direction::EmptyResponse, None, None)
+        Self::new(decoder, body, Direction::EmptyResponse, None, None, None)
     }
 
     /// Create a new streaming request in the grpc response format for decoding a request [Body]
@@ -131,6 +157,7 @@ impl<T> Streaming<T> {
             Direction::Request,
             encoding,
             max_message_size,
+            None,
         )
     }
 
@@ -140,13 +167,19 @@ impl<T> Streaming<T> {
         direction: Direction,
         encoding: Option<CompressionEncoding>,
         max_message_size: Option<usize>,
+        message_alignment: Option<NonZeroUsize>,
     ) -> Self
     where
         B: HttpBody + Send + 'static,
         B::Error: Into<crate::BoxError>,
         D: Decoder<Item = T, Error = Status> + Send + 'static,
     {
-        let buffer_size = decoder.buffer_settings().buffer_size;
+        let buffer_settings = decoder.buffer_settings();
+        let buffer_size = buffer_settings.buffer_size;
+        let buf = match message_alignment {
+            Some(alignment) => aligned_bytes_mut(buffer_size, alignment, HEADER_SIZE),
+            None => BytesMut::with_capacity(buffer_size),
+        };
         Self {
             decoder: SyncWrapper::new(Box::new(decoder)),
             inner: StreamingInner {
@@ -158,11 +191,12 @@ impl<T> Streaming<T> {
                 )),
                 state: State::ReadHeader,
                 direction,
-                buf: BytesMut::with_capacity(buffer_size),
+                buf,
                 trailers: None,
                 decompress_buf: BytesMut::new(),
                 encoding,
                 max_message_size,
+                message_alignment,
             },
         }
     }
@@ -174,6 +208,10 @@ impl StreamingInner {
         buffer_settings: BufferSettings,
     ) -> Result<Option<DecodeBuf<'_>>, Status> {
         if let State::ReadHeader = self.state {
+            if let Some(alignment) = self.message_alignment {
+                let buffered = self.buf.len();
+                realign_bytes_mut(&mut self.buf, buffered, alignment, HEADER_SIZE);
+            }
             if self.buf.remaining() < HEADER_SIZE {
                 return Ok(None);
             }
@@ -220,7 +258,11 @@ impl StreamingInner {
                 )));
             }
 
-            self.buf.reserve(len);
+            if let Some(alignment) = self.message_alignment {
+                realign_bytes_mut(&mut self.buf, len, alignment, 0);
+            } else {
+                self.buf.reserve(len);
+            }
 
             self.state = State::ReadBody {
                 compression: compression_encoding,
@@ -336,6 +378,38 @@ impl StreamingInner {
         }
         Ok(())
     }
+}
+
+fn aligned_bytes_mut(capacity: usize, alignment: NonZeroUsize, aligned_offset: usize) -> BytesMut {
+    let alignment = alignment.get();
+    let mut buf = BytesMut::with_capacity(
+        capacity
+            .checked_add(alignment - 1)
+            .expect("aligned decode buffer capacity overflow"),
+    );
+    let padding = (alignment - ((buf.as_ptr() as usize + aligned_offset) % alignment)) % alignment;
+    buf.resize(padding, 0);
+    let aligned = buf.split_off(padding);
+    debug_assert_eq!((aligned.as_ptr() as usize + aligned_offset) % alignment, 0);
+    aligned
+}
+
+fn realign_bytes_mut(
+    buf: &mut BytesMut,
+    capacity: usize,
+    alignment: NonZeroUsize,
+    aligned_offset: usize,
+) {
+    let alignment_value = alignment.get();
+    if (buf.as_ptr() as usize + aligned_offset).is_multiple_of(alignment_value)
+        && buf.capacity() >= capacity
+    {
+        return;
+    }
+
+    let mut aligned = aligned_bytes_mut(capacity.max(buf.len()), alignment, aligned_offset);
+    aligned.extend_from_slice(buf);
+    *buf = aligned;
 }
 
 impl<T> Streaming<T> {
@@ -471,6 +545,54 @@ mod tests {
     use http_body_util::StreamBody;
 
     const MESSAGE: &[u8] = b"message";
+
+    #[tokio::test]
+    async fn aligns_uncompressed_response_messages() {
+        struct AddressDecoder;
+
+        impl Decoder for AddressDecoder {
+            type Item = (usize, Bytes);
+            type Error = Status;
+
+            fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Status> {
+                let address = buf.chunk().as_ptr() as usize;
+                let message = buf.copy_to_bytes(buf.remaining());
+                Ok(Some((address, message)))
+            }
+        }
+
+        let messages = [Bytes::from(vec![1; 257]), Bytes::from(vec![2; 4097])];
+        let mut encoded = BytesMut::new();
+        for message in &messages {
+            encoded.put_u8(0);
+            encoded.put_u32(message.len() as u32);
+            encoded.put_slice(message);
+        }
+        let encoded = encoded.freeze();
+        let frames = (0..encoded.len())
+            .step_by(37)
+            .map(move |start| {
+                let end = (start + 37).min(encoded.len());
+                Ok::<_, Status>(Frame::data(encoded.slice(start..end)))
+            })
+            .chain(std::iter::once(Ok(Frame::trailers(status_trailers("0")))));
+        let body = StreamBody::new(tokio_stream::iter(frames));
+        let mut stream = Streaming::new_response_with_alignment(
+            AddressDecoder,
+            body,
+            StatusCode::OK,
+            None,
+            None,
+            NonZeroUsize::new(64),
+        );
+
+        for expected in messages {
+            let (address, actual) = stream.message().await.unwrap().unwrap();
+            assert_eq!(address % 64, 0);
+            assert_eq!(actual, expected);
+        }
+        assert!(stream.message().await.unwrap().is_none());
+    }
 
     // Bytes that stop partway through the message after `MESSAGE`.
     const TRUNCATED_TAILS: [&[u8]; 3] = [

@@ -43,9 +43,10 @@ resolver = "2"
 rust-version = "1.88"
 
 [workspace.dependencies]
-# All dependencies of workspace crates must be declared here, with
-# `default-features = false` and no features; crates inherit them with
-# `workspace = true` and enable the features they need.
+# All dependencies of workspace crates must be declared here (enforced by
+# tools/check_dependencies.py), with `default-features = false` and no
+# features; crates inherit them with `workspace = true` and enable the
+# features they need.
 
 # Workspace crates.
 grpc = { path = "grpc", version = "0.10.0", default-features = false }

@@ -283,6 +283,7 @@ async fn status_from_server_stream_with_inferred_status() {
             Box::pin(async {
                 Ok(http::Response::builder()
                     .status(http::StatusCode::BAD_GATEWAY)
+                    .header("content-type", "application/grpc")
                     .body(Body::empty())
                     .unwrap())
             })
@@ -310,9 +311,18 @@ async fn status_from_server_stream_with_inferred_status() {
         .await
         .unwrap();
 
-    let error = client.stream_call(InputStream {}).await.unwrap_err();
+    let mut stream = client
+        .stream_call(InputStream {})
+        .await
+        .unwrap()
+        .into_inner();
 
-    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        stream.message().await.unwrap_err().code(),
+        Code::Unavailable
+    );
+
+    assert_eq!(stream.message().await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -523,4 +533,160 @@ async fn missing_grpc_status_trailer_is_unknown_error() {
         "unexpected error message: {}",
         err.message()
     );
+}
+
+async fn unary_call_with_mock_response<F>(make_response: F) -> Status
+where
+    F: Fn() -> http::Response<Body> + Clone + Send + Sync + 'static,
+{
+    struct Svc;
+
+    #[tonic::async_trait]
+    impl test_server::Test for Svc {
+        async fn unary_call(&self, _: Request<Input>) -> Result<Response<Output>, Status> {
+            Ok(Response::new(Output {}))
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestLayer<F>(F);
+
+    impl<S, F: Clone> tower::Layer<S> for TestLayer<F> {
+        type Service = TestService<F>;
+
+        fn layer(&self, _: S) -> Self::Service {
+            TestService(self.0.clone())
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestService<F>(F);
+
+    impl<F> tower::Service<http::Request<Body>> for TestService<F>
+    where
+        F: Fn() -> http::Response<Body> + Clone + Send + 'static,
+    {
+        type Response = http::Response<Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<Body>) -> Self::Future {
+            let resp = (self.0)();
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    let svc = test_server::TestServer::new(Svc);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+
+    tokio::spawn(async move {
+        Server::builder()
+            .layer(TestLayer(make_response))
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut client = test_client::TestClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    client.unary_call(Input {}).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn trailers_only_response_without_content_type() {
+    integration_tests::trace_init();
+
+    // A Trailers-Only response: grpc-status in headers, no content-type header.
+    let error = unary_call_with_mock_response(|| {
+        http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header("grpc-status", "3")
+            .header("grpc-message", "custom trailers-only error")
+            .body(Body::empty())
+            .unwrap()
+    })
+    .await;
+
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "custom trailers-only error");
+}
+
+#[tokio::test]
+async fn invalid_content_type_with_html_body() {
+    integration_tests::trace_init();
+
+    struct HtmlBody(Option<bytes::Bytes>);
+
+    impl http_body::Body for HtmlBody {
+        type Data = bytes::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.take().map(|b| Ok(http_body::Frame::data(b))))
+        }
+    }
+
+    for (http_status, extra_encoding, expected_code, expected_status_str) in [
+        (
+            http::StatusCode::BAD_GATEWAY,
+            None,
+            Code::Unavailable,
+            "502",
+        ),
+        (
+            http::StatusCode::BAD_GATEWAY,
+            Some("invalid-encoding"),
+            Code::Unavailable,
+            "502",
+        ),
+        (http::StatusCode::OK, None, Code::Unknown, "200"),
+    ] {
+        let error = unary_call_with_mock_response(move || {
+            let mut builder = http::Response::builder()
+                .status(http_status)
+                .header("content-type", "text/html")
+                .header("x-request-id", "test-request-id");
+            if let Some(enc) = extra_encoding {
+                builder = builder.header("grpc-encoding", enc);
+            }
+            builder
+                .body(Body::new(HtmlBody(Some(bytes::Bytes::from_static(
+                    b"<html><body>error</body></html>",
+                )))))
+                .unwrap()
+        })
+        .await;
+
+        assert_eq!(error.code(), expected_code);
+        assert!(
+            error.message().contains("text/html"),
+            "expected 'text/html' in message: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains(expected_status_str),
+            "expected '{}' in message: {}",
+            expected_status_str,
+            error.message()
+        );
+        assert_eq!(
+            error.metadata().get("x-request-id"),
+            Some(&MetadataValue::from_static("test-request-id"))
+        );
+    }
 }

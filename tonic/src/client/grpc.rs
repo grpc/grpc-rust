@@ -24,7 +24,7 @@
 
 use crate::codec::EncodeBody;
 use crate::codec::{CompressionEncoding, EnabledCompressionEncodings};
-use crate::metadata::GRPC_CONTENT_TYPE;
+use crate::metadata::{GRPC_CONTENT_TYPE, MetadataMap};
 use crate::{
     Code, Request, Response, Status,
     body::Body,
@@ -357,53 +357,49 @@ impl<T> Grpc<T> {
         T::ResponseBody: HttpBody + Send + 'static,
         <T::ResponseBody as HttpBody>::Error: Into<crate::BoxError>,
     {
-        let encoding = CompressionEncoding::from_encoding_header(
-            response.headers(),
-            self.config.accept_compression_encodings,
-        )?;
-
         let status_code = response.status();
-
-        let is_valid_content_type = response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .map(|val| val.as_bytes().starts_with(b"application/grpc"))
-            .unwrap_or(false);
-
-        if !is_valid_content_type {
-            let error_msg = format!(
-                "invalid content-type: {:?} (expected application/grpc)",
-                response
-                    .headers()
-                    .get(http::header::CONTENT_TYPE)
-                    .map(|v| v.to_str().unwrap_or("<invalid utf-8>"))
-                    .unwrap_or("<missing>")
-            );
-
-            if let Err(Some(status)) = crate::status::infer_grpc_status(None, status_code) {
-                // Return the mapped status code but with the custom error message.
-                return Err(Status::new(status.code(), error_msg));
-            } else {
-                return Err(Status::unknown(error_msg));
-            }
-        }
-
         let trailers_only_status = Status::from_header_map(response.headers());
 
         // We do not need to check for trailers if the `grpc-status` header is present
         // with a valid code.
-        let expect_additional_trailers = if let Some(status) = trailers_only_status {
+        let encoding = if let Some(status) = trailers_only_status {
             if status.code() != Code::Ok {
                 return Err(status);
             }
 
-            false
+            None
         } else {
-            true
+            // When a gRPC server returns an immediate error via a Trailers-Only response,
+            // the server often omits content-type since there is no body payload.
+            // If no grpc-status header is present, ensure the content-type is valid
+            // before attempting to decode the stream.
+            if !is_grpc_content_type(response.headers()) {
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .map(|v| v.to_str().unwrap_or("<invalid utf-8>"))
+                    .unwrap_or("<missing>");
+                let error_msg = format!(
+                    "invalid content-type: {content_type:?} (expected application/grpc), HTTP status: {status_code}"
+                );
+                let metadata = MetadataMap::from_headers(response.headers().clone());
+
+                if let Err(Some(status)) = crate::status::infer_grpc_status(None, status_code) {
+                    // Return the mapped status code with the custom error message and response metadata.
+                    return Err(Status::with_metadata(status.code(), error_msg, metadata));
+                } else {
+                    return Err(Status::with_metadata(Code::Unknown, error_msg, metadata));
+                }
+            }
+
+            Some(CompressionEncoding::from_encoding_header(
+                response.headers(),
+                self.config.accept_compression_encodings,
+            )?)
         };
 
         let response = response.map(|body| {
-            if expect_additional_trailers {
+            if let Some(encoding) = encoding {
                 Streaming::new_response(
                     decoder,
                     body,
@@ -515,5 +511,66 @@ impl<T: fmt::Debug> fmt::Debug for Grpc<T> {
                 &self.config.max_encoding_message_size,
             )
             .finish()
+    }
+}
+
+const GRPC_CONTENT_TYPE_PREFIX: &[u8] = b"application/grpc";
+
+fn is_grpc_content_type(headers: &http::HeaderMap) -> bool {
+    if let Some(val) = headers.get(CONTENT_TYPE) {
+        let bytes = val.as_bytes();
+        let prefix_len = GRPC_CONTENT_TYPE_PREFIX.len();
+        if bytes.len() >= prefix_len
+            && bytes[..prefix_len].eq_ignore_ascii_case(GRPC_CONTENT_TYPE_PREFIX)
+        {
+            // The gRPC spec defines `application/grpc` optionally followed by `+subtype` or `;params`.
+            // We also allow `-` to support `tonic-web` media types (e.g. `application/grpc-web`),
+            // as well as linear whitespace before parameters.
+            return bytes.len() == prefix_len
+                || matches!(bytes[prefix_len], b'+' | b';' | b'-' | b' ' | b'\t');
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::header::CONTENT_TYPE;
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn test_is_grpc_content_type() {
+        let headers = HeaderMap::new();
+        assert!(!is_grpc_content_type(&headers));
+
+        let valid = [
+            "application/grpc",
+            "Application/grpc",
+            "APPLICATION/GRPC",
+            "application/grpc+proto",
+            "application/grpc+json",
+            "application/grpc; charset=utf-8",
+            "application/grpc ; charset=utf-8",
+            "application/grpc\t; charset=utf-8",
+            "application/grpc ",
+            "application/grpc\t",
+            "application/grpc-web",
+            "application/grpc-web+proto",
+        ];
+
+        for ct in valid {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            assert!(is_grpc_content_type(&headers), "expected valid: {ct:?}");
+        }
+
+        let invalid = ["text/html", "application/json", "application/grpcextra"];
+
+        for ct in invalid {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            assert!(!is_grpc_content_type(&headers), "expected invalid: {ct:?}");
+        }
     }
 }

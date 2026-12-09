@@ -44,7 +44,7 @@ const ENDPOINT: &str = "dns:///pubsub.googleapis.com";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    _ = rustls::crypto::ring::default_provider().install_default();
+    _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let project = std::env::args()
         .nth(1)
         .ok_or_else(|| "Expected a project name as the first argument.".to_string())?;

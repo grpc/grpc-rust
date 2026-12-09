@@ -402,8 +402,8 @@ mod test {
         env.expect_failing_picker(&connection_error);
         let resolver_error = String::from("resolver error");
         assert!(env.send_resolver_error(resolver_error.clone()).is_err());
-        env.expect_request_resolution();
         env.expect_failing_picker(&resolver_error);
+        env.expect_no_events();
     }
 
     // The resolver's resolution note is passed to each child, so it appears in
@@ -514,6 +514,9 @@ mod test {
         let subchannel_being_removed = subchannels[1].clone();
         let error = "endpoint down";
         env.move_subchannel_to_transient_failure(&subchannels[1], error);
+        // The endpoint's pick_first child lost its connection, so it requests
+        // re-resolution.
+        env.expect_request_resolution();
 
         let new_picker = env.verify_roundrobin_ready_picker();
 

@@ -14,10 +14,10 @@ version = "0.14.9"
 rust-version = { workspace = true }
 
 [dependencies]
-prettyplease = { version = "0.2" }
-proc-macro2 = "1.0"
-quote = "1.0"
-syn = "2.0"
+prettyplease = { workspace = true }
+proc-macro2 = { workspace = true, default-features = true }
+quote = { workspace = true, default-features = true }
+syn = { workspace = true, default-features = true }
 
 [features]
 default = ["transport"]

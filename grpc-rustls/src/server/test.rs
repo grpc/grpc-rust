@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::Once;
 
 use rustls::HandshakeKind;
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::ServerName;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncReadExt;
@@ -65,7 +65,7 @@ fn endpoint_from_tcp(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, Str
 
 fn init_provider() {
     INIT.call_once(|| {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
     });
 }
 

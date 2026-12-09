@@ -19,6 +19,6 @@ exclude = ["examples"]
 [dependencies]
 
 [build-dependencies]
-cmake = "0.1"
+cmake = { workspace = true }
 
 [lints]

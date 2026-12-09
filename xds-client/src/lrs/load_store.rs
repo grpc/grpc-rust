@@ -83,11 +83,14 @@ pub(super) struct LoadStoreInner {
     // TODO: Add a worker handle that stops the worker when dropped.
 }
 
-/// Opaque: printing the registry would list the counters of every cluster and
-/// locality, while holding the registry's lock.
+/// Prints only the address of the registry, which identifies the LRS server's
+/// store: printing its contents would lock it, and list the counters of every
+/// cluster and locality.
 impl fmt::Debug for LoadStoreInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoadStoreInner").finish_non_exhaustive()
+        f.debug_struct("LoadStoreInner")
+            .field("registry", &Arc::as_ptr(&self.registry))
+            .finish()
     }
 }
 
@@ -135,9 +138,20 @@ impl LoadStore {
 
 /// Records stats for one (cluster, EDS service) that aren't specific to a
 /// locality. Cheap to clone.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClusterLevelStats {
     counters: Arc<ClusterLevelCounters>,
+}
+
+/// Prints only the address of the counters, which is the same for all the
+/// recorders of a cluster: printing their contents would lock the categorized
+/// drops.
+impl fmt::Debug for ClusterLevelStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterLevelStats")
+            .field("counters", &Arc::as_ptr(&self.counters))
+            .finish()
+    }
 }
 
 impl ClusterLevelStats {
@@ -234,7 +248,9 @@ pub enum CallOutcome {
 }
 
 /// Counters of a [`ClusterLevelStats`].
-#[derive(Debug, Default)]
+///
+/// Deliberately not `Debug`: formatting the mutex would lock it.
+#[derive(Default)]
 struct ClusterLevelCounters {
     uncategorized_drops: AtomicU64,
     /// Locked only by `record_drop` and snapshots.

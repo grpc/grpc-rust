@@ -18,17 +18,17 @@ async-stream = { workspace = true }
 grpc = { workspace = true }
 grpc-protobuf = { workspace = true }
 grpc-rustls = { workspace = true }
-grpc-tokio = { workspace = true, default-features = true }
+grpc-tokio = { workspace = true }
 hdrhistogram = { workspace = true }
 pico-args = { workspace = true }
 prost = { workspace = true, default-features = true }
-prost-types = { workspace = true, default-features = true }
+prost-types = { workspace = true }
 protobuf = { workspace = true }
 protobuf-well-known-types = { workspace = true }
-rustls = { workspace = true, default-features = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
-tokio-stream = { workspace = true, default-features = true, features = ["net", "sync"] }
-tonic = { workspace = true, default-features = true, features = ["tls-aws-lc"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["codegen", "router", "server", "tls-aws-lc"] }
 tonic-prost = { workspace = true }
 
 
@@ -39,6 +39,6 @@ nix = { workspace = true, features = ["resource"] }
 grpc-protobuf-build = { workspace = true, default-features = true }
 protobuf-well-known-types = { workspace = true }
 protoc-gen-grpc-rust = { workspace = true }
-tonic-prost-build = { workspace = true, default-features = true }
+tonic-prost-build = { workspace = true }
 
 [lints]

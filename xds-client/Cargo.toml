@@ -12,14 +12,14 @@ publish = true
 workspace = true
 
 [dependencies]
-bytes = { workspace = true, default-features = true }
-thiserror = { workspace = true, default-features = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros"] }
 rand = { workspace = true, features = ["thread_rng"] }
 
 # Optional dependencies for tonic transport
-tonic = { version = "0.14.6", optional = true }
-tokio-stream = { workspace = true, default-features = true, optional = true }
+tonic = { version = "0.14.6", default-features = false, optional = true }
+tokio-stream = { workspace = true, optional = true }
 http = { workspace = true, default-features = true, optional = true }
 
 # Optional dependencies for prost codec
@@ -31,6 +31,7 @@ default = ["transport-tonic", "codegen-prost"]
 transport-tonic = [
     "rt-tokio",
     "dep:tonic",
+    "tonic/channel",
     "tonic/codegen",
     "dep:tokio-stream",
     "dep:http",

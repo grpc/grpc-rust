@@ -572,6 +572,7 @@ mod tests {
     use grpc::client::CallOptions;
     use grpc::client::RequestHeaders;
     use grpc::metadata::MetadataMap;
+    use grpc::rt::test_runtime;
 
     use super::*;
     use crate::resource::ClusterResource;
@@ -1377,7 +1378,7 @@ mod tests {
         let scheduler = Arc::new(MockScheduler::default());
         let policy = ClusterImplBuilder.build(LbPolicyOptions {
             work_scheduler: Arc::clone(&scheduler) as Arc<dyn WorkScheduler>,
-            runtime: grpc_tokio::runtime(),
+            runtime: test_runtime(),
         });
         let controller = MockChannelController { latest_state: None };
         (policy, scheduler, controller)

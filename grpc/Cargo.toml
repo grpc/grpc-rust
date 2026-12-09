@@ -40,7 +40,7 @@ base64 = { workspace = true, default-features = true }
 bytes = { workspace = true, default-features = true }
 flate2 = { workspace = true, features = ["zlib-rs"], optional = true }
 http = { workspace = true, default-features = true }
-httparse = { workspace = true, default-features = true }
+httparse = { workspace = true }
 http-body = { workspace = true }
 hyper = { workspace = true, features = ["client", "server", "http2"] }
 hyper-util = { workspace = true, features = ["client-proxy"] }
@@ -48,14 +48,14 @@ itoa = { workspace = true }
 parking_lot = { workspace = true }
 percent-encoding = { workspace = true, default-features = true }
 pin-project-lite = { workspace = true }
-rand = { workspace = true, default-features = true }
+rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true, default-features = true, features = ["derive"] }
 serde_json = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["sync", "macros"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["codegen", "h2"] }
 trait-variant = { workspace = true }
-url = { workspace = true, default-features = true }
+url = { workspace = true }
 
 [dev-dependencies]
 h2 = { workspace = true }

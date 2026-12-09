@@ -30,6 +30,13 @@ cargo update -p moka@0.12.0 --precise 0.12.3
 # `u64::div_ceil` shadows `num_integer::Integer::div_ceil`).
 cargo update -p num-bigint@0.4.0 --precise 0.4.2
 
+# rustls-native-certs (through 0.8.5) declares schannel = "0.1" but uses
+# `ValidUses`, `CertContext::valid_uses`, and `CertContext::to_der`, which were
+# added in schannel 0.1.8.  0.1.8 and 0.1.9 require a mutable `CertStore`, and
+# 0.1.10 through 0.1.13 fail to enable the winapi features they need, so 0.1.14
+# is the first version that works.
+cargo update -p schannel@0.1.0 --precise 0.1.14
+
 # idna depends on idna_adapter = "1", and idna_adapter 1.0.x is intentionally
 # a no-op that rejects all non-ASCII domain names.  1.1.0 is the first version
 # with a real (unicode-rs) backend.

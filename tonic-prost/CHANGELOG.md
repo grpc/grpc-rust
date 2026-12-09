@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.10](https://github.com/grpc/grpc-rust/compare/tonic-prost-v0.14.9...tonic-prost-v0.14.10) - 2026-12-09
+
+### Fixed
+
+- gate oversized prost codec test on 64-bit targets ([#2901](https://github.com/grpc/grpc-rust/pull/2901))
+
+### Other
+
+- declare all dependencies in [workspace.dependencies]
+- updates for Rust 1.100 warnings ([#3063](https://github.com/grpc/grpc-rust/pull/3063))
+
 ## [0.14.7](https://github.com/grpc/grpc-rust/compare/tonic-prost-v0.14.6...tonic-prost-v0.14.7) - 2026-10-26
 
 ### Fixed

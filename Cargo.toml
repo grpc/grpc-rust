@@ -56,10 +56,10 @@ grpc-protobuf-build = { path = "grpc-protobuf-build", version = "0.10.0", defaul
 grpc-rustls = { path = "grpc-rustls", version = "0.10.0", default-features = false }
 grpc-tokio = { path = "grpc-tokio", default-features = false }
 protoc-gen-grpc-rust = { path = "protoc-gen-grpc-rust", version = "0.10.0", default-features = false }
-tonic = { path = "tonic", version = "0.14.9", default-features = false }
-tonic-build = { path = "tonic-build", version = "0.14.9", default-features = false }
+tonic = { path = "tonic", version = "0.14.10", default-features = false }
+tonic-build = { path = "tonic-build", version = "0.14.10", default-features = false }
 tonic-health = { path = "tonic-health", default-features = false }
-tonic-prost = { path = "tonic-prost", version = "0.14.9", default-features = false }
+tonic-prost = { path = "tonic-prost", version = "0.14.10", default-features = false }
 tonic-prost-build = { path = "tonic-prost-build", default-features = false }
 tonic-reflection = { path = "tonic-reflection", default-features = false }
 tonic-types = { path = "tonic-types", default-features = false }

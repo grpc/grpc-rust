@@ -79,7 +79,10 @@ pub struct LoadStore {
 
 /// State shared by all the clones of a [`LoadStore`].
 pub(super) struct LoadStoreInner {
-    /// Shared with the worker's `LoadReporter`.
+    /// Shared with the worker's `LoadReporter`, hence its own `Arc`: the
+    /// reporter can't hold the `LoadStoreInner` instead. Dropping the last
+    /// `LoadStoreInner` is what will stop the worker (see the TODO below),
+    /// which still needs the registry after that, to send a final report.
     registry: Arc<Mutex<Registry>>,
     // TODO: Add a worker handle that stops the worker when dropped.
 }

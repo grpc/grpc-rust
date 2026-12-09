@@ -289,7 +289,7 @@ impl ClusterImplPolicy {
         };
 
         // The counter is keyed by the raw CDS `eds_service_name` (empty if
-        // unset), matching other gRPC implementations (gRFC A32).
+        // unset).
         let eds_service_name = match &cluster_config.cluster.discovery {
             ClusterDiscovery::Eds {
                 raw_eds_service_name,

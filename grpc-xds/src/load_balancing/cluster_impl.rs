@@ -55,6 +55,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use grpc::__unstable::client::load_balancing::ChannelController;
+use grpc::__unstable::client::load_balancing::FailingPicker;
 use grpc::__unstable::client::load_balancing::LbConfigJson;
 use grpc::__unstable::client::load_balancing::LbPolicy;
 use grpc::__unstable::client::load_balancing::LbPolicyBuilder;
@@ -361,7 +362,7 @@ impl LbPolicy for ClusterImplPolicy {
                 self.cluster_data = None;
                 channel_controller.update_picker(LbState {
                     connectivity_state: ConnectivityState::TransientFailure,
-                    picker: Arc::new(FailurePicker { error: err.clone() }),
+                    picker: Arc::new(FailingPicker { error: err.clone() }),
                 });
                 return Err(err);
             }
@@ -464,7 +465,7 @@ struct ClusterImplPicker {
 
 impl Picker for ClusterImplPicker {
     fn pick(&self, options: PickOptions<'_>) -> PickResult {
-        // 1. EDS drop check: evaluate categories sequentially.
+        // EDS drop check: evaluate categories sequentially.
         for drop_overload in self.drop_overloads.iter() {
             if should_drop(drop_overload.requests_per_million) {
                 // TODO: record categorized drop via LRS `ClusterDropStats::add_call_dropped`
@@ -476,14 +477,14 @@ impl Picker for ClusterImplPicker {
             }
         }
 
-        // 2. Delegate to child picker. Non-Pick results (Queue, Fail, Drop) do
-        //    not consume circuit-breaker capacity.
+        // Delegate to child picker. Non-Pick results (Queue, Fail, Drop) do
+        // not consume circuit-breaker capacity.
         let mut pick = match self.child_picker.pick(options) {
             PickResult::Pick(pick) => pick,
             other => return other,
         };
 
-        // 3. Circuit breaking check.
+        // Circuit breaking check.
         //
         // gRFC A32 specifies that the counter is incremented when the call
         // starts on the subchannel. The slot is acquired here, at pick time,
@@ -510,10 +511,11 @@ impl Picker for ClusterImplPicker {
             ));
         };
 
-        // 4. Wrap the completion callback to release the in-flight slot when
-        //    the RPC finishes, preserving any callback set by the child. If
-        //    the callback is dropped without being invoked, dropping the
-        //    captured guard still releases the slot.
+        // Wrap the completion callback to release the in-flight slot when
+        // the RPC finishes, preserving any callback set by the child. If
+        // the callback is dropped without being invoked, dropping the
+        // captured guard still releases the slot.
+        //
         // TODO: record locality call completion in LRS `ClusterLocalityStats`
         // using `outcome.status()` and ORCA metrics from
         // `outcome.trailing_metadata()`, apply `:authority` host rewrite if
@@ -547,20 +549,6 @@ fn should_drop_with_sample(requests_per_million: u32, sample: u32) -> bool {
     sample < requests_per_million
 }
 
-#[derive(Debug)]
-struct FailurePicker {
-    error: String,
-}
-
-impl Picker for FailurePicker {
-    fn pick(&self, _options: PickOptions<'_>) -> PickResult {
-        PickResult::Fail(StatusError::new(
-            StatusCodeError::Unavailable,
-            self.error.clone(),
-        ))
-    }
-}
-
 /// Registers `xds_cluster_impl_experimental` in the global LB policy registry.
 pub(crate) fn reg() {
     GLOBAL_LB_REGISTRY.add_builder(ClusterImplBuilder);
@@ -576,6 +564,7 @@ mod tests {
     use grpc::__unstable::client::load_balancing::CallOutcome;
     use grpc::__unstable::client::load_balancing::CompletionCallback;
     use grpc::__unstable::client::load_balancing::Pick;
+    use grpc::__unstable::client::load_balancing::QueuingPicker;
     use grpc::__unstable::client::load_balancing::round_robin::POLICY_NAME as RR_POLICY_NAME;
     use grpc::__unstable::client::load_balancing::subchannel::ForwardingSubchannel;
     use grpc::__unstable::client::name_resolution::Endpoint;
@@ -1562,15 +1551,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct QueuingChildPicker;
-
-    impl Picker for QueuingChildPicker {
-        fn pick(&self, _options: PickOptions<'_>) -> PickResult {
-            PickResult::Queue
-        }
-    }
-
     #[derive(Debug, Default)]
     struct MockScheduler {
         queued_work: Mutex<Vec<Option<WorkData>>>,
@@ -1634,12 +1614,12 @@ mod tests {
                 self.is_idle.store(true, Ordering::Release);
                 channel_controller.update_picker(LbState {
                     connectivity_state: ConnectivityState::Idle,
-                    picker: Arc::new(QueuingChildPicker),
+                    picker: Arc::new(QueuingPicker),
                 });
             } else if config.start_connecting {
                 channel_controller.update_picker(LbState {
                     connectivity_state: ConnectivityState::Connecting,
-                    picker: Arc::new(QueuingChildPicker),
+                    picker: Arc::new(QueuingPicker),
                 });
             } else {
                 channel_controller.update_picker(LbState {
@@ -1665,7 +1645,7 @@ mod tests {
             if self.is_idle.swap(false, Ordering::AcqRel) {
                 channel_controller.update_picker(LbState {
                     connectivity_state: ConnectivityState::Connecting,
-                    picker: Arc::new(QueuingChildPicker),
+                    picker: Arc::new(QueuingPicker),
                 });
                 self.work_scheduler.schedule_work(None);
             }

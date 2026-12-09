@@ -72,9 +72,7 @@ pub(crate) enum ClusterDiscovery {
         /// `eds_service_name` unset, it is resolved to the cluster name.
         eds_service_name: String,
         /// `eds_service_name` exactly as set in the CDS resource (empty if
-        /// unset). Used where gRPC must match other implementations' keys:
-        /// the circuit-breaker counter key (gRFC A32) and the LRS
-        /// `cluster_service_name`.
+        /// unset). Needed for LRS.
         raw_eds_service_name: String,
     },
     /// Endpoints are discovered via DNS resolution of a single target.

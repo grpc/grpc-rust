@@ -213,12 +213,15 @@ pub(crate) struct CacheKey {
 }
 
 impl CacheKey {
-    /// Returns the total length of the keys and values, in bytes.
-    pub(crate) fn content_len(&self) -> usize {
-        self.key_values
+    /// Returns the bytes this key holds on the heap: the slice of key/value
+    /// pairs plus the contents of each key and value.
+    pub(crate) fn heap_size(&self) -> usize {
+        let contents: usize = self
+            .key_values
             .iter()
             .map(|(key, value)| key.len() + value.len())
-            .sum()
+            .sum();
+        size_of_val(&*self.key_values) + contents
     }
 }
 
@@ -1194,6 +1197,17 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_heap_size_counts_pairs_and_contents() {
+        let pair_size = size_of::<(Box<str>, Box<str>)>();
+        assert_eq!(cache_key_from(&[]).heap_size(), 0);
+        // The keys and values are 5 bytes in total.
+        assert_eq!(
+            cache_key_from(&[("a", "bc"), ("d", "e")]).heap_size(),
+            2 * pair_size + 5
+        );
+    }
+
+    #[test]
     fn key_map_finds_cache_keys_in_maps() {
         struct TestCase {
             name: &'static str,
@@ -1222,8 +1236,11 @@ mod tests {
         let first = cache_key_from(&[("k1", "v1"), ("k2", "v2")]);
         let empty = cache_key_from(&[]);
         let mut hash_map = HashMap::new();
-        hash_map.insert(first, 1);
-        hash_map.insert(empty, 2);
+        hash_map.insert(first.clone(), 1);
+        hash_map.insert(empty.clone(), 2);
+        let mut lru_cache = lru::LruCache::unbounded();
+        lru_cache.put(first, 1);
+        lru_cache.put(empty, 2);
 
         let metadata = MetadataMap::new();
         for case in cases {
@@ -1231,6 +1248,7 @@ mod tests {
             let key_map = map.build_key_map("/s/m", &metadata, "dummy-host");
             let key: &dyn CacheKeyRef = &key_map;
             assert_eq!(hash_map.get(key).copied(), case.want, "case {}", case.name);
+            assert_eq!(lru_cache.get(key).copied(), case.want, "case {}", case.name);
         }
     }
 }

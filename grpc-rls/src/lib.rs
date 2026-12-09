@@ -33,6 +33,12 @@ mod adaptive;
 
 #[allow(
     dead_code,
+    reason = "no caller until the RLS LB policy is implemented."
+)]
+mod cache;
+
+#[allow(
+    dead_code,
     reason = "no caller until the RLS LB policy config and picker are implemented."
 )]
 mod keys;

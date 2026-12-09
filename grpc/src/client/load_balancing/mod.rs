@@ -47,6 +47,7 @@ pub(crate) mod weighted_target;
 
 mod sampling;
 
+pub mod always_idle;
 pub mod child_manager;
 pub mod endpoint_filtering;
 pub mod graceful_switch;
@@ -69,6 +70,7 @@ static START: Once = Once::new();
 /// Only the first call has an effect; any additional ones are ignored.
 pub(crate) fn register() {
     START.call_once(|| {
+        always_idle::reg();
         least_request::reg();
         pick_first::reg();
         priority::reg();

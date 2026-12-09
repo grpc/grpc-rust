@@ -67,6 +67,8 @@ use grpc::__unstable::client::load_balancing::PickResult;
 use grpc::__unstable::client::load_balancing::Picker;
 use grpc::__unstable::client::load_balancing::WorkData;
 use grpc::__unstable::client::load_balancing::WorkScheduler;
+use grpc::__unstable::client::load_balancing::always_idle;
+use grpc::__unstable::client::load_balancing::always_idle::AlwaysIdleConfig;
 use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchLbConfig;
 use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchPolicy;
 use grpc::__unstable::client::load_balancing::registry::GLOBAL_LB_REGISTRY;
@@ -355,10 +357,26 @@ impl LbPolicy for ClusterImplPolicy {
         let cluster_data = match self.extract_cluster_data(&update, &config.cluster) {
             Ok(data) => data,
             Err(err) => {
-                // The child policy is intentionally left running so it can
-                // resume without reconnecting once a valid update arrives.
-                // While `cluster_data` is `None`, `update_picker` ignores the
-                // child's picker updates, so the failure picker stays in place.
+                // Shut down the child policy by switching to `always_idle`.
+                // Intercept its picker update so we clear `self.child_state`
+                // without emitting an intermediate Idle picker to the channel.
+                let gs_config = GracefulSwitchLbConfig::new(
+                    GLOBAL_LB_REGISTRY
+                        .get_policy(always_idle::POLICY_NAME)
+                        .expect("always_idle policy must be registered"),
+                    Arc::new(AlwaysIdleConfig),
+                );
+                let mut _child_updated = false;
+                {
+                    let mut intercepting = InterceptingController {
+                        inner: channel_controller,
+                        child_state: &mut self.child_state,
+                        updated: &mut _child_updated,
+                    };
+                    let _ = self
+                        .child
+                        .resolver_update(update, &gs_config, &mut intercepting);
+                }
                 self.cluster_data = None;
                 channel_controller.update_picker(LbState {
                     connectivity_state: ConnectivityState::TransientFailure,
@@ -717,6 +735,182 @@ mod tests {
             ConnectivityState::TransientFailure
         );
         assert_fails_unavailable(&state.picker, "aggregate cluster");
+    }
+
+    #[test]
+    fn failed_cluster_extraction_shuts_down_child_policy_and_recovers() {
+        #[derive(Debug)]
+        struct DropTrackingChild {
+            live: Arc<AtomicUsize>,
+            work_calls: Arc<AtomicUsize>,
+            work_scheduler: Arc<dyn WorkScheduler>,
+        }
+
+        impl Drop for DropTrackingChild {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        impl LbPolicy for DropTrackingChild {
+            type LbConfig = ();
+
+            fn resolver_update(
+                &mut self,
+                _update: ResolverUpdate,
+                _config: &Self::LbConfig,
+                channel_controller: &mut dyn ChannelController,
+            ) -> Result<(), String> {
+                // Queue two work items so the test can deliver one while shut
+                // down and another after a new child policy is created.
+                self.work_scheduler.schedule_work(None);
+                self.work_scheduler.schedule_work(None);
+                channel_controller.update_picker(LbState {
+                    connectivity_state: ConnectivityState::Ready,
+                    picker: Arc::new(ReadyChildPicker),
+                });
+                Ok(())
+            }
+
+            fn work(
+                &mut self,
+                _data: Option<WorkData>,
+                channel_controller: &mut dyn ChannelController,
+            ) {
+                self.work_calls.fetch_add(1, Ordering::AcqRel);
+                channel_controller.update_picker(LbState {
+                    connectivity_state: ConnectivityState::Ready,
+                    picker: Arc::new(ReadyChildPicker),
+                });
+            }
+
+            fn exit_idle(&mut self, _channel_controller: &mut dyn ChannelController) {}
+        }
+
+        #[derive(Debug)]
+        struct DropTrackingChildBuilder {
+            created: Arc<AtomicUsize>,
+            live: Arc<AtomicUsize>,
+            work_calls: Arc<AtomicUsize>,
+        }
+
+        impl LbPolicyBuilder for DropTrackingChildBuilder {
+            type LbPolicy = DropTrackingChild;
+
+            fn build(&self, options: LbPolicyOptions) -> Self::LbPolicy {
+                self.created.fetch_add(1, Ordering::AcqRel);
+                self.live.fetch_add(1, Ordering::AcqRel);
+                DropTrackingChild {
+                    live: Arc::clone(&self.live),
+                    work_calls: Arc::clone(&self.work_calls),
+                    work_scheduler: options.work_scheduler,
+                }
+            }
+
+            fn name(&self) -> &'static str {
+                "test_cluster_impl_drop_tracking_child"
+            }
+
+            fn parse_config(&self, _config: &LbConfigJson) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let created = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let work_calls = Arc::new(AtomicUsize::new(0));
+        GLOBAL_LB_REGISTRY.add_builder(DropTrackingChildBuilder {
+            created: Arc::clone(&created),
+            live: Arc::clone(&live),
+            work_calls: Arc::clone(&work_calls),
+        });
+
+        let (mut policy, scheduler, mut controller) = setup_test_policy();
+        let cfg = parse_test_config(
+            "cluster_teardown",
+            "test_cluster_impl_drop_tracking_child",
+            serde_json::json!({}),
+        );
+
+        // Initial valid update creates and runs the child policy.
+        let valid_update =
+            update_with_leaf_eds_cluster("cluster_teardown", "eds_teardown", 10, Vec::new());
+        policy
+            .resolver_update(valid_update.clone(), &cfg, &mut controller)
+            .unwrap();
+        assert_eq!(created.load(Ordering::Acquire), 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        let state = controller.latest_state.take().expect("ready state");
+        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
+        controller.picker_updates.clear();
+
+        let mut stale_work = std::mem::take(&mut *scheduler.queued_work.lock().unwrap());
+        assert_eq!(stale_work.len(), 2);
+        let stale_work_1 = stale_work.pop().unwrap();
+        let stale_work_2 = stale_work.pop().unwrap();
+
+        // A subsequent update that fails cluster extraction must shut down the
+        // child policy and emit only TransientFailure (no intermediate Idle).
+        let err = policy
+            .resolver_update(ResolverUpdate::default(), &cfg, &mut controller)
+            .unwrap_err();
+        assert!(err.contains("missing XdsConfig attribute"), "got: {err}");
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "child policy should be dropped when cluster extraction fails"
+        );
+        assert_eq!(
+            controller.picker_updates,
+            vec![ConnectivityState::TransientFailure]
+        );
+        let state = controller.latest_state.take().expect("failure state");
+        assert_fails_unavailable(&state.picker, "missing XdsConfig attribute");
+
+        // Stale work from the dropped child and exit_idle are safely ignored.
+        policy.work(stale_work_1, &mut controller);
+        policy.exit_idle(&mut controller);
+        assert_eq!(work_calls.load(Ordering::Acquire), 0);
+        assert!(controller.latest_state.is_none());
+
+        // A subsequent valid update creates a fresh child policy and recovers.
+        policy
+            .resolver_update(valid_update, &cfg, &mut controller)
+            .unwrap();
+        assert_eq!(created.load(Ordering::Acquire), 2);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        let state = controller.latest_state.take().expect("recovered state");
+        assert_eq!(state.connectivity_state, ConnectivityState::Ready);
+        let req = RequestHeaders::new();
+        let opts = CallOptions::new();
+        let pick = state
+            .picker
+            .pick(PickOptions::new(&req, &opts))
+            .unwrap_pick();
+        complete_ok(pick);
+
+        // Stale work from the dropped first child is still ignored after
+        // recovery, while work from the new child is delivered.
+        policy.work(stale_work_2, &mut controller);
+        assert_eq!(work_calls.load(Ordering::Acquire), 0);
+        assert!(controller.latest_state.is_none());
+
+        let new_work = scheduler
+            .queued_work
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("work from new child");
+        policy.work(new_work, &mut controller);
+        assert_eq!(work_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            controller
+                .latest_state
+                .take()
+                .expect("updated state")
+                .connectivity_state,
+            ConnectivityState::Ready
+        );
     }
 
     #[test]
@@ -1380,7 +1574,10 @@ mod tests {
             work_scheduler: Arc::clone(&scheduler) as Arc<dyn WorkScheduler>,
             runtime: test_runtime(),
         });
-        let controller = MockChannelController { latest_state: None };
+        let controller = MockChannelController {
+            latest_state: None,
+            picker_updates: Vec::new(),
+        };
         (policy, scheduler, controller)
     }
 
@@ -1565,6 +1762,7 @@ mod tests {
 
     struct MockChannelController {
         latest_state: Option<LbState>,
+        picker_updates: Vec<ConnectivityState>,
     }
 
     impl ChannelController for MockChannelController {
@@ -1582,6 +1780,7 @@ mod tests {
         }
 
         fn update_picker(&mut self, update: LbState) {
+            self.picker_updates.push(update.connectivity_state);
             self.latest_state = Some(update);
         }
 

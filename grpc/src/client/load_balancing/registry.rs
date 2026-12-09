@@ -81,6 +81,7 @@ impl Default for LbPolicyRegistry {
 
 pub static GLOBAL_LB_REGISTRY: LazyLock<LbPolicyRegistry> = LazyLock::new(|| {
     let registry = LbPolicyRegistry::new();
+    registry.add_builder(super::always_idle::AlwaysIdleBuilder);
     registry.add_builder(super::pick_first::PickFirstBuilder {});
     registry.add_builder(super::round_robin::RoundRobinBuilder {});
     registry

@@ -1287,9 +1287,9 @@ mod tests {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 
         let listener = Http2Listener::tcp(socket, creds, test_runtime())
+            .unwrap()
             .with_config(config)
-            .build()
-            .unwrap();
+            .build();
 
         let local_addr = listener.local_addr();
         let tcp_addr = (local_addr as &dyn Any)

@@ -145,7 +145,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             };
 
             let socket = std::net::TcpListener::bind(addr)?;
-            let listener = Http2Listener::tcp(socket, creds, grpc_tokio::runtime()).build()?;
+            let listener = Http2Listener::tcp(socket, creds, grpc_tokio::runtime())?.build();
             server.serve(listener).await?;
         }
     };

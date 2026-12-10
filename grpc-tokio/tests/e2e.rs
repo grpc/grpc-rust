@@ -162,8 +162,8 @@ async fn bind_server(rt: GrpcRuntime) -> (u16, impl Future<Output = ()> + Send) 
     let server = Server::builder().add_service(EchoService).build();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listener = Http2Listener::tcp(socket, Arc::new(LocalServerCredentials::new()), rt)
-        .build()
-        .unwrap();
+        .unwrap()
+        .build();
     let port = (listener.local_addr() as &dyn Any)
         .downcast_ref::<TcpAddress>()
         .expect("expected a TcpAddress")

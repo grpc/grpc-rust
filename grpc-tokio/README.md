@@ -9,9 +9,9 @@ runtime to pass to the `grpc` APIs that take one:
 let rt = grpc_tokio::runtime();
 let channel = Channel::builder(target, credentials, rt.clone()).build();
 let socket = std::net::TcpListener::bind(addr)?;
-let listener = Http2Listener::tcp(socket, creds, rt)
+let listener = Http2Listener::tcp(socket, creds, rt)?
     .with_config(config)
-    .build()?;
+    .build();
 let server = Server::builder().add_service(service).build();
 server.serve(listener).await?;
 ```

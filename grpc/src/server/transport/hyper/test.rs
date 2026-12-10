@@ -1673,8 +1673,8 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
         Arc::new(crate::credentials::LocalServerCredentials::new()),
         rt.clone(),
     )
-    .build()
-    .unwrap();
+    .unwrap()
+    .build();
     let (info_tx, info_rx) = oneshot::channel();
     let handler = Arc::new(CaptureConnectionInfoHandle {
         tx: Mutex::new(Some(info_tx)),

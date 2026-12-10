@@ -39,16 +39,16 @@ use crate::server::http2_config::Http2Config;
 /// A gRPC [`Listener`] that accepts HTTP/2 connections on a socket.
 ///
 /// The socket is bound and configured by the caller, e.g. with
-/// [`TcpListener::bind`] or with a crate like `socket2` to set
-/// options such as `SO_REUSEPORT`. Pass it to [`Http2Listener::tcp`] or
-/// [`Http2Listener::unix`], optionally configure the listener, then call
+/// [`TcpListener::bind`] or with a crate like `socket2` to set options such as
+/// `SO_REUSEPORT`. Pass it to [`Http2Listener::tcp`] or `Http2Listener::unix`
+/// (Unix only), optionally configure the listener, then call
 /// [`Http2ListenerBuilder::build`]:
 ///
 /// ```ignore
 /// let socket = TcpListener::bind(addr)?;
-/// let listener = Http2Listener::tcp(socket, creds, runtime)
+/// let listener = Http2Listener::tcp(socket, creds, runtime)?
 ///     .with_config(config)
-///     .build()?;
+///     .build();
 /// ```
 ///
 /// Each listener has its own server credentials, [`Http2Config`], and
@@ -77,57 +77,66 @@ impl Http2Listener {
         }
     }
 
-    /// Returns a builder for an HTTP/2 listener on a bound TCP socket.
+    /// Returns a builder for an HTTP/2 listener on a bound TCP socket,
+    /// registering the socket with `runtime`.
     ///
     /// `creds` specifies the server-side credentials (e.g. TLS certificates)
     /// used for every connection accepted by this listener. `runtime` is used
     /// to accept and drive connections. `socket` may be in blocking or
     /// non-blocking mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the runtime can't adopt the socket.
     pub fn tcp(
         socket: TcpListener,
         creds: Arc<dyn ServerCredentials>,
         runtime: GrpcRuntime,
-    ) -> Http2ListenerBuilder {
-        Http2ListenerBuilder::new(Socket::Tcp(socket), creds, runtime)
+    ) -> Result<Http2ListenerBuilder, String> {
+        let listener = runtime.tcp_listener_from_std(socket)?;
+        Ok(Http2ListenerBuilder::new(listener, creds, runtime))
     }
 
-    /// Returns a builder for an HTTP/2 listener on a bound Unix socket.
+    /// Returns a builder for an HTTP/2 listener on a bound Unix socket,
+    /// registering the socket with `runtime`.
     ///
     /// `creds` specifies the server-side credentials used for every connection
     /// accepted by this listener. `runtime` is used to accept and drive
     /// connections. `socket` may be in blocking or non-blocking mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the runtime can't adopt the socket.
     #[cfg(unix)]
     pub fn unix(
         socket: UnixListener,
         creds: Arc<dyn ServerCredentials>,
         runtime: GrpcRuntime,
-    ) -> Http2ListenerBuilder {
-        Http2ListenerBuilder::new(Socket::Unix(socket), creds, runtime)
+    ) -> Result<Http2ListenerBuilder, String> {
+        let listener = runtime.unix_listener_from_std(socket)?;
+        Ok(Http2ListenerBuilder::new(listener, creds, runtime))
     }
-}
-
-/// The bound socket an [`Http2ListenerBuilder`] accepts connections on.
-enum Socket {
-    Tcp(TcpListener),
-    #[cfg(unix)]
-    Unix(UnixListener),
 }
 
 /// Configures an [`Http2Listener`] before creating it.
 ///
-/// Created by [`Http2Listener::tcp`] or [`Http2Listener::unix`].
+/// Created by [`Http2Listener::tcp`] or `Http2Listener::unix` (Unix only).
 #[must_use = "call `build` to create the listener"]
 pub struct Http2ListenerBuilder {
-    socket: Socket,
+    listener: Box<dyn EndpointListener>,
     creds: Arc<dyn ServerCredentials>,
     config: Http2Config,
     runtime: GrpcRuntime,
 }
 
 impl Http2ListenerBuilder {
-    fn new(socket: Socket, creds: Arc<dyn ServerCredentials>, runtime: GrpcRuntime) -> Self {
+    fn new(
+        listener: Box<dyn EndpointListener>,
+        creds: Arc<dyn ServerCredentials>,
+        runtime: GrpcRuntime,
+    ) -> Self {
         Self {
-            socket,
+            listener,
             creds,
             config: Http2Config::default(),
             runtime,
@@ -140,24 +149,9 @@ impl Http2ListenerBuilder {
         self
     }
 
-    /// Creates the listener, registering the socket with the runtime.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the runtime can't adopt the socket, e.g. because it
-    /// doesn't support Unix sockets.
-    pub fn build(self) -> Result<Http2Listener, String> {
-        let listener = match self.socket {
-            Socket::Tcp(socket) => self.runtime.tcp_listener_from_std(socket)?,
-            #[cfg(unix)]
-            Socket::Unix(socket) => self.runtime.unix_listener_from_std(socket)?,
-        };
-        Ok(Http2Listener::new(
-            listener,
-            self.creds,
-            self.config,
-            self.runtime,
-        ))
+    /// Creates the listener.
+    pub fn build(self) -> Http2Listener {
+        Http2Listener::new(self.listener, self.creds, self.config, self.runtime)
     }
 }
 
@@ -254,8 +248,8 @@ mod tests {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let bound_addr = socket.local_addr().unwrap();
         let listener = Http2Listener::tcp(socket, local_creds(), rt.clone())
-            .build()
-            .unwrap();
+            .unwrap()
+            .build();
         let addr = tcp_addr(&listener);
         assert_eq!(addr, bound_addr);
         let _client = rt.tcp_stream(addr, TcpOptions::default()).await.unwrap();
@@ -269,8 +263,8 @@ mod tests {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let listener = Http2Listener::tcp(socket, local_creds(), rt.clone())
-            .build()
-            .unwrap();
+            .unwrap()
+            .build();
         let _client = rt
             .tcp_stream(tcp_addr(&listener), TcpOptions::default())
             .await
@@ -289,8 +283,8 @@ mod tests {
         let path = dir.path().join("hyper.sock");
         let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let listener = Http2Listener::unix(socket, local_creds(), rt.clone())
-            .build()
-            .unwrap();
+            .unwrap()
+            .build();
         let _client = rt
             .unix_stream(path, UnixSocketOptions::default())
             .await
@@ -322,8 +316,8 @@ mod tests {
     async fn builder_uses_default_config() {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let listener = Http2Listener::tcp(socket, local_creds(), test_runtime())
-            .build()
-            .unwrap();
+            .unwrap()
+            .build();
 
         assert_eq!(listener.config.get_max_recv_message_size(), None);
     }
@@ -332,9 +326,9 @@ mod tests {
     async fn build_applies_config() {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let listener = Http2Listener::tcp(socket, local_creds(), test_runtime())
+            .unwrap()
             .with_config(Http2Config::new().with_max_recv_message_size(1024))
-            .build()
-            .unwrap();
+            .build();
 
         assert_eq!(listener.config.get_max_recv_message_size(), Some(1024));
     }

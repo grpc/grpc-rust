@@ -1,14 +1,20 @@
-name: CI
+name: CI jobs
+
+# The CI jobs that build and test with a generated Cargo.lock.  CI.yml runs
+# them with the minimal versions of our dependencies, and latest-deps.yml runs
+# them nightly with the latest versions.
 
 on:
-  push:
-  pull_request: {}
-  merge_group:
-    branches: [ "master" ]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      latest-deps:
+        description: >-
+          Use the latest (semver-compatible) versions of all dependencies
+          instead of the minimal versions, and skip the jobs whose results
+          don't depend on those versions or that only apply to the minimal
+          versions.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,56 +25,23 @@ env:
   PROTOC_GEN_GRPC_RUST_NO_BUILD: 1
 
 jobs:
-  rustfmt:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v6
-    - uses: hecrj/setup-rust-action@v2
-      with:
-        components: rustfmt
-    - run: cargo fmt --all --check
-
-  license-check:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v6
-    - run: python3 tools/check_license.py
-
-  codeql:
-    name: CodeQL
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [actions, rust]
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: none
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
-        with:
-          category: "/language:${{ matrix.language }}"
-
-  # Most jobs build and test with a Cargo.lock that pins every dependency,
+  # Generate the Cargo.lock once here and share it with the other jobs, so that
+  # they all use the same versions.  By default, it pins every dependency,
   # direct and transitive, to the minimum version allowed by the dependency
   # tree.  This makes builds reproducible and verifies the minimum versions we
-  # declare.  Generate it once here and share it with the other jobs.
+  # declare.  If latest-deps is set, then we generate a lockfile with the latest
+  # versions of all dependencies.
   generate-lockfile:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
     - uses: dtolnay/rust-toolchain@nightly
     - name: Generate Cargo.lock with minimal dependency versions
+      if: ${{ !inputs.latest-deps }}
       run: tools/generate_lockfile.sh
+    - name: Generate Cargo.lock with the latest dependency versions
+      if: ${{ inputs.latest-deps }}
+      run: cargo generate-lockfile --verbose
     - uses: actions/upload-artifact@v4
       with:
         name: Cargo.lock
@@ -79,6 +52,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: generate-lockfile
     strategy:
+      # Run every OS to completion for the nightly report.
+      fail-fast: ${{ !inputs.latest-deps }}
       matrix:
         os: [ubuntu-latest, macOS-latest, windows-latest]
     steps:
@@ -92,6 +67,7 @@ jobs:
           build: true
 
   clippy:
+    if: ${{ !inputs.latest-deps }}
     runs-on: ubuntu-latest
     needs: build-protoc-plugin
     steps:
@@ -125,6 +101,7 @@ jobs:
     - run: git diff --exit-code
 
   udeps:
+    if: ${{ !inputs.latest-deps }}
     runs-on: ubuntu-latest
     needs: build-protoc-plugin
     steps:
@@ -154,6 +131,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: build-protoc-plugin
     strategy:
+      # Run every OS to completion for the nightly report.
+      fail-fast: ${{ !inputs.latest-deps }}
       matrix:
         os: [ubuntu-latest, macOS-latest, windows-latest]
     env:
@@ -181,6 +160,7 @@ jobs:
       run: cargo check --workspace --all-targets --all-features
 
   check-dependencies:
+    if: ${{ !inputs.latest-deps }}
     # Ensures all dependencies are declared in [workspace.dependencies], and
     # that the generated Cargo.lock locks every direct dependency to exactly
     # the minimum version permitted by our Cargo.toml files.
@@ -195,6 +175,7 @@ jobs:
     - run: python3 tools/check_dependencies.py
 
   msrv:
+    if: ${{ !inputs.latest-deps }}
     runs-on: ubuntu-latest
     needs: build-protoc-plugin
     steps:
@@ -239,6 +220,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: build-protoc-plugin
     strategy:
+      # Run every OS to completion for the nightly report.
+      fail-fast: ${{ !inputs.latest-deps }}
       matrix:
         os: [ubuntu-latest, macOS-latest, windows-latest]
     steps:
@@ -279,6 +262,8 @@ jobs:
     needs: build-protoc-plugin
     runs-on: ${{ matrix.os }}
     strategy:
+      # Run every OS to completion for the nightly report.
+      fail-fast: ${{ !inputs.latest-deps }}
       matrix:
         os: [ubuntu-latest, macOS-latest, windows-latest]
     steps:
@@ -300,6 +285,7 @@ jobs:
       shell: bash
 
   semver:
+    if: ${{ !inputs.latest-deps }}
     runs-on: ubuntu-latest
     needs: generate-lockfile
     steps:
@@ -312,6 +298,7 @@ jobs:
         feature-group: all-features
 
   external-types:
+    if: ${{ !inputs.latest-deps }}
     runs-on: ubuntu-latest
     needs: build-protoc-plugin
     steps:

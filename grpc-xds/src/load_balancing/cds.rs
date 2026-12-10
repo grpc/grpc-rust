@@ -81,16 +81,18 @@ use grpc::__unstable::client::load_balancing::registry::GLOBAL_LB_REGISTRY;
 use grpc::__unstable::client::load_balancing::round_robin::POLICY_NAME as RR_POLICY_NAME;
 use grpc::__unstable::client::name_resolution::Endpoint;
 use grpc::__unstable::client::name_resolution::ResolverUpdate;
-use grpc::__unstable::rt::GrpcRuntime;
 use grpc::StatusCodeError;
 use grpc::StatusError;
 use grpc::attributes::Attributes;
 use grpc::client::ConnectivityState;
 use grpc::core::Address;
+use grpc::rt::GrpcRuntime;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::dependency_manager::ClusterSubscriber;
+use crate::dependency_manager::ClusterSubscription;
 use crate::load_balancing::wrr_locality::set_locality_weight;
 use crate::resource::ClusterDiscovery;
 use crate::resource::EndpointAddress;
@@ -98,8 +100,6 @@ use crate::resource::HealthStatus;
 use crate::resource::Locality;
 use crate::xds_config::ClusterChildren;
 use crate::xds_config::ClusterConfig;
-use crate::xds_config::ClusterSubscriberAttr;
-use crate::xds_config::ClusterSubscription;
 use crate::xds_config::LeafEndpointSource;
 use crate::xds_config::LeafEndpoints;
 use crate::xds_config::XdsConfig;
@@ -311,8 +311,8 @@ impl LbPolicy for CdsPolicy {
         config: &Self::LbConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String> {
-        // 1. The cluster name must never change: the parent creates a new
-        //    policy instance for a different cluster.
+        // The cluster name must never change: the parent creates a new
+        // policy instance for a different cluster.
         match &self.cluster {
             Some(cluster) if *cluster != config.cluster => {
                 return Err(Self::report_transient_failure(
@@ -329,10 +329,10 @@ impl LbPolicy for CdsPolicy {
         }
         let cluster_name = config.cluster.as_str();
 
-        // 2. Subscribe to a dynamic cluster, so that the dependency manager
-        //    includes it in future XdsConfig updates (gRFC A74).
+        // Subscribe to a dynamic cluster, so that the dependency manager
+        // includes it in future XdsConfig updates (gRFC A74).
         if config.is_dynamic && self.subscription.is_none() {
-            let Some(subscriber) = update.attributes.get::<ClusterSubscriberAttr>() else {
+            let Some(subscriber) = update.attributes.get::<ClusterSubscriber>() else {
                 return Err(Self::report_transient_failure(
                     StatusCodeError::Internal,
                     format!(
@@ -341,10 +341,10 @@ impl LbPolicy for CdsPolicy {
                     channel_controller,
                 ));
             };
-            self.subscription = Some(subscriber.0.subscribe(cluster_name));
+            self.subscription = Some(subscriber.subscribe_to_cluster(cluster_name));
         }
 
-        // 3. Look up the cluster in the XdsConfig.
+        // Look up the cluster in the XdsConfig.
         let Some(xds_config) = update.attributes.get::<XdsConfig>() else {
             return Err(Self::report_transient_failure(
                 StatusCodeError::Internal,
@@ -375,17 +375,19 @@ impl LbPolicy for CdsPolicy {
             Some(Ok(cluster_config)) => Arc::clone(cluster_config),
         };
 
-        // 4. Skip updating the child if a leaf cluster is unchanged. This
-        //    can't be done for aggregate clusters: the XdsConfig entries of
-        //    their underlying clusters may have changed.
+        // Skip updating the child if a leaf cluster is unchanged. This
+        // can't be done for aggregate clusters: the XdsConfig entries of
+        // their underlying clusters may have changed.
         if self.child.is_some()
-            && matches!(cluster_config.children, ClusterChildren::Leaf(_))
-            && self.last_cluster_config.as_deref() == Some(&*cluster_config)
+            && self
+                .last_cluster_config
+                .as_deref()
+                .is_some_and(|prev| leaf_cluster_config_unchanged(prev, &cluster_config))
         {
             return Ok(());
         }
 
-        // 5. Build the child policy's config and update.
+        // Build the child policy's config and update.
         let (child_config, child_update) = match &cluster_config.children {
             ClusterChildren::Leaf(leaf) => {
                 self.leaf_child_update(cluster_name, &cluster_config, leaf, &update)
@@ -446,6 +448,33 @@ impl LbPolicy for CdsPolicy {
             channel_controller.update_picker(child.state().clone());
         }
     }
+}
+
+/// Returns whether two [`ClusterConfig`]s represent the same unchanged leaf
+/// cluster.
+///
+/// The dependency manager allocates a new [`ClusterConfig`] per snapshot while
+/// sharing the underlying `Arc`s for unchanged CDS/EDS/DNS resources; pointer
+/// equality on those `Arc`s detects unchanged leaf clusters in O(1) without
+/// requiring `PartialEq` on the resource types.
+fn leaf_cluster_config_unchanged(prev: &ClusterConfig, curr: &ClusterConfig) -> bool {
+    let (ClusterChildren::Leaf(prev_leaf), ClusterChildren::Leaf(curr_leaf)) =
+        (&prev.children, &curr.children)
+    else {
+        return false;
+    };
+    Arc::ptr_eq(&prev.cluster, &curr.cluster)
+        && prev_leaf.resolution_note == curr_leaf.resolution_note
+        && match (&prev_leaf.source, &curr_leaf.source) {
+            (None, None) => true,
+            (Some(LeafEndpointSource::Eds(a)), Some(LeafEndpointSource::Eds(b))) => {
+                Arc::ptr_eq(a, b)
+            }
+            (Some(LeafEndpointSource::LogicalDns(a)), Some(LeafEndpointSource::LogicalDns(b))) => {
+                Arc::ptr_eq(a, b)
+            }
+            _ => false,
+        }
 }
 
 /// Picker that fails every RPC with `status`.
@@ -743,19 +772,25 @@ pub(crate) fn reg() {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
 
     use grpc::__unstable::client::load_balancing::endpoint_filtering::group_by_path;
     use grpc::__unstable::client::load_balancing::subchannel::SubchannelState;
     use grpc::__unstable::client::load_balancing::test_utils;
     use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
-    use grpc::__unstable::rt::default_runtime;
+    use grpc::__unstable::client::name_resolution::ResolverUpdateAttributes;
     use grpc::client::CallOptions;
     use grpc::client::RequestHeaders;
+    use grpc::rt::test_runtime;
 
     use super::*;
+    use crate::dependency_manager::new_test_subscriber;
     use crate::load_balancing::wrr_locality::locality_weight;
     use crate::resource::ClusterResource;
     use crate::resource::DEFAULT_MAX_CONCURRENT_REQUESTS;
@@ -770,7 +805,6 @@ mod tests {
     use crate::xds_config::AggregateClusters;
     use crate::xds_config::ClusterResolutionError;
     use crate::xds_config::ClusterResult;
-    use crate::xds_config::ClusterSubscriber;
 
     #[test]
     fn parse_config() {
@@ -1304,11 +1338,10 @@ mod tests {
     #[test]
     fn dynamic_cluster_subscribes_once_and_waits_for_cluster() {
         let (mut t, recorder) = new_env("cds_test_dynamic");
-        let subscriber = Arc::new(TestSubscriber::default());
+        let (subscriber, mut watch) = new_test_subscriber();
+        let mut cx = Context::from_waker(Waker::noop());
         let with_subscriber = |mut update: ResolverUpdate| {
-            update.attributes = update
-                .attributes
-                .add(ClusterSubscriberAttr(subscriber.clone()));
+            update.attributes = update.attributes.add(subscriber.clone());
             update
         };
 
@@ -1323,10 +1356,9 @@ mod tests {
         t.expect_no_events();
         assert_eq!(recorder.count(), 0);
         assert_eq!(
-            *subscriber.subscribed.lock().unwrap(),
-            vec!["c".to_string()]
+            watch.poll_changed(&mut cx),
+            Poll::Ready(HashSet::from([Arc::from("c")]))
         );
-        assert_eq!(subscriber.live.load(Ordering::Acquire), 1);
 
         // Once it arrives, the child is created. No new subscription is made.
         t.policy
@@ -1338,11 +1370,11 @@ mod tests {
             .unwrap();
         t.expect_queuing_picker();
         assert_eq!(recorder.count(), 1);
-        assert_eq!(subscriber.subscribed.lock().unwrap().len(), 1);
+        assert_eq!(watch.poll_changed(&mut cx), Poll::Pending);
 
         // Dropping the policy releases the subscription.
         drop(t);
-        assert_eq!(subscriber.live.load(Ordering::Acquire), 0);
+        assert_eq!(watch.poll_changed(&mut cx), Poll::Ready(HashSet::new()));
     }
 
     #[tokio::test]
@@ -1428,7 +1460,7 @@ mod tests {
             CdsPolicy::new(
                 LbPolicyOptions {
                     work_scheduler,
-                    runtime: default_runtime(),
+                    runtime: test_runtime(),
                 },
                 ChildPolicyNames {
                     leaf: child_policy_name,
@@ -1446,7 +1478,7 @@ mod tests {
         TestEnv::new(|work_scheduler| {
             CdsBuilder.build(LbPolicyOptions {
                 work_scheduler,
-                runtime: default_runtime(),
+                runtime: test_runtime(),
             })
         })
     }
@@ -1488,7 +1520,7 @@ mod tests {
         let xds_config =
             XdsConfig::try_new(listener, route_config, 0, clusters).expect("valid XdsConfig");
         let mut update = ResolverUpdate::default();
-        update.attributes = Attributes::new().add(xds_config);
+        update.attributes = ResolverUpdateAttributes::new().add(xds_config);
         update
     }
 
@@ -1722,31 +1754,5 @@ mod tests {
         }
 
         fn exit_idle(&mut self, _channel_controller: &mut dyn ChannelController) {}
-    }
-
-    /// Records subscriptions and counts how many are still held.
-    #[derive(Debug, Default)]
-    struct TestSubscriber {
-        subscribed: Mutex<Vec<String>>,
-        live: Arc<AtomicUsize>,
-    }
-
-    impl ClusterSubscriber for TestSubscriber {
-        fn subscribe(&self, cluster_name: &str) -> ClusterSubscription {
-            self.subscribed
-                .lock()
-                .unwrap()
-                .push(cluster_name.to_string());
-            self.live.fetch_add(1, Ordering::AcqRel);
-            Box::new(SubscriptionGuard(self.live.clone()))
-        }
-    }
-
-    struct SubscriptionGuard(Arc<AtomicUsize>);
-
-    impl Drop for SubscriptionGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 }

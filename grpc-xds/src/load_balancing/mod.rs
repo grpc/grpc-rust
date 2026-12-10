@@ -26,8 +26,8 @@
 
 use std::sync::Once;
 
-mod cds;
 mod always_idle;
+mod cds;
 pub(crate) mod cluster_impl;
 pub(crate) mod cluster_manager;
 mod wrr_locality;

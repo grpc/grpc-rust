@@ -12,7 +12,7 @@ publish = true
 workspace = true
 
 [dependencies]
-xds-client = { workspace = true, default-features = true }
+xds-client = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 
 [dev-dependencies]

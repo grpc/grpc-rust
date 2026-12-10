@@ -58,8 +58,26 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
 
+  # Most jobs build and test with a Cargo.lock that pins every dependency,
+  # direct and transitive, to the minimum version allowed by the dependency
+  # tree.  This makes builds reproducible and verifies the minimum versions we
+  # declare.  Generate it once here and share it with the other jobs.
+  generate-lockfile:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: dtolnay/rust-toolchain@nightly
+    - name: Generate Cargo.lock with minimal dependency versions
+      run: tools/generate_lockfile.sh
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Cargo.lock
+        path: Cargo.lock
+        if-no-files-found: error
+
   build-protoc-plugin:
     runs-on: ${{ matrix.os }}
+    needs: generate-lockfile
     strategy:
       matrix:
         os: [ubuntu-latest, macOS-latest, windows-latest]
@@ -69,6 +87,9 @@ jobs:
       PROTOC_GEN_GRPC_RUST_NO_BUILD: ""
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: Cargo.lock
       - uses: actions/cache@v4
         id: protoc-binaries-cache
         with:
@@ -110,6 +131,9 @@ jobs:
     needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
       with:
         components: clippy
@@ -130,6 +154,9 @@ jobs:
     needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: actions/cache@v4
       with:
@@ -149,6 +176,9 @@ jobs:
     needs: build-protoc-plugin
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: nightly-2026-02-22
@@ -183,6 +213,9 @@ jobs:
       RUSTFLAGS: "-D warnings"
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: taiki-e/install-action@cargo-hack
     - uses: actions/cache@v4
@@ -207,22 +240,28 @@ jobs:
       run: cargo check --workspace --all-targets --all-features
 
   check-dependencies:
-    # Ensures all dependencies are declared in [workspace.dependencies].
+    # Ensures all dependencies are declared in [workspace.dependencies], and
+    # that the generated Cargo.lock locks every direct dependency to exactly
+    # the minimum version permitted by our Cargo.toml files.
     runs-on: ubuntu-latest
+    needs: generate-lockfile
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - run: python3 tools/check_dependencies.py
 
   msrv:
     runs-on: ubuntu-latest
+    needs: generate-lockfile
     steps:
     - uses: actions/checkout@v6
-    - uses: hecrj/setup-rust-action@v2
-    - name: Resolve MSRV aware dependencies
-      run: cargo update
-      env:
-        CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
+    # Note: the generated Cargo.lock prefers versions compatible with our MSRV.
     - name: Get MSRV from manifest file
       id: msrv
       run: echo "version=$(yq '.workspace.package.rust-version' Cargo.toml)" >> "$GITHUB_OUTPUT"
@@ -244,8 +283,12 @@ jobs:
 
   doc:
     runs-on: ubuntu-latest
+    needs: generate-lockfile
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: dtolnay/rust-toolchain@nightly
     - uses: dtolnay/install@cargo-docs-rs
     - uses: taiki-e/install-action@cargo-hack
@@ -271,6 +314,9 @@ jobs:
         os: [ubuntu-latest, macOS-latest, windows-latest]
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: taiki-e/install-action@cargo-hack
     - uses: taiki-e/install-action@cargo-nextest
@@ -291,8 +337,12 @@ jobs:
 
   doc-test:
     runs-on: ubuntu-latest
+    needs: generate-lockfile
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: taiki-e/install-action@cargo-hack
     - uses: actions/cache@v4
@@ -316,6 +366,9 @@ jobs:
         os: [ubuntu-latest, macOS-latest, windows-latest]
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: hecrj/setup-rust-action@v2
     - uses: actions/cache@v4
       with:
@@ -337,16 +390,24 @@ jobs:
 
   semver:
     runs-on: ubuntu-latest
+    needs: generate-lockfile
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: obi1kenobi/cargo-semver-checks-action@v2
       with:
         feature-group: all-features
 
   external-types:
     runs-on: ubuntu-latest
+    needs: generate-lockfile
     steps:
     - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v4
+      with:
+        name: Cargo.lock
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: nightly-2025-10-18

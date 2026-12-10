@@ -25,7 +25,7 @@ allowed_external_types = [
 ]
 
 [features]
-default = ["dns"]
+default = []
 # Uses hickory-resolver for DNS resolution, which enables custom DNS
 # authorities. Without it, only host lookups via the system resolver are
 # supported.

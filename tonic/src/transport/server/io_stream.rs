@@ -1,9 +1,9 @@
 #[cfg(feature = "_tls-any")]
-use std::future::Future;
+use std::{future::Future, pin::pin};
 use std::{
     io,
     ops::ControlFlow,
-    pin::{pin, Pin},
+    pin::Pin,
     task::{ready, Context, Poll},
 };
 

@@ -28,6 +28,7 @@ async fn connect_returns_err() {
 
 #[tokio::test]
 async fn connect_handles_tls() {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .unwrap();

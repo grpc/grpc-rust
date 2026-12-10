@@ -79,7 +79,8 @@ fn main() {
         .unwrap();
 
     println!("cargo:rerun-if-env-changed=GRPC_RUST_REGENERATE_PROTO");
-    let grpc_helloworld = env::var_os("CARGO_FEATURE_GRPC_HELLOWORLD").is_some();
+    let grpc_helloworld = env::var_os("CARGO_FEATURE_GRPC_HELLOWORLD").is_some()
+        || env::var_os("CARGO_FEATURE_GRPC_INTERCEPTORS").is_some();
     let grpc_routeguide = env::var_os("CARGO_FEATURE_GRPC_ROUTEGUIDE").is_some();
 
     if (grpc_helloworld || grpc_routeguide) && env::var_os("GRPC_RUST_REGENERATE_PROTO").is_some() {
@@ -95,7 +96,6 @@ fn main() {
             .output_dir(generated_dir.join("helloworld"))
             .input("helloworld.proto")
             .include(manifest_dir.join("proto/helloworld"))
-            .client_only()
             .compile()
             .unwrap();
 

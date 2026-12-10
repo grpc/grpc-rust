@@ -33,17 +33,17 @@
 //! * [`client`] - Client-side types and call builders for RPCs.
 //! * [`server`] - Server-side types, handler traits, and adapters for RPCs.
 
-use std::any::TypeId;
+use std::marker::PhantomData;
 
 use bytes::Buf;
 use bytes::Bytes;
+use grpc::core::DowncastSlot;
 use grpc::core::MessageType;
 use grpc::core::RecvMessage;
 use grpc::core::SendMessage;
 use protobuf::AsMut;
 use protobuf::AsView;
 use protobuf::ClearAndParse;
-use protobuf::Message;
 use protobuf::MutProxied;
 use protobuf::Proxied;
 use protobuf::Serialize;
@@ -74,16 +74,38 @@ where
         )))
     }
 
-    unsafe fn _ptr_for(&self, id: TypeId) -> Option<*const ()> {
-        if id != TypeId::of::<V::View<'static>>() {
-            return None;
-        }
-        Some(&self.0 as *const _ as *const ())
+    fn downcast_into<'b>(&'b self, slot: DowncastSlot<'_, 'b>) {
+        slot.fill::<ProtoView<V>>(self.0.as_view());
     }
 }
 
-impl<'a, V: Proxied> MessageType for ProtoSendMessage<'a, V> {
-    type Target<'b> = V::View<'b>;
+/// A marker [`MessageType`] for downcasting a [`SendMessage`] containing a
+/// protobuf message of type `M` to a view of that message, `M::View<'_>`.
+///
+/// This type is only used as a type parameter; it is never constructed.
+///
+/// # Examples
+///
+/// ```
+/// # use grpc::core::SendMessage;
+/// # use grpc_protobuf::{ProtoSendMessage, ProtoView};
+/// # use protobuf_well_known_types::Any;
+/// #
+/// # let mut any = Any::new();
+/// # any.set_type_url("example.com/Foo");
+/// # let send_msg = ProtoSendMessage::from_view(&any);
+/// // E.g. in a client interceptor's `SendStream::send`, given
+/// // `msg: &dyn SendMessage`:
+/// # let msg: &dyn SendMessage = &send_msg;
+/// if let Some(view) = msg.downcast_ref::<ProtoView<Any>>() {
+///     assert_eq!(view.type_url().to_string(), "example.com/Foo");
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ProtoView<M>(PhantomData<M>);
+
+impl<M: Proxied> MessageType for ProtoView<M> {
+    type Target<'a> = M::View<'a>;
 }
 
 /// Implements [`RecvMessage`] for protobuf message mutable views.
@@ -117,16 +139,39 @@ where
         Ok(())
     }
 
-    unsafe fn _ptr_for(&mut self, id: TypeId) -> Option<*mut ()> {
-        if id != TypeId::of::<M::Mut<'static>>() {
-            return None;
-        }
-        Some(&mut self.0 as *mut _ as *mut ())
+    fn downcast_into<'b>(&'b mut self, slot: DowncastSlot<'_, 'b>) {
+        slot.fill::<ProtoMut<M>>(self.0.as_mut());
     }
 }
 
-impl<'a, M: Message> MessageType for ProtoRecvMessage<'a, M> {
-    type Target<'b> = M::Mut<'b>;
+/// A marker [`MessageType`] for downcasting a [`RecvMessage`] containing a
+/// protobuf message of type `M` to a mutable view of that message,
+/// `M::Mut<'_>`.
+///
+/// This type is only used as a type parameter; it is never constructed.
+///
+/// # Examples
+///
+/// ```
+/// # use grpc::core::RecvMessage;
+/// # use grpc_protobuf::{ProtoMut, ProtoRecvMessage};
+/// # use protobuf_well_known_types::Any;
+/// #
+/// # let mut any = Any::new();
+/// # let mut recv_msg = ProtoRecvMessage::from_mut(&mut any);
+/// // E.g. in a client interceptor's `RecvStream::recv`, after a message is
+/// // received into `msg: &mut dyn RecvMessage`:
+/// # let msg: &mut dyn RecvMessage = &mut recv_msg;
+/// if let Some(mut view) = msg.downcast_mut::<ProtoMut<Any>>() {
+///     view.set_type_url("example.com/Modified");
+/// }
+/// # assert_eq!(any.type_url().to_string(), "example.com/Modified");
+/// ```
+#[derive(Debug)]
+pub struct ProtoMut<M>(PhantomData<M>);
+
+impl<M: MutProxied> MessageType for ProtoMut<M> {
+    type Target<'a> = M::Mut<'a>;
 }
 
 mod private {
@@ -190,3 +235,71 @@ trait SendFuture: Future {
 }
 
 impl<T: Future> SendFuture for T {}
+
+#[cfg(test)]
+mod downcast_tests {
+    use grpc::core::RecvMessage;
+    use grpc::core::SendMessage;
+    use protobuf::proto;
+    use protobuf_well_known_types::Any;
+    use protobuf_well_known_types::Duration;
+
+    use super::*;
+
+    #[test]
+    fn send_message_downcasts_to_view() {
+        let any = proto!(Any {
+            type_url: "example.com/Foo",
+            value: b"payload".to_vec(),
+        });
+        let send_msg = ProtoSendMessage::from_view(&any);
+        let msg: &dyn SendMessage = &send_msg;
+
+        let view = msg.downcast_ref::<ProtoView<Any>>().unwrap();
+        assert_eq!(view.type_url().to_string(), "example.com/Foo");
+        assert_eq!(view.value(), b"payload");
+    }
+
+    #[test]
+    fn send_message_wrong_type_is_none() {
+        let any = Any::new();
+        let send_msg = ProtoSendMessage::from_view(&any);
+        let msg: &dyn SendMessage = &send_msg;
+
+        assert!(msg.downcast_ref::<ProtoView<Duration>>().is_none());
+        // A mutable view of the right message type is a different marker.
+        assert!(msg.downcast_ref::<ProtoMut<Any>>().is_none());
+    }
+
+    #[test]
+    fn recv_message_downcasts_to_mut_and_writes_through() {
+        let mut any = Any::new();
+        {
+            let mut recv_msg = ProtoRecvMessage::from_mut(&mut any);
+            let msg: &mut dyn RecvMessage = &mut recv_msg;
+            msg.decode(&mut Bytes::from(
+                proto!(Any {
+                    type_url: "decoded"
+                })
+                .serialize()
+                .unwrap(),
+            ))
+            .unwrap();
+
+            let mut view = msg.downcast_mut::<ProtoMut<Any>>().unwrap();
+            assert_eq!(view.type_url().to_string(), "decoded");
+            view.set_type_url("modified");
+        }
+        assert_eq!(any.type_url().to_string(), "modified");
+    }
+
+    #[test]
+    fn recv_message_wrong_type_is_none() {
+        let mut any = Any::new();
+        let mut recv_msg = ProtoRecvMessage::from_mut(&mut any);
+        let msg: &mut dyn RecvMessage = &mut recv_msg;
+
+        assert!(msg.downcast_mut::<ProtoMut<Duration>>().is_none());
+        assert!(msg.downcast_mut::<ProtoView<Any>>().is_none());
+    }
+}

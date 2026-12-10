@@ -86,6 +86,28 @@ server instead:
 $ cargo run --bin routeguide-server
 ```
 
+## Interceptors
+
+Demonstrates client and server interceptors that modify protobuf messages in
+flight, using the helloworld service.  Each interceptor tags the messages it
+sees, so the final greeting shows the path the request and response took:
+
+```text
+Greeting: "Hello Rust World [client-req] [server-req]! [server-resp] [client-resp]"
+```
+
+### Server
+
+```bash
+$ cargo run --bin grpc-interceptors-server
+```
+
+### Client
+
+```bash
+$ cargo run --bin grpc-interceptors-client
+```
+
 ## Google Cloud Pub/Sub Example
 This example demonstrates fetching a list of topics from the Cloud Pub/Sub API. 
 The request is secured using an OAuth token and TLS.

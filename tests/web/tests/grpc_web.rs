@@ -108,6 +108,7 @@ fn encode_body() -> Bytes {
     buf.split_to(len + 5).freeze()
 }
 
+#[allow(unreachable_code)] // `Full<Bytes>` is infallible, so the map_err closure never runs.
 fn build_request(base_uri: String, content_type: &str, accept: &str) -> Request<Body> {
     use header::{ACCEPT, CONTENT_TYPE, ORIGIN};
 

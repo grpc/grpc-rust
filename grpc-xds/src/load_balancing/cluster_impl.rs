@@ -67,8 +67,6 @@ use grpc::__unstable::client::load_balancing::PickResult;
 use grpc::__unstable::client::load_balancing::Picker;
 use grpc::__unstable::client::load_balancing::WorkData;
 use grpc::__unstable::client::load_balancing::WorkScheduler;
-use grpc::__unstable::client::load_balancing::always_idle;
-use grpc::__unstable::client::load_balancing::always_idle::AlwaysIdleConfig;
 use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchLbConfig;
 use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchPolicy;
 use grpc::__unstable::client::load_balancing::registry::GLOBAL_LB_REGISTRY;
@@ -81,6 +79,8 @@ use grpc::client::ConnectivityState;
 use grpc::core::Address;
 use serde::Deserialize;
 
+use crate::load_balancing::always_idle::AlwaysIdleBuilder;
+use crate::load_balancing::always_idle::AlwaysIdleConfig;
 use crate::resource::ClusterDiscovery;
 use crate::resource::DropOverload;
 use crate::xds_config::ClusterChildren;
@@ -360,12 +360,8 @@ impl LbPolicy for ClusterImplPolicy {
                 // Shut down the child policy by switching to `always_idle`.
                 // Intercept its picker update so we clear `self.child_state`
                 // without emitting an intermediate Idle picker to the channel.
-                let gs_config = GracefulSwitchLbConfig::new(
-                    GLOBAL_LB_REGISTRY
-                        .get_policy(always_idle::POLICY_NAME)
-                        .expect("always_idle policy must be registered"),
-                    Arc::new(AlwaysIdleConfig),
-                );
+                let gs_config =
+                    GracefulSwitchLbConfig::from_builder(AlwaysIdleBuilder, AlwaysIdleConfig);
                 let mut _child_updated = false;
                 {
                     let mut intercepting = InterceptingController {

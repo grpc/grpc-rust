@@ -34,6 +34,7 @@ use crate::client::load_balancing::LbPolicyOptions;
 use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::WorkScheduler;
 use crate::client::load_balancing::child_manager::Child;
+use crate::client::load_balancing::registry::DynAdapter;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::rt::GrpcRuntime;
 
@@ -49,6 +50,18 @@ impl GracefulSwitchLbConfig {
         Self {
             child_builder,
             child_config,
+        }
+    }
+
+    /// Creates a new [`GracefulSwitchLbConfig`] from a concrete
+    /// [`LbPolicyBuilder`] and its [`LbPolicy::LbConfig`].
+    pub fn from_builder<B: LbPolicyBuilder>(
+        child_builder: B,
+        child_config: <B::LbPolicy as LbPolicy>::LbConfig,
+    ) -> Self {
+        Self {
+            child_builder: DynAdapter::new_arc(child_builder),
+            child_config: Arc::new(child_config),
         }
     }
 }
@@ -213,9 +226,13 @@ mod test {
     use std::sync::mpsc;
 
     use crate::client::CallOptions;
+    use crate::client::ConnectivityState;
     use crate::client::load_balancing::ChannelController;
     use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
+    use crate::client::load_balancing::LbConfigJson;
     use crate::client::load_balancing::LbPolicy;
+    use crate::client::load_balancing::LbPolicyBuilder;
+    use crate::client::load_balancing::LbPolicyOptions;
     use crate::client::load_balancing::LbState;
     use crate::client::load_balancing::Pick;
     use crate::client::load_balancing::PickOptions;
@@ -223,6 +240,7 @@ mod test {
     use crate::client::load_balancing::Picker;
     use crate::client::load_balancing::Subchannel;
     use crate::client::load_balancing::SubchannelState;
+    use crate::client::load_balancing::WorkData;
     use crate::client::load_balancing::WorkScheduler;
     use crate::client::load_balancing::graceful_switch::GracefulSwitchLbConfig;
     use crate::client::load_balancing::graceful_switch::GracefulSwitchPolicy;
@@ -866,6 +884,67 @@ mod test {
         // The active child continues to be used.
         env.send_subchannel_update(&active_subchannel, &SubchannelState::ready());
         env.verify_correct_picker(name_one);
+        env.expect_no_events();
+    }
+
+    #[test]
+    fn gracefulswitch_from_builder_accepts_concrete_policy_and_config() {
+        #[derive(Debug, Clone)]
+        struct ConcreteConfig(&'static str);
+
+        #[derive(Debug)]
+        struct ConcretePolicy;
+
+        impl LbPolicy for ConcretePolicy {
+            type LbConfig = ConcreteConfig;
+
+            fn resolver_update(
+                &mut self,
+                _update: ResolverUpdate,
+                config: &Self::LbConfig,
+                channel_controller: &mut dyn ChannelController,
+            ) -> Result<(), String> {
+                channel_controller.update_picker(LbState {
+                    connectivity_state: ConnectivityState::Ready,
+                    picker: Arc::new(TestPicker::new(config.0)),
+                });
+                Ok(())
+            }
+
+            fn work(
+                &mut self,
+                _data: Option<WorkData>,
+                _channel_controller: &mut dyn ChannelController,
+            ) {
+            }
+
+            fn exit_idle(&mut self, _channel_controller: &mut dyn ChannelController) {}
+        }
+
+        #[derive(Debug)]
+        struct ConcreteBuilder;
+
+        impl LbPolicyBuilder for ConcreteBuilder {
+            type LbPolicy = ConcretePolicy;
+
+            fn build(&self, _options: LbPolicyOptions) -> Self::LbPolicy {
+                ConcretePolicy
+            }
+
+            fn name(&self) -> &'static str {
+                "concrete_test_policy"
+            }
+
+            fn parse_config(&self, _config: &LbConfigJson) -> Result<ConcreteConfig, String> {
+                Ok(ConcreteConfig("parsed"))
+            }
+        }
+
+        let mut env = new_env();
+        let config = GracefulSwitchLbConfig::from_builder(ConcreteBuilder, ConcreteConfig("hello"));
+        env.send_resolver_update_with_config(vec![], &config)
+            .unwrap();
+        env.verify_correct_picker("hello");
         env.expect_no_events();
     }
 }

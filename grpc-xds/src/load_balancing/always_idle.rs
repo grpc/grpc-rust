@@ -25,33 +25,32 @@
 //! A no-op load balancing policy that stays permanently in
 //! [`ConnectivityState::Idle`].
 //!
-//! Useful for shutting down an active child policy inside a
-//! [`GracefulSwitchPolicy`](super::graceful_switch::GracefulSwitchPolicy):
-//! because `always_idle` immediately reports `Idle` (not `Connecting`),
-//! `GracefulSwitchPolicy` promotes it right away and drops the previous child,
-//! and because its state is not `Ready`, any subsequent real child policy is
-//! promoted on its first picker update.
+//! This policy is intentionally not registered in the global LB policy
+//! registry; it is constructed directly via
+//! `GracefulSwitchLbConfig::from_builder` to shut down an active child policy
+//! inside a `GracefulSwitchPolicy`. Because `always_idle` immediately reports
+//! `Idle` (not `Connecting`), `GracefulSwitchPolicy` promotes it right away and
+//! drops the previous child, and because its state is not `Ready`, any
+//! subsequent real child policy is promoted on its first picker update.
 
 use std::sync::Arc;
 
-use crate::client::ConnectivityState;
-use crate::client::load_balancing::ChannelController;
-use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
-use crate::client::load_balancing::LbConfigJson;
-use crate::client::load_balancing::LbPolicy;
-use crate::client::load_balancing::LbPolicyBuilder;
-use crate::client::load_balancing::LbPolicyOptions;
-use crate::client::load_balancing::LbState;
-use crate::client::load_balancing::QueuingPicker;
-use crate::client::load_balancing::WorkData;
-use crate::client::name_resolution::ResolverUpdate;
+use grpc::__unstable::client::load_balancing::ChannelController;
+use grpc::__unstable::client::load_balancing::LbConfigJson;
+use grpc::__unstable::client::load_balancing::LbPolicy;
+use grpc::__unstable::client::load_balancing::LbPolicyBuilder;
+use grpc::__unstable::client::load_balancing::LbPolicyOptions;
+use grpc::__unstable::client::load_balancing::LbState;
+use grpc::__unstable::client::load_balancing::QueuingPicker;
+use grpc::__unstable::client::load_balancing::WorkData;
+use grpc::__unstable::client::name_resolution::ResolverUpdate;
+use grpc::client::ConnectivityState;
 
-/// Name of the `always_idle` LB policy in [`GLOBAL_LB_REGISTRY`].
-pub static POLICY_NAME: &str = "always_idle";
+static POLICY_NAME: &str = "always_idle";
 
 /// Configuration for the `always_idle` LB policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AlwaysIdleConfig;
+pub(crate) struct AlwaysIdleConfig;
 
 #[derive(Debug, Default)]
 pub(crate) struct AlwaysIdleBuilder;
@@ -70,11 +69,6 @@ impl LbPolicyBuilder for AlwaysIdleBuilder {
     fn parse_config(&self, _config: &LbConfigJson) -> Result<AlwaysIdleConfig, String> {
         Ok(AlwaysIdleConfig)
     }
-}
-
-/// Registers `always_idle` in the global LB policy registry.
-pub(crate) fn reg() {
-    GLOBAL_LB_REGISTRY.add_builder(AlwaysIdleBuilder);
 }
 
 #[derive(Debug)]
@@ -103,26 +97,25 @@ impl LbPolicy for AlwaysIdlePolicy {
 
 #[cfg(test)]
 mod tests {
+    use grpc::__unstable::client::load_balancing::GLOBAL_LB_REGISTRY;
+    use grpc::__unstable::client::load_balancing::PickOptions;
+    use grpc::__unstable::client::load_balancing::PickResult;
+    use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
+    use grpc::__unstable::client::load_balancing::test_utils::new_request_headers;
+    use grpc::client::CallOptions;
+    use grpc::rt::test_runtime;
+
     use super::*;
-    use crate::client::CallOptions;
-    use crate::client::load_balancing::PickOptions;
-    use crate::client::load_balancing::PickResult;
-    use crate::client::load_balancing::test_utils::TestEnv;
-    use crate::client::load_balancing::test_utils::new_request_headers;
-    use crate::rt::test_runtime;
 
     #[test]
-    fn registered_and_parses_config() {
-        let builder = GLOBAL_LB_REGISTRY
-            .get_policy(POLICY_NAME)
-            .expect("always_idle should be registered");
-        assert_eq!(builder.name(), POLICY_NAME);
-        let cfg = builder
-            .parse_config(&LbConfigJson::new("{}").unwrap())
-            .expect("parse empty config");
+    fn not_registered_globally_and_parses_config() {
+        assert!(GLOBAL_LB_REGISTRY.get_policy(POLICY_NAME).is_none());
+        assert_eq!(AlwaysIdleBuilder.name(), POLICY_NAME);
         assert_eq!(
-            cfg.downcast_ref::<AlwaysIdleConfig>(),
-            Some(&AlwaysIdleConfig)
+            AlwaysIdleBuilder
+                .parse_config(&LbConfigJson::new("{}").unwrap())
+                .unwrap(),
+            AlwaysIdleConfig
         );
     }
 

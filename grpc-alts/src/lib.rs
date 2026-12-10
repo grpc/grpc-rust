@@ -38,8 +38,17 @@
 //!
 //! [ALTS]: https://cloud.google.com/docs/security/encryption-in-transit/application-layer-transport-security
 
+mod context;
 #[allow(dead_code)]
 mod crypt;
+#[allow(dead_code)]
+mod handshaker;
 mod proto;
 #[allow(dead_code)]
 mod record;
+
+#[cfg(test)]
+mod test;
+
+pub use context::AltsContext;
+pub use context::client_authorization_check;

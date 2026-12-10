@@ -27,10 +27,11 @@ aws-lc-rs = { workspace = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
 grpc = { workspace = true }
 grpc-protobuf = { workspace = true }
 protobuf = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "macros"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+grpc-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync"] }
 
 [build-dependencies]
 grpc-protobuf-build = { workspace = true }

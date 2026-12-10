@@ -31,4 +31,5 @@ mod validation;
 #[cfg(test)]
 mod test;
 
-pub use listener::HyperListener;
+pub use listener::Http2Listener;
+pub use listener::Http2ListenerBuilder;

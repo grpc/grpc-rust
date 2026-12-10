@@ -501,13 +501,13 @@ fn compression_override_from_response<B, E>(
 #[cfg(test)]
 mod tests {
     use super::Grpc;
-    use crate::Code;
-    use crate::Status;
     use crate::codec::Codec;
     use crate::codec::DecodeBuf;
     use crate::codec::Decoder;
     use crate::codec::EncodeBuf;
     use crate::codec::Encoder;
+    use crate::Code;
+    use crate::Status;
     use bytes::Buf;
     use bytes::BufMut;
     use bytes::Bytes;
@@ -518,8 +518,8 @@ mod tests {
     use http_body::Frame;
     use http_body_util::StreamBody;
     use std::vec::IntoIter;
-    use tokio_stream::Iter;
     use tokio_stream::iter;
+    use tokio_stream::Iter;
 
     type TestBody = StreamBody<Iter<IntoIter<Result<Frame<Bytes>, Status>>>>;
 

@@ -48,7 +48,10 @@ impl TlsConnector {
         #[allow(unreachable_patterns)]
         let builder = match crypto::CryptoProvider::get_default() {
             Some(provider) => with_provider(provider.clone()),
+            // Newer rustls releases deprecate the ring provider (no post-quantum
+            // key exchange), but `tls-ring` still selects it.
             #[cfg(feature = "tls-ring")]
+            #[allow(deprecated)]
             None => with_provider(Arc::new(crypto::ring::default_provider())),
             #[cfg(feature = "tls-aws-lc")]
             None => with_provider(Arc::new(crypto::aws_lc_rs::default_provider())),

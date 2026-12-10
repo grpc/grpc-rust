@@ -68,15 +68,10 @@ mod load_balancing;
 mod xds_config;
 
 /// The xDS resolver, which routes each RPC to a cluster.
-// TODO: remove once the resolver builds config selectors from `XdsConfig`
-// updates.
-#[cfg_attr(not(test), expect(dead_code))]
 mod resolver;
 
 /// Weighted random sampling, shared by the resolver's config selector and LB
 /// pickers.
-// TODO: remove once the resolver is no longer dead code.
-#[cfg_attr(not(test), expect(dead_code))]
 mod sampling;
 
 /// `grpc` crate based [`xds_client::Transport`] implementation.
@@ -88,6 +83,10 @@ mod xds_client_runtime;
 /// channel depends on and assembles them into [`xds_config::XdsConfig`]
 /// snapshots.
 mod dependency_manager;
+
+/// Helpers shared by the tests of several modules.
+#[cfg(test)]
+mod test_utils;
 
 #[cfg(test)]
 mod tests {

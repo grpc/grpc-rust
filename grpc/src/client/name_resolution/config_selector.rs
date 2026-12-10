@@ -115,7 +115,7 @@ impl ResolverUpdate {
 
     /// Removes the [`ConfigSelector`] stored in the attributes of this update,
     /// if any, and returns it.
-    pub(crate) fn take_config_selector(&mut self) -> Option<Arc<dyn ConfigSelector>> {
+    pub fn take_config_selector(&mut self) -> Option<Arc<dyn ConfigSelector>> {
         let cs = self.attributes.get::<ConfigSelectorAttr>()?.0.clone();
         self.attributes = self.attributes.remove::<ConfigSelectorAttr>();
         Some(cs)

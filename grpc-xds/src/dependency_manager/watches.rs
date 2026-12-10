@@ -35,12 +35,12 @@ use xds_client::ProcessingDone;
 use xds_client::Resource;
 use xds_client::ResourceEvent;
 use xds_client::ResourceWatcher;
-use xds_client::XdsClient;
 
 use super::cluster_graph::CachedResources;
 use super::cluster_graph::DnsTarget;
 use super::cluster_graph::RequiredWatches;
 use super::state::WatchState;
+use crate::client_pool::SharedXdsClient;
 use crate::resource::ClusterResource;
 use crate::resource::EndpointAddress;
 use crate::resource::EndpointsResource;
@@ -107,7 +107,7 @@ impl Watches {
     /// returned yet.
     ///
     /// A new watch starts as [`WatchState::Pending`].
-    pub(super) fn reconcile(&mut self, client: &XdsClient, required: &RequiredWatches) {
+    pub(super) fn reconcile(&mut self, client: &SharedXdsClient, required: &RequiredWatches) {
         reconcile(client, &mut self.clusters, &required.clusters);
         reconcile(client, &mut self.endpoints, &required.eds_services);
 
@@ -196,7 +196,7 @@ impl Watches {
 
 /// Makes `watches` hold exactly the names in `required`.
 fn reconcile<T: Resource>(
-    client: &XdsClient,
+    client: &SharedXdsClient,
     watches: &mut HashMap<String, Watch<T>>,
     required: &HashSet<String>,
 ) {
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn reconcile_adds_and_drops_watches() {
-        let client = XdsClient::disconnected();
+        let client = SharedXdsClient::disconnected();
         let mut watches = Watches::default();
         watches.reconcile(&client, &required_clusters(&["a", "b"]));
         watches.clusters.get_mut("a").unwrap().state = WatchState::Failed("kept".into());
@@ -293,7 +293,7 @@ mod tests {
             ..Default::default()
         };
         let mut watches = Watches::default();
-        watches.reconcile(&XdsClient::disconnected(), &required);
+        watches.reconcile(&SharedXdsClient::disconnected(), &required);
         assert_eq!(watches.dns[&target], WatchState::Pending);
 
         // The failure arrives as an event, which starts the next batch.
@@ -308,13 +308,16 @@ mod tests {
         );
         assert!(watches.poll_next(&mut cx).is_pending());
 
-        watches.reconcile(&XdsClient::disconnected(), &RequiredWatches::default());
+        watches.reconcile(
+            &SharedXdsClient::disconnected(),
+            &RequiredWatches::default(),
+        );
         assert!(watches.dns.is_empty());
     }
 
     #[test]
     fn reconcile_drops_the_events_of_dropped_watches() {
-        let client = XdsClient::disconnected();
+        let client = SharedXdsClient::disconnected();
         let two_targets = RequiredWatches {
             dns_targets: ["a.example.com", "b.example.com"]
                 .map(|host| DnsTarget {
@@ -344,7 +347,7 @@ mod tests {
     fn closed_watcher_ends_updates() {
         // A disconnected client's watchers are closed from the start.
         let mut watches = Watches::default();
-        watches.reconcile(&XdsClient::disconnected(), &required_clusters(&["a"]));
+        watches.reconcile(&SharedXdsClient::disconnected(), &required_clusters(&["a"]));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(watches.poll_next(&mut cx), Poll::Ready(None)));
     }

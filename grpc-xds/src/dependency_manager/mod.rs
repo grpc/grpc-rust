@@ -56,11 +56,9 @@ use std::sync::Arc;
 use grpc::rt::BoxedTaskHandle;
 use grpc::rt::GrpcRuntime;
 pub(crate) use subscriptions::ClusterSubscriber;
-// TODO: remove once the xds resolver / cds LB policy uses subscriptions.
-#[expect(unused_imports)]
 pub(crate) use subscriptions::ClusterSubscription;
-use xds_client::XdsClient;
 
+use crate::client_pool::SharedXdsClient;
 use crate::xds_config::XdsConfig;
 
 /// What the dependency manager publishes: a complete snapshot, or the reason
@@ -78,10 +76,10 @@ pub(crate) trait XdsConfigWatcher: Send + 'static {
 }
 
 /// What [`XdsDependencyManager::start`] needs.
-// TODO: remove once the xds resolver uses the dependency manager.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct DependencyManagerOptions {
-    pub(crate) xds_client: XdsClient,
+    /// The channel's xDS client. The dependency manager holds it, which keeps
+    /// it in its pool, until the dependency manager stops.
+    pub(crate) xds_client: SharedXdsClient,
     /// The name of the channel's Listener resource.
     pub(crate) listener_name: String,
     /// The channel's data-plane authority, which selects the virtual host.
@@ -113,8 +111,6 @@ pub(crate) struct XdsDependencyManager {
 
 impl XdsDependencyManager {
     /// Starts watching the Listener, on a new task on `options.runtime`.
-    // TODO: remove once the xds resolver uses the dependency manager.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn start(options: DependencyManagerOptions) -> Self {
         let runtime = options.runtime.clone();
         let (subscriber, subscriptions) = subscriptions::new();
@@ -125,10 +121,30 @@ impl XdsDependencyManager {
     /// Returns a clonable handle for creating dynamic [`ClusterSubscription`]s
     /// (gRFC A74), suitable for passing to LB policies in
     /// [`grpc::attributes::Attributes`].
-    // TODO: remove once the xds resolver uses the dependency manager.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn subscriber(&self) -> ClusterSubscriber {
         self.subscriber.clone()
+    }
+
+    /// Returns a dependency manager without a task: it watches nothing and
+    /// publishes nothing, but its subscriber still tracks cluster
+    /// subscriptions. For tests of code that owns a dependency manager.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        struct NoTask;
+
+        impl grpc::__unstable::UnstableTrait for NoTask {}
+
+        impl grpc::rt::TaskHandle for NoTask {
+            fn abort(&self) {}
+        }
+
+        // The other half, which the task would watch, is dropped: nothing
+        // watches this subscriber.
+        let (subscriber, _) = subscriptions::new();
+        Self {
+            subscriber,
+            task: Box::new(NoTask),
+        }
     }
 }
 
@@ -202,33 +218,30 @@ impl std::error::Error for XdsConfigError {}
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::collections::HashSet;
-    use std::future::Future;
-    use std::time::Duration;
 
     use tokio::sync::mpsc;
-    use xds_client::ClientConfig;
-    use xds_client::Node;
-    use xds_client::ProstCodec;
-    use xds_test_util::XdsTestControlPlaneService;
     use xds_test_util::config::AdsTypeUrl;
-    use xds_test_util::config::build_cla;
-    use xds_test_util::config::build_cluster;
-    use xds_test_util::config::build_rds_listener;
-    use xds_test_util::config::build_route_config_with_clusters;
 
     use super::*;
     use crate::resource::ClusterResource;
     use crate::resource::EndpointsResource;
     use crate::resource::ListenerResource;
     use crate::resource::RouteConfigResource;
-    use crate::transport::GrpcTransportBuilder;
-    use crate::xds_client_runtime::XdsRuntime;
+    use crate::test_utils::TestControlPlane;
+    use crate::test_utils::eventually;
+    use crate::test_utils::with_timeout;
 
     const LISTENER: &str = "listener";
     const ROUTES: &str = "routes";
-    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A control plane serving a Listener whose route uses `clusters`, and
+    /// every cluster that might be needed.
+    async fn control_plane(clusters: &[&str]) -> TestControlPlane {
+        let control_plane = TestControlPlane::start(LISTENER, ROUTES, &["a", "b", "c"]).await;
+        control_plane.set_route_clusters(clusters);
+        control_plane
+    }
 
     struct Sender(mpsc::UnboundedSender<XdsConfigUpdate>);
 
@@ -238,58 +251,8 @@ mod tests {
         }
     }
 
-    fn by_name<M>(names: &[&str], build: impl Fn(&str) -> M) -> HashMap<String, M> {
-        names
-            .iter()
-            .map(|name| ((*name).to_owned(), build(name)))
-            .collect()
-    }
-
-    fn set_route(control_plane: &XdsTestControlPlaneService, clusters: &[&str]) {
-        let clusters: Vec<String> = clusters.iter().map(|c| (*c).to_owned()).collect();
-        let route_config = build_route_config_with_clusters(ROUTES, &clusters);
-        control_plane.set_xds_config(
-            &AdsTypeUrl::Rds,
-            HashMap::from([(ROUTES.to_owned(), route_config)]),
-        );
-    }
-
-    /// A control plane serving a Listener whose route uses `clusters`, and
-    /// every cluster that might be needed.
-    async fn control_plane(clusters: &[&str]) -> xds_test_util::RunningControlPlane {
-        let control_plane = XdsTestControlPlaneService::new()
-            .start()
-            .await
-            .expect("start control plane");
-        let service = control_plane.get_service();
-        service.set_xds_config(
-            &AdsTypeUrl::Lds,
-            by_name(&[LISTENER], |name| build_rds_listener(name, ROUTES)),
-        );
-        set_route(service, clusters);
-        let all = ["a", "b", "c"];
-        service.set_xds_config(&AdsTypeUrl::Cds, by_name(&all, build_cluster));
-        service.set_xds_config(
-            &AdsTypeUrl::Eds,
-            by_name(&all, |name| {
-                build_cla(name, &[("127.0.0.1".to_owned(), 8080)])
-            }),
-        );
-        control_plane
-    }
-
-    fn xds_client(control_plane: &xds_test_util::RunningControlPlane) -> XdsClient {
-        let config = ClientConfig::new(
-            Node::new("test", "0"),
-            format!("dns:///{}", control_plane.addr()),
-        );
-        let runtime = grpc_tokio::runtime();
-        let transport = GrpcTransportBuilder::new(runtime.clone());
-        XdsClient::builder(config, transport, ProstCodec, XdsRuntime::new(runtime)).build()
-    }
-
     fn start(
-        xds_client: XdsClient,
+        xds_client: SharedXdsClient,
     ) -> (
         XdsDependencyManager,
         mpsc::UnboundedReceiver<XdsConfigUpdate>,
@@ -304,12 +267,6 @@ mod tests {
             watcher: Box::new(Sender(tx)),
         });
         (dependency_manager, rx)
-    }
-
-    async fn with_timeout<T>(future: impl Future<Output = T>) -> T {
-        tokio::time::timeout(TIMEOUT, future)
-            .await
-            .expect("timed out")
     }
 
     /// Waits for the next snapshot, skipping any that don't have exactly
@@ -335,19 +292,10 @@ mod tests {
         .await
     }
 
-    async fn eventually(condition: impl Fn() -> bool) {
-        with_timeout(async {
-            while !condition() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-    }
-
     #[tokio::test]
     async fn first_update_is_a_complete_snapshot() {
         let control_plane = control_plane(&["a", "b"]).await;
-        let (_dependency_manager, mut rx) = start(xds_client(&control_plane));
+        let (_dependency_manager, mut rx) = start(control_plane.xds_client());
 
         let update = with_timeout(rx.recv()).await.expect("an update");
         let config = update.expect("a snapshot");
@@ -361,11 +309,11 @@ mod tests {
     #[tokio::test]
     async fn route_change_unsubscribes_unused_clusters() {
         let control_plane = control_plane(&["a", "b"]).await;
-        let (_dependency_manager, mut rx) = start(xds_client(&control_plane));
+        let (_dependency_manager, mut rx) = start(control_plane.xds_client());
         snapshot(&mut rx, &["a", "b"]).await;
 
-        let service = control_plane.get_service();
-        set_route(service, &["b"]);
+        let service = control_plane.service();
+        control_plane.set_route_clusters(&["b"]);
         snapshot(&mut rx, &["b"]).await;
         eventually(|| {
             !service.has_subscriber_for(&AdsTypeUrl::Cds, "a")
@@ -379,10 +327,10 @@ mod tests {
     #[tokio::test]
     async fn dynamic_subscription_fetches_and_unsubscribes_cluster() {
         let control_plane = control_plane(&["a"]).await;
-        let (dependency_manager, mut rx) = start(xds_client(&control_plane));
+        let (dependency_manager, mut rx) = start(control_plane.xds_client());
         snapshot(&mut rx, &["a"]).await;
 
-        let service = control_plane.get_service();
+        let service = control_plane.service();
         assert!(!service.has_subscriber_for(&AdsTypeUrl::Cds, "c"));
 
         let subscriber = dependency_manager.subscriber();
@@ -404,13 +352,13 @@ mod tests {
     #[tokio::test]
     async fn subscription_retains_cluster_after_route_removal() {
         let control_plane = control_plane(&["a", "b"]).await;
-        let (dependency_manager, mut rx) = start(xds_client(&control_plane));
+        let (dependency_manager, mut rx) = start(control_plane.xds_client());
         snapshot(&mut rx, &["a", "b"]).await;
 
         let sub_a = dependency_manager.subscriber().subscribe_to_cluster("a");
 
-        let service = control_plane.get_service();
-        set_route(service, &["b"]);
+        let service = control_plane.service();
+        control_plane.set_route_clusters(&["b"]);
         let config = with_timeout(async {
             loop {
                 let config = rx
@@ -441,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_dependency_manager_unsubscribes() {
         let control_plane = control_plane(&["a"]).await;
-        let xds_client = xds_client(&control_plane);
+        let xds_client = control_plane.xds_client();
         // The XdsClient sends no request for a type once it has no watches, so
         // keep one of each type to see the dependency manager's watches end.
         let _other_watches = (
@@ -464,11 +412,7 @@ mod tests {
                 (AdsTypeUrl::Eds, "a"),
             ]
             .iter()
-            .all(|(type_url, name)| {
-                !control_plane
-                    .get_service()
-                    .has_subscriber_for(type_url, name)
-            })
+            .all(|(type_url, name)| !control_plane.service().has_subscriber_for(type_url, name))
         })
         .await;
     }

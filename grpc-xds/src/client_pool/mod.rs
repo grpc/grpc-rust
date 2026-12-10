@@ -26,8 +26,6 @@
 //! string. Callers with the same target share clients, and clients are
 //! discarded when unused.
 
-#![allow(dead_code)] // TODO: remove once the xDS resolver uses the pool.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -131,6 +129,13 @@ impl SharedXdsClient {
     /// [`XdsClient::watch`].
     pub fn watch<T: Resource>(&self, name: impl Into<String>) -> ResourceWatcher<T> {
         self.0.watch(name)
+    }
+
+    /// Returns a client that is not in any pool, and whose watchers are
+    /// closed from the start. See [`XdsClient::disconnected`].
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(Arc::new(XdsClient::disconnected()))
     }
 }
 

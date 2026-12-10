@@ -127,6 +127,15 @@ pub mod health_client {
             self.inner = self.inner.max_decoding_message_size(limit);
             self
         }
+        /// Align the start of each uncompressed response message passed to the decoder.
+        #[must_use]
+        pub fn decode_message_alignment(
+            mut self,
+            alignment: std::num::NonZeroUsize,
+        ) -> Self {
+            self.inner = self.inner.decode_message_alignment(alignment);
+            self
+        }
         /// Limits the maximum size of an encoded message.
         ///
         /// Default: `usize::MAX`

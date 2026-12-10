@@ -301,47 +301,47 @@ h2 = []
 
 [dependencies]
 # Common dependencies
-tokio = { version = "1.0", features = ["rt-multi-thread", "macros"] }
-prost = "0.14"
-tonic = { path = "../tonic" }
-tonic-prost = { path = "../tonic-prost" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+prost = { workspace = true, default-features = true }
+tonic = { workspace = true, default-features = true }
+tonic-prost = { workspace = true }
 # Optional dependencies
-tonic-web = { path = "../tonic-web", optional = true }
-tonic-health = { path = "../tonic-health", optional = true }
-tonic-reflection = { path = "../tonic-reflection", optional = true }
-tonic-types = { path = "../tonic-types", optional = true }
-async-stream = { version = "0.3", optional = true }
-tokio-stream = { version = "0.1", optional = true }
-tokio-util = { version = "0.7.8", optional = true }
-tower = { version = "0.5", optional = true }
-rand = { version = "0.9", optional = true }
-serde = { version = "1.0", features = ["derive"], optional = true }
-serde_json = { version = "1.0", optional = true }
-tracing = { version = "0.1.16", optional = true }
-tracing-subscriber = { version = "0.3", features = ["tracing-log", "fmt"], optional = true }
-prost-types = { version = "0.14", optional = true }
-http = { version = "1", optional = true }
-hyper = { version = "1", optional = true }
-hyper-util = { version = "0.1.4", optional = true }
-listenfd = { version = "1.0", optional = true }
-bytes = { version = "1", optional = true }
-h2 = { version = "0.4", optional = true }
-tokio-rustls = { version = "0.26.1", optional = true, features = ["ring", "tls12"], default-features = false }
-hyper-rustls = { version = "0.27.0", features = ["http2", "ring", "tls12"], optional = true, default-features = false }
-tower-http = { version = "0.6", optional = true }
-grpc-google-cloud-auth = { path = "../grpc-google-cloud-auth", optional = true }
-grpc-protobuf = { path = "../grpc-protobuf", optional = true }
-protobuf = { version = "4.36.2-release", optional = true }
-grpc = { path = "../grpc", optional = true }
-grpc-rustls = { path = "../grpc-rustls", optional = true }
-grpc-tokio = { path = "../grpc-tokio", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true}
-protobuf-well-known-types = { version = "0.36.2-release", optional = true }
+tonic-web = { workspace = true, optional = true }
+tonic-health = { workspace = true, optional = true }
+tonic-reflection = { workspace = true, default-features = true, optional = true }
+tonic-types = { workspace = true, optional = true }
+async-stream = { workspace = true, optional = true }
+tokio-stream = { workspace = true, default-features = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+rand = { workspace = true, default-features = true, optional = true }
+serde = { workspace = true, default-features = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, default-features = true, optional = true }
+tracing = { workspace = true, default-features = true, optional = true }
+tracing-subscriber = { workspace = true, default-features = true, features = ["tracing-log", "fmt"], optional = true }
+prost-types = { workspace = true, default-features = true, optional = true }
+http = { workspace = true, default-features = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+listenfd = { workspace = true, optional = true }
+bytes = { workspace = true, default-features = true, optional = true }
+h2 = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"], optional = true }
+hyper-rustls = { workspace = true, features = ["http2", "ring", "tls12"], optional = true }
+tower-http = { workspace = true, optional = true }
+grpc-google-cloud-auth = { workspace = true, optional = true }
+grpc-protobuf = { workspace = true, optional = true }
+protobuf = { workspace = true, optional = true }
+grpc = { workspace = true, optional = true }
+grpc-rustls = { workspace = true, optional = true }
+grpc-tokio = { workspace = true, default-features = true, optional = true }
+rustls = { workspace = true, features = ["aws_lc_rs"], optional = true }
+protobuf-well-known-types = { workspace = true, optional = true }
 
 [build-dependencies]
-tonic-prost-build = { path = "../tonic-prost-build" }
-grpc-protobuf-build = { path = "../grpc-protobuf-build", default-features = false }
-protoc-gen-grpc-rust = { path = "../protoc-gen-grpc-rust", optional = true }
-protobuf-well-known-types = { version = "0.36.2-release" }
+tonic-prost-build = { workspace = true, default-features = true }
+grpc-protobuf-build = { workspace = true }
+protoc-gen-grpc-rust = { workspace = true, optional = true }
+protobuf-well-known-types = { workspace = true }
 
 [lints]

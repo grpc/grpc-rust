@@ -27,3 +27,25 @@
 #[cfg(test)]
 pub(crate) mod grpc;
 pub mod proto;
+
+#[cfg(test)]
+pub(crate) fn load_balancing_policy(
+    configs: impl IntoIterator<Item = envoy_types::pb::google::protobuf::Any>,
+) -> envoy_types::pb::envoy::config::cluster::v3::LoadBalancingPolicy {
+    use envoy_types::pb::envoy::config::cluster::v3::{
+        LoadBalancingPolicy, load_balancing_policy::Policy,
+    };
+    use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
+
+    LoadBalancingPolicy {
+        policies: configs
+            .into_iter()
+            .map(|any| Policy {
+                typed_extension_config: Some(TypedExtensionConfig {
+                    name: "test-policy".into(),
+                    typed_config: Some(any),
+                }),
+            })
+            .collect(),
+    }
+}

@@ -894,6 +894,7 @@ mod tests {
     use crate::client::test_util::NopRecvMessage;
     use crate::credentials::LocalChannelCredentials;
     use crate::metadata::MetadataMap;
+    use crate::private::UnstableTrait;
     use crate::rt::test_runtime;
 
     fn new_channel() -> Channel {
@@ -966,6 +967,69 @@ mod tests {
                 .is_err(),
             "next() resolved without an update"
         );
+    }
+
+    struct NopTaskHandle;
+
+    impl UnstableTrait for NopTaskHandle {}
+
+    impl rt::TaskHandle for NopTaskHandle {
+        fn abort(&self) {}
+    }
+
+    /// Picker that fails or drops every pick with a fixed status.
+    #[derive(Debug)]
+    struct StaticPicker {
+        drop: bool,
+        status: StatusError,
+    }
+
+    impl Picker for StaticPicker {
+        fn pick(&self, _options: PickOptions<'_>) -> PickResult {
+            if self.drop {
+                PickResult::Drop(self.status.clone())
+            } else {
+                PickResult::Fail(self.status.clone())
+            }
+        }
+    }
+
+    // Tests that failed and dropped picks fail the RPC with the picker's
+    // status, with A54-restricted codes converted to INTERNAL.
+    #[tokio::test]
+    async fn invoke_fails_rpc_for_failed_and_dropped_picks() {
+        use crate::client::RecvStream as _;
+        use crate::client::ResponseStreamItem;
+        use crate::client::test_util::NopRecvMessage;
+
+        for drop in [false, true] {
+            for (code, want) in [
+                (StatusCodeError::Unavailable, StatusCodeError::Unavailable),
+                (StatusCodeError::NotFound, StatusCodeError::Internal),
+            ] {
+                let lb_invoker = LbInvoker {
+                    abort_handle: Box::new(NopTaskHandle),
+                    lb_watcher: Arc::new(Watcher::new(LbState {
+                        connectivity_state: ConnectivityState::TransientFailure,
+                        picker: Arc::new(StaticPicker {
+                            drop,
+                            status: StatusError::new(code, "picker status"),
+                        }),
+                    })),
+                };
+                let (_tx, mut rx) = lb_invoker
+                    .invoke(RequestHeaders::new(), CallOptions::new())
+                    .await;
+                match rx.recv(&mut NopRecvMessage).await {
+                    ResponseStreamItem::Trailers(trailers) => {
+                        let err = trailers.status().as_ref().unwrap_err();
+                        assert_eq!(err.code(), want, "drop={drop}, code={code:?}");
+                        assert!(err.message().contains("picker status"));
+                    }
+                    other => std::panic!("expected trailers, got {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

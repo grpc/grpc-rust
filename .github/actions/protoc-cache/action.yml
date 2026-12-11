@@ -11,6 +11,11 @@ inputs:
       Whether to build the binaries if they aren't cached.  If false and they
       aren't cached, the action fails.
     default: "false"
+  save-rust-cache:
+    description: >-
+      With `build: true`, whether to save the Rust cache used to build the
+      binaries.
+    default: "true"
 runs:
   using: composite
   steps:
@@ -56,6 +61,7 @@ runs:
       if: inputs.build == 'true' && steps.cache.outputs.cache-hit != 'true'
       with:
         cache-targets: "false"
+        save-if: ${{ inputs.save-rust-cache }}
     - name: Build protoc-gen-grpc-rust
       if: inputs.build == 'true' && steps.cache.outputs.cache-hit != 'true'
       shell: bash

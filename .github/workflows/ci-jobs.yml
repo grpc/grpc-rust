@@ -10,9 +10,9 @@ on:
       latest-deps:
         description: >-
           Use the latest (semver-compatible) versions of all dependencies
-          instead of the minimal versions, and skip the jobs whose results
-          don't depend on those versions or that only apply to the minimal
-          versions.
+          instead of the minimal versions, and skip the jobs whose results don't
+          depend on those versions or that only apply to the minimal versions.
+          Also prevents updating the rust caches due to quota limitations.
         type: boolean
         default: false
 
@@ -65,6 +65,7 @@ jobs:
       - uses: ./.github/actions/protoc-cache
         with:
           build: true
+          save-rust-cache: ${{ !inputs.latest-deps }}
 
   clippy:
     if: ${{ !inputs.latest-deps }}
@@ -80,6 +81,7 @@ jobs:
         components: clippy
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo clippy --workspace --all-features --all-targets
@@ -95,6 +97,7 @@ jobs:
     - uses: hecrj/setup-rust-action@v2
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo run --package codegen
@@ -116,6 +119,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-udeps
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo hack udeps --workspace --exclude-features=_tls-any,_tonic-tls-any,tls,tls-aws-lc,tls-ring,tls-connect-info --each-feature
@@ -146,6 +150,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-hack
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         # Windows is the long pole of a build. Caching it avoids adding ~5 minutes of build time
         cache-targets: ${{ matrix.os == 'windows-latest' }}
     - uses: ./.github/actions/protoc-cache
@@ -193,6 +198,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-no-dev-deps
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo no-dev-deps --no-private check --all-features --workspace
@@ -210,6 +216,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-hack
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo +nightly hack --no-private docs-rs
@@ -234,6 +241,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-nextest
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         # Windows is the long pole of a build. Caching it avoids adding ~4 minutes of build time
         cache-targets: ${{ matrix.os == 'windows-latest' }}
     - uses: ./.github/actions/protoc-cache
@@ -253,6 +261,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-hack
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo hack --no-private test --doc --all-features
@@ -274,6 +283,7 @@ jobs:
     - uses: hecrj/setup-rust-action@v2
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo build -p interop
@@ -316,6 +326,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-hack
     - uses: Swatinem/rust-cache@v2
       with:
+        save-if: ${{ !inputs.latest-deps }}
         cache-targets: "false"
     - uses: ./.github/actions/protoc-cache
     - run: cargo hack --no-private check-external-types --all-features

@@ -176,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Codec::Protobuf => {
             let target = format!("dns:///{host_port}");
             let channel = if matches.use_tls {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
                 let creds = if use_test_ca {
                     let root_certs = RootCertificates::from_pem(std::fs::read_to_string(ca_file)?);

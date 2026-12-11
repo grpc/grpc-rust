@@ -22,93 +22,155 @@
  *
  */
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
+use super::connection::Http2Transport;
 use crate::credentials::ServerCredentials;
 use crate::private::SealedToken;
 use crate::rt::EndpointListener;
 use crate::rt::GrpcRuntime;
-use crate::rt::UnixSocketOptions;
 use crate::server::Listener;
 use crate::server::ListenerAddress;
 use crate::server::http2_config::Http2Config;
 
-use super::connection::HyperTransport;
-
-/// An HTTP/2 server [`Listener`] backed by Hyper.
-pub struct HyperListener {
+/// A gRPC [`Listener`] that accepts HTTP/2 connections on a socket.
+///
+/// The socket is bound and configured by the caller, e.g. with
+/// [`TcpListener::bind`] or with a crate like `socket2` to set options such as
+/// `SO_REUSEPORT`. Pass it to [`Http2Listener::tcp`] or `Http2Listener::unix`
+/// (Unix only), optionally configure the listener, then call
+/// [`Http2ListenerBuilder::build`]:
+///
+/// ```ignore
+/// let socket = TcpListener::bind(addr)?;
+/// let listener = Http2Listener::tcp(socket, creds, runtime)?
+///     .with_config(config)
+///     .build();
+/// ```
+///
+/// Each listener has its own server credentials, [`Http2Config`], and
+/// [`GrpcRuntime`], so a server can, for example, serve local and public ports
+/// with different settings.
+pub struct Http2Listener {
     listener: Box<dyn EndpointListener>,
     creds: Arc<dyn ServerCredentials>,
     config: Arc<Http2Config>,
+    runtime: GrpcRuntime,
 }
 
-impl HyperListener {
-    /// Wraps an already-bound [`EndpointListener`] with the default
-    /// [`Http2Config`].
+impl Http2Listener {
+    /// Wraps an [`EndpointListener`] already adopted by `runtime`.
     pub(crate) fn new(
         listener: Box<dyn EndpointListener>,
         creds: Arc<dyn ServerCredentials>,
+        config: Http2Config,
+        runtime: GrpcRuntime,
     ) -> Self {
         Self {
             listener,
             creds,
-            config: Arc::new(Http2Config::default()),
+            config: Arc::new(config),
+            runtime,
         }
     }
 
-    /// Creates an HTTP/2 server listener bound to a TCP address.
+    /// Returns a builder for an HTTP/2 listener on a bound TCP socket,
+    /// registering the socket with `runtime`.
     ///
-    /// The `creds` parameter specifies the server-side credentials (e.g.,
-    /// TLS certificates).
+    /// `creds` specifies the server-side credentials (e.g. TLS certificates)
+    /// used for every connection accepted by this listener. `runtime` is used
+    /// to accept and drive connections. `socket` may be in blocking or
+    /// non-blocking mode.
     ///
-    /// Returns an error if the runtime fails to bind `addr`.
-    pub async fn new_tcp_listener(
-        addr: SocketAddr,
+    /// # Errors
+    ///
+    /// Returns an error if the runtime can't adopt the socket.
+    pub fn tcp(
+        socket: TcpListener,
         creds: Arc<dyn ServerCredentials>,
-        runtime: &GrpcRuntime,
-    ) -> Result<Self, String> {
-        let listener = runtime.tcp_listener(addr).await?;
-        Ok(Self::new(listener, creds))
+        runtime: GrpcRuntime,
+    ) -> Result<Http2ListenerBuilder, String> {
+        let listener = runtime.tcp_listener_from_std(socket)?;
+        Ok(Http2ListenerBuilder::new(listener, creds, runtime))
     }
 
-    /// Creates an HTTP/2 server listener bound to a Unix socket path.
+    /// Returns a builder for an HTTP/2 listener on a bound Unix socket,
+    /// registering the socket with `runtime`.
     ///
-    /// The `creds` parameter specifies the server-side credentials.
-    /// With the Tokio runtime on Linux, paths starting with `\0` are
-    /// treated as abstract namespace sockets.
+    /// `creds` specifies the server-side credentials used for every connection
+    /// accepted by this listener. `runtime` is used to accept and drive
+    /// connections. `socket` may be in blocking or non-blocking mode.
     ///
-    /// Returns an error if the runtime fails to bind `path`, or does not
-    /// support Unix sockets on this platform.
-    pub async fn new_unix_listener(
-        path: PathBuf,
+    /// # Errors
+    ///
+    /// Returns an error if the runtime can't adopt the socket.
+    #[cfg(unix)]
+    pub fn unix(
+        socket: UnixListener,
         creds: Arc<dyn ServerCredentials>,
-        opts: UnixSocketOptions,
-        runtime: &GrpcRuntime,
-    ) -> Result<Self, String> {
-        let listener = runtime.unix_listener(path, opts).await?;
-        Ok(Self::new(listener, creds))
-    }
-
-    /// Applies the given HTTP/2 configuration to this listener.
-    ///
-    /// All connections accepted from this listener will use the specified
-    /// settings.
-    pub fn with_config(mut self, config: Http2Config) -> Self {
-        self.config = Arc::new(config);
-        self
+        runtime: GrpcRuntime,
+    ) -> Result<Http2ListenerBuilder, String> {
+        let listener = runtime.unix_listener_from_std(socket)?;
+        Ok(Http2ListenerBuilder::new(listener, creds, runtime))
     }
 }
 
-impl Listener for HyperListener {
-    type Transport = HyperTransport;
+/// Configures an [`Http2Listener`] before creating it.
+///
+/// Created by [`Http2Listener::tcp`] or `Http2Listener::unix` (Unix only).
+#[must_use = "call `build` to create the listener"]
+pub struct Http2ListenerBuilder {
+    listener: Box<dyn EndpointListener>,
+    creds: Arc<dyn ServerCredentials>,
+    config: Http2Config,
+    runtime: GrpcRuntime,
+}
+
+impl Http2ListenerBuilder {
+    fn new(
+        listener: Box<dyn EndpointListener>,
+        creds: Arc<dyn ServerCredentials>,
+        runtime: GrpcRuntime,
+    ) -> Self {
+        Self {
+            listener,
+            creds,
+            config: Http2Config::default(),
+            runtime,
+        }
+    }
+
+    /// Sets the HTTP/2 configuration for connections accepted by the listener.
+    pub fn with_config(mut self, config: Http2Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Creates the listener.
+    pub fn build(self) -> Http2Listener {
+        Http2Listener::new(self.listener, self.creds, self.config, self.runtime)
+    }
+}
+
+impl Listener for Http2Listener {
+    type Transport = Http2Transport;
 
     async fn accept(&self, _token: SealedToken) -> Result<Self::Transport, String> {
-        self.listener
-            .accept()
-            .await
-            .map(|endpoint| HyperTransport::new(endpoint, self.creds.clone(), self.config.clone()))
+        self.listener.accept().await.map(|endpoint| {
+            Http2Transport::new(
+                endpoint,
+                self.creds.clone(),
+                self.config.clone(),
+                self.runtime.clone(),
+            )
+        })
+    }
+
+    fn runtime(&self, _token: SealedToken) -> &GrpcRuntime {
+        &self.runtime
     }
 
     fn local_addr(&self) -> &dyn ListenerAddress {
@@ -125,16 +187,13 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
 
-    use tempfile::tempdir;
-
-    use super::HyperListener;
+    use super::Http2Listener;
     use crate::async_trait;
     use crate::credentials::LocalServerCredentials;
     use crate::private::SealedToken;
     use crate::rt::BoxEndpoint;
     use crate::rt::EndpointListener;
     use crate::rt::TcpOptions;
-    use crate::rt::UnixSocketOptions;
     use crate::rt::test_runtime;
     use crate::server::Listener;
     use crate::server::ListenerAddress;
@@ -160,83 +219,78 @@ mod tests {
         }
     }
 
-    fn fake_listener() -> HyperListener {
-        HyperListener::new(
+    fn fake_listener() -> Http2Listener {
+        Http2Listener::new(
             Box::new(FakeEndpointListener),
             Arc::new(LocalServerCredentials::new()),
+            Http2Config::default(),
+            test_runtime(),
         )
     }
 
-    #[tokio::test]
-    async fn new_tcp_listener_accepts_connection() {
-        let rt = test_runtime();
-        let listener = HyperListener::new_tcp_listener(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(LocalServerCredentials::new()),
-            &rt,
-        )
-        .await
-        .unwrap();
-        let local_addr = listener.local_addr();
-        let addr = (local_addr as &dyn Any)
+    fn local_creds() -> Arc<LocalServerCredentials> {
+        Arc::new(LocalServerCredentials::new())
+    }
+
+    /// Returns the TCP address `listener` is bound to.
+    fn tcp_addr(listener: &Http2Listener) -> SocketAddr {
+        (listener.local_addr() as &dyn Any)
             .downcast_ref::<TcpAddress>()
+            .expect("expected a TcpAddress")
+            .0
+    }
+
+    // `TcpListener::bind` returns a socket in blocking mode, so this
+    // also verifies that `build` switches it to non-blocking mode.
+    #[tokio::test]
+    async fn tcp_accepts_connection_on_blocking_socket() {
+        let rt = test_runtime();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound_addr = socket.local_addr().unwrap();
+        let listener = Http2Listener::tcp(socket, local_creds(), rt.clone())
             .unwrap()
-            .0;
+            .build();
+        let addr = tcp_addr(&listener);
+        assert_eq!(addr, bound_addr);
         let _client = rt.tcp_stream(addr, TcpOptions::default()).await.unwrap();
 
         let _transport = listener.accept(SealedToken).await.expect("accept failed");
     }
 
     #[tokio::test]
-    async fn new_tcp_listener_returns_error_when_address_in_use() {
+    async fn tcp_accepts_connection_on_nonblocking_socket() {
         let rt = test_runtime();
-        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = occupied.local_addr().unwrap();
-
-        let result =
-            HyperListener::new_tcp_listener(addr, Arc::new(LocalServerCredentials::new()), &rt)
-                .await;
-
-        assert!(result.is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn new_unix_listener_accepts_connection() {
-        let rt = test_runtime();
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("hyper.sock");
-        let listener = HyperListener::new_unix_listener(
-            path.clone(),
-            Arc::new(LocalServerCredentials::new()),
-            UnixSocketOptions::default(),
-            &rt,
-        )
-        .await
-        .unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let listener = Http2Listener::tcp(socket, local_creds(), rt.clone())
+            .unwrap()
+            .build();
         let _client = rt
-            .unix_stream(path, UnixSocketOptions::default())
+            .tcp_stream(tcp_addr(&listener), TcpOptions::default())
             .await
             .unwrap();
 
         let _transport = listener.accept(SealedToken).await.expect("accept failed");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn new_unix_listener_returns_error_when_bind_fails() {
+    async fn unix_accepts_connection() {
+        use crate::rt::UnixSocketOptions;
+
         let rt = test_runtime();
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("missing").join("hyper.sock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hyper.sock");
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = Http2Listener::unix(socket, local_creds(), rt.clone())
+            .unwrap()
+            .build();
+        let _client = rt
+            .unix_stream(path, UnixSocketOptions::default())
+            .await
+            .unwrap();
 
-        let result = HyperListener::new_unix_listener(
-            path,
-            Arc::new(LocalServerCredentials::new()),
-            UnixSocketOptions::default(),
-            &rt,
-        )
-        .await;
-
-        assert!(result.is_err());
+        let _transport = listener.accept(SealedToken).await.expect("accept failed");
     }
 
     #[tokio::test]
@@ -258,10 +312,23 @@ mod tests {
         assert_eq!(addr, Some(&TcpAddress(FAKE_LOCAL_ADDR)));
     }
 
-    #[test]
-    fn with_config_replaces_default_config() {
-        let listener =
-            fake_listener().with_config(Http2Config::new().with_max_recv_message_size(1024));
+    #[tokio::test]
+    async fn builder_uses_default_config() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Http2Listener::tcp(socket, local_creds(), test_runtime())
+            .unwrap()
+            .build();
+
+        assert_eq!(listener.config.get_max_recv_message_size(), None);
+    }
+
+    #[tokio::test]
+    async fn build_applies_config() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Http2Listener::tcp(socket, local_creds(), test_runtime())
+            .unwrap()
+            .with_config(Http2Config::new().with_max_recv_message_size(1024))
+            .build();
 
         assert_eq!(listener.config.get_max_recv_message_size(), Some(1024));
     }

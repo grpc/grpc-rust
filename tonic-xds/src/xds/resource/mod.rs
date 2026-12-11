@@ -22,7 +22,7 @@
  *
  */
 
-// TODO: remove once A48 (least-request LB) and priority LB consume all fields.
+// TODO: remove once priority LB consumes all fields.
 #![allow(dead_code)]
 //! xDS resource type implementations.
 //!

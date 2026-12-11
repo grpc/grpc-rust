@@ -25,23 +25,21 @@ allowed_external_types = [
 ]
 
 [features]
-default = ["dns"]
+default = []
 # Uses hickory-resolver for DNS resolution, which enables custom DNS
 # authorities. Without it, only host lookups via the system resolver are
 # supported.
 dns = ["dep:hickory-resolver"]
 
 [dependencies]
-grpc = { version = "0.10.0", path = "../grpc", default-features = false, features = [
-    "__unstable",
-] }
-hickory-resolver = { version = "0.26.4", optional = true }
-pin-project-lite = "0.2.16"
-socket2 = "0.6"
-tokio = { version = "1.37.0", features = ["rt", "net", "time"] }
+grpc = { workspace = true, features = ["__unstable"] }
+hickory-resolver = { workspace = true, default-features = true, optional = true }
+pin-project-lite = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
-bytes = "1.10.1"
-futures-executor = "0.3"
-hickory-server = "0.26.4"
-tokio = { version = "1.47.0", features = ["macros", "rt-multi-thread", "sync", "test-util"] }
+bytes = { workspace = true, default-features = true }
+futures-executor = { workspace = true, default-features = true }
+hickory-server = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }

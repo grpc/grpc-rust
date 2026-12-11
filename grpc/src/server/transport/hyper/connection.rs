@@ -72,35 +72,38 @@ fn jittered_age(age: Duration, factor: f64) -> Duration {
     Duration::try_from_secs_f64(age.as_secs_f64() * factor).unwrap_or(age)
 }
 
-/// An accepted raw endpoint together with its server credentials and HTTP/2 configuration,
-/// ready to be served as an HTTP/2 connection via [`Transport::serve`].
-pub struct HyperTransport {
+/// An accepted raw endpoint together with its server credentials, HTTP/2
+/// configuration, and runtime, ready to be served as an HTTP/2 connection via
+/// [`Transport::serve`].
+pub struct Http2Transport {
     io: BoxEndpoint,
     creds: Arc<dyn ServerCredentials>,
     config: Arc<Http2Config>,
+    runtime: GrpcRuntime,
 }
 
-impl HyperTransport {
-    /// Creates a new [`HyperTransport`] for an accepted endpoint.
+impl Http2Transport {
+    /// Creates a new [`Http2Transport`] for an accepted endpoint.
     pub(crate) fn new(
         io: BoxEndpoint,
         creds: Arc<dyn ServerCredentials>,
         config: Arc<Http2Config>,
+        runtime: GrpcRuntime,
     ) -> Self {
-        Self { io, creds, config }
+        Self {
+            io,
+            creds,
+            config,
+            runtime,
+        }
     }
 }
 
-impl Transport for HyperTransport {
+impl Transport for Http2Transport {
     type Connection = HyperServingConnection;
 
-    fn serve(
-        self,
-        handler: Arc<dyn DynHandle>,
-        runtime: GrpcRuntime,
-        _token: SealedToken,
-    ) -> HyperServingConnection {
-        HyperServingConnection::new(self.io, self.creds, self.config, handler, runtime)
+    fn serve(self, handler: Arc<dyn DynHandle>, _token: SealedToken) -> HyperServingConnection {
+        HyperServingConnection::new(self.io, self.creds, self.config, handler, self.runtime)
     }
 }
 
@@ -436,8 +439,9 @@ mod tests {
         let rt = test_runtime();
         let (server_ep, _client_ep) = endpoint_pair();
         let creds = Arc::new(StubHandshakeCreds(HandshakeBehavior::Fail));
-        let transport = HyperTransport::new(server_ep, creds, Arc::new(Http2Config::new()));
-        let serving = transport.serve(Arc::new(DummyHandle), rt, SealedToken);
+        let transport =
+            Http2Transport::new(server_ep, creds, Arc::new(Http2Config::new()), rt.clone());
+        let serving = transport.serve(Arc::new(DummyHandle), SealedToken);
         assert_eq!(serving.await, Err("simulated handshake error".to_string()));
     }
 
@@ -447,8 +451,8 @@ mod tests {
         let (server_ep, _client_ep) = endpoint_pair();
         let creds = Arc::new(StubHandshakeCreds(HandshakeBehavior::Stall));
         let config = Http2Config::new().with_handshake_timeout(Duration::from_millis(30));
-        let transport = HyperTransport::new(server_ep, creds, Arc::new(config));
-        let serving = transport.serve(Arc::new(DummyHandle), rt, SealedToken);
+        let transport = Http2Transport::new(server_ep, creds, Arc::new(config), rt.clone());
+        let serving = transport.serve(Arc::new(DummyHandle), SealedToken);
         assert_eq!(serving.await, Err("handshake timed out".to_string()));
     }
 
@@ -457,8 +461,9 @@ mod tests {
         let rt = test_runtime();
         let (server_ep, _client_ep) = endpoint_pair();
         let creds = Arc::new(StubHandshakeCreds(HandshakeBehavior::Stall));
-        let transport = HyperTransport::new(server_ep, creds, Arc::new(Http2Config::new()));
-        let mut serving = pin!(transport.serve(Arc::new(DummyHandle), rt, SealedToken));
+        let transport =
+            Http2Transport::new(server_ep, creds, Arc::new(Http2Config::new()), rt.clone());
+        let mut serving = pin!(transport.serve(Arc::new(DummyHandle), SealedToken));
 
         poll_fn(|cx| {
             assert_eq!(serving.as_mut().poll(cx), Poll::Pending);
@@ -477,8 +482,9 @@ mod tests {
         let creds = Arc::new(InsecureTestCreds);
         let handler = Arc::new(SlowHandle(Duration::from_secs(60)));
 
-        let transport = HyperTransport::new(server_ep, creds, Arc::new(Http2Config::new()));
-        let serving = transport.serve(handler, rt.clone(), SealedToken);
+        let transport =
+            Http2Transport::new(server_ep, creds, Arc::new(Http2Config::new()), rt.clone());
+        let serving = transport.serve(handler, SealedToken);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
             let mut serving = pin!(serving);

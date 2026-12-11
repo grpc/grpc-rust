@@ -14,35 +14,35 @@ name = "server"
 path = "src/bin/server.rs"
 
 [dependencies]
-async-stream = "0.3"
-strum = {version = "0.27", features = ["derive"]}
-pico-args = {version = "0.5", features = ["eq-separator"]}
-console = "0.16"
-http = "1"
-http-body-util = "0.1"
-prost = "0.14"
-tokio = {version = "1.0", features = ["rt-multi-thread", "time", "macros"]}
-tokio-stream = "0.1"
-tonic = {path = "../tonic", features = ["tls-ring", "tls-native-roots"]}
-tonic-prost = {path = "../tonic-prost"}
-tower = "0.5"
-tracing-subscriber = {version = "0.3"}
-grpc = {path = "../grpc"}
-grpc-rustls = {path = "../grpc-rustls"}
-grpc-tokio = {path = "../grpc-tokio"}
+async-stream = { workspace = true }
+strum = { workspace = true, default-features = true, features = ["derive"] }
+pico-args = { workspace = true, features = ["eq-separator"] }
+console = { workspace = true, default-features = true }
+http = { workspace = true, default-features = true }
+http-body-util = { workspace = true }
+prost = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
+tokio-stream = { workspace = true, default-features = true }
+tonic = { workspace = true, default-features = true, features = ["tls-aws-lc", "tls-native-roots"] }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+tracing-subscriber = { workspace = true, default-features = true }
+grpc = { workspace = true }
+grpc-rustls = { workspace = true }
+grpc-tokio = { workspace = true, default-features = true }
 # TODO: Remove once the protobuf-codegen crate supports configuring the path to
 # the protobuf crate used in the generated message code, instead of defaulting
 # to `::protobuf`.
-protobuf = { version = "4.36.2-release" }
-grpc-protobuf = {path = "../grpc-protobuf"}
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+protobuf = { workspace = true }
+grpc-protobuf = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 [features]
 protoc-gen-grpc-rust = ["dep:protoc-gen-grpc-rust", "grpc-protobuf-build/protoc-gen-grpc-rust"]
 
 [build-dependencies]
-tonic-prost-build = {path = "../tonic-prost-build"}
-grpc-protobuf-build = {path = "../grpc-protobuf-build", default-features = false}
-protoc-gen-grpc-rust = { path = "../protoc-gen-grpc-rust", optional = true }
+tonic-prost-build = { workspace = true, default-features = true }
+grpc-protobuf-build = { workspace = true }
+protoc-gen-grpc-rust = { workspace = true, optional = true }
 
 [lints]

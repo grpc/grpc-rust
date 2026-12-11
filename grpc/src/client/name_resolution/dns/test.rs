@@ -275,19 +275,19 @@ impl Runtime for FakeRuntime {
         self.inner.tcp_stream(target, opts)
     }
 
-    fn tcp_listener(
+    fn tcp_listener_from_std(
         &self,
-        addr: std::net::SocketAddr,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn rt::EndpointListener>, String>> + Send>> {
-        self.inner.tcp_listener(addr)
+        listener: std::net::TcpListener,
+    ) -> Result<Box<dyn rt::EndpointListener>, String> {
+        self.inner.tcp_listener_from_std(listener)
     }
 
-    fn unix_listener(
+    #[cfg(unix)]
+    fn unix_listener_from_std(
         &self,
-        path: std::path::PathBuf,
-        opts: rt::UnixSocketOptions,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn rt::EndpointListener>, String>> + Send>> {
-        self.inner.unix_listener(path, opts)
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Box<dyn rt::EndpointListener>, String> {
+        self.inner.unix_listener_from_std(listener)
     }
 }
 

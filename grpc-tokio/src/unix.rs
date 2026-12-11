@@ -26,18 +26,15 @@
 
 use std::path::PathBuf;
 
-use tokio::net::UnixListener;
-use tokio::net::UnixStream;
-use tokio::net::unix::SocketAddr;
-use tokio::runtime::Handle;
-
-use grpc::__unstable::UnstableToken;
 use grpc::__unstable::client::name_resolution::UNIX_NETWORK_TYPE;
 use grpc::__unstable::rt::EndpointListener;
 use grpc::__unstable::rt::GrpcEndpoint;
 use grpc::__unstable::rt::StreamEndpoint;
 use grpc::server::ListenerAddress;
 use grpc::server::UnixListenerAddress;
+use tokio::net::UnixStream;
+use tokio::net::unix::SocketAddr;
+use tokio::runtime::Handle;
 
 use crate::runtime::InRuntime;
 use crate::runtime::TOKIO_ACCEPT_RETRY_POLICY;
@@ -49,19 +46,6 @@ pub(crate) async fn connect(path: PathBuf) -> Result<Box<dyn GrpcEndpoint>, Stri
         .await
         .map_err(|err| err.to_string())?;
     endpoint(stream)
-}
-
-/// Binds a listener to the Unix socket at `path`. The listener accepts
-/// connections within the context of `handle`'s runtime.
-pub(crate) fn bind(path: PathBuf, handle: Handle) -> Result<Box<dyn EndpointListener>, String> {
-    let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
-    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let local_addr = UnixListenerAddress::new(address_string(&local_addr), UnstableToken);
-    Ok(Box::new(TokioUnixListener {
-        listener,
-        local_addr,
-        handle,
-    }))
 }
 
 fn endpoint(stream: UnixStream) -> Result<Box<dyn GrpcEndpoint>, String> {
@@ -95,7 +79,7 @@ fn accepted_endpoint(stream: UnixStream, peer_addr: SocketAddr) -> Box<dyn GrpcE
 /// and an empty string for unnamed sockets.
 ///
 /// Non-UTF-8 paths and names are converted lossily.
-fn address_string(addr: &SocketAddr) -> String {
+pub(crate) fn address_string(addr: &SocketAddr) -> String {
     if let Some(path) = addr.as_pathname() {
         return path.to_string_lossy().into_owned();
     }
@@ -107,12 +91,12 @@ fn address_string(addr: &SocketAddr) -> String {
 }
 
 /// Wraps `tokio::net::UnixListener` as an [`EndpointListener`].
-struct TokioUnixListener {
-    listener: UnixListener,
-    /// Determined when binding, so that binding fails if it can't be read.
-    local_addr: UnixListenerAddress,
-    /// The runtime the listener was bound in, which `accept` runs within.
-    handle: Handle,
+pub(crate) struct TokioUnixListener {
+    pub(crate) listener: tokio::net::UnixListener,
+    /// Determined when adopting the listener, so that fails if it can't be read.
+    pub(crate) local_addr: UnixListenerAddress,
+    /// The runtime that `accept` runs within.
+    pub(crate) handle: Handle,
 }
 
 #[grpc::async_trait]

@@ -53,7 +53,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use super::HyperListener;
+use super::Http2Listener;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -224,12 +224,26 @@ impl EndpointListener for EndpointsListener {
     }
 }
 
-/// Creates a [`HyperListener`] that accepts the server endpoints sent on `endpoints`.
+/// Creates an [`Http2Listener`] that accepts the server endpoints sent on `endpoints`.
 fn listener_with(
     endpoints: mpsc::UnboundedReceiver<BoxEndpoint>,
     creds: Arc<dyn ServerCredentials>,
-) -> HyperListener {
-    HyperListener::new(Box::new(EndpointsListener(Mutex::new(endpoints))), creds)
+) -> Http2Listener {
+    listener_with_config(endpoints, creds, Http2Config::default())
+}
+
+/// Like [`listener_with`], but with the given [`Http2Config`].
+fn listener_with_config(
+    endpoints: mpsc::UnboundedReceiver<BoxEndpoint>,
+    creds: Arc<dyn ServerCredentials>,
+    config: Http2Config,
+) -> Http2Listener {
+    Http2Listener::new(
+        Box::new(EndpointsListener(Mutex::new(endpoints))),
+        creds,
+        config,
+        test_runtime(),
+    )
 }
 
 /// Server credentials that accept any endpoint with no security, for in-memory tests.
@@ -250,7 +264,8 @@ impl ServerCredentials for InsecureTestCreds {
     ) -> Result<HandshakeOutput, String> {
         Ok(HandshakeOutput {
             endpoint: source,
-            security: SecurityInfo::new("insecure").with_security_level(SecurityLevel::NoSecurity),
+            security: SecurityInfo::new("insecure")
+                .with_security_level_and_scheme(SecurityLevel::NoSecurity, "http"),
         })
     }
 }
@@ -351,11 +366,11 @@ async fn keep_alive_closes_connection_when_client_stops_responding() {
     let config =
         Http2Config::new().with_keep_alive(Duration::from_millis(20), Duration::from_millis(50));
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-    let listener = listener_with(accept_rx, Arc::new(InsecureTestCreds)).with_config(config);
+    let listener = listener_with_config(accept_rx, Arc::new(InsecureTestCreds), config);
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
 
     // Send the HTTP/2 client preface and an empty SETTINGS frame, then never
     // read again, so the server's pings are never acked.
@@ -382,11 +397,11 @@ async fn keep_alive_keeps_responsive_connection_open() {
     let config =
         Http2Config::new().with_keep_alive(Duration::from_millis(20), Duration::from_millis(50));
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-    let listener = listener_with(accept_rx, Arc::new(InsecureTestCreds)).with_config(config);
+    let listener = listener_with_config(accept_rx, Arc::new(InsecureTestCreds), config);
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
     send_req.ready().await.unwrap();
 
@@ -419,7 +434,7 @@ async fn send_message_without_headers_auto_flushes_headers_and_delivers_messages
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
     let handler = Arc::new(StreamMessagesWithoutHeadersHandle { count: 3 });
-    let server_task = tokio::spawn(conn.serve(handler, rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -470,7 +485,7 @@ async fn oversize_request_message_surfaces_recv_error_to_handler() {
     let creds = Arc::new(InsecureTestCreds);
     let config = Http2Config::new().with_max_recv_message_size(16);
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-    let listener = listener_with(accept_rx, creds).with_config(config);
+    let listener = listener_with_config(accept_rx, creds, config);
 
     // Handler that reads a message from rx and returns its own status when
     // `rx.dyn_next` yields `Some(Err(StreamError))`.
@@ -502,7 +517,7 @@ async fn oversize_request_message_surfaces_recv_error_to_handler() {
     let (server_ep, endpoint) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(ReadOnceHandler), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(ReadOnceHandler), SealedToken));
     let (mut sender, client_conn) = ClientHttp2Builder::new(HyperCompatExec { inner: rt.clone() })
         .handshake::<_, Full<Bytes>>(HyperStream::new(endpoint))
         .await
@@ -565,7 +580,7 @@ async fn client_rst_stream_before_headers_cancels_handler() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(handler, rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -617,7 +632,7 @@ async fn client_rst_stream_after_headers_cancels_handler() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(handler, rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -673,7 +688,7 @@ async fn dropping_serving_connection_cancels_in_flight_handler() {
     let conn = listener.accept(SealedToken).await.unwrap();
 
     let (drop_conn_tx, drop_conn_rx) = oneshot::channel::<()>();
-    let serving = conn.serve(handler, rt.clone(), SealedToken);
+    let serving = conn.serve(handler, SealedToken);
     let server_task = tokio::spawn(async move {
         tokio::select! {
             outcome = serving => Some(outcome),
@@ -791,8 +806,7 @@ async fn custom_trailer_metadata_preserved_on_streaming_response() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task =
-        tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -842,8 +856,7 @@ async fn custom_trailer_metadata_preserved_on_trailers_only_response() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task =
-        tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -894,8 +907,7 @@ async fn custom_trailer_metadata_preserved_on_error_response() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task =
-        tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -994,8 +1006,7 @@ async fn outgoing_reserved_headers_stripped_and_messages_delivered() {
     let (server_ep, endpoint) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task =
-        tokio::spawn(conn.serve(Arc::new(ReservedHeadersHandler), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(ReservedHeadersHandler), SealedToken));
     let (mut sender, client_task) = connect_client(endpoint, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1123,7 +1134,7 @@ async fn bad_handshake_does_not_kill_accept_loop() {
     let listener = listener_with(accept_rx, creds.clone());
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server = Server::new(DummyHandle, rt.clone());
+    let server = Server::new(DummyHandle);
     let server_task = tokio::spawn(async move {
         server
             .serve_with_shutdown(listener, async move {
@@ -1178,7 +1189,7 @@ async fn stalled_handshake_does_not_block_subsequent_connections() {
     let listener = listener_with(accept_rx, creds.clone());
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server = Server::new(DummyHandle, rt.clone());
+    let server = Server::new(DummyHandle);
     let server_task = tokio::spawn(async move {
         server
             .serve_with_shutdown(listener, async move {
@@ -1236,10 +1247,10 @@ async fn handshake_timeout_terminates_stalled_connection() {
     ));
     let config = Http2Config::new().with_handshake_timeout(Duration::from_millis(50));
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-    let listener = listener_with(accept_rx, creds).with_config(config);
+    let listener = listener_with_config(accept_rx, creds, config);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server = Server::new(DummyHandle, rt.clone());
+    let server = Server::new(DummyHandle);
     let server_task = tokio::spawn(async move {
         server
             .serve_with_shutdown(listener, async move {
@@ -1301,7 +1312,7 @@ async fn malformed_bin_header_returns_internal_error_without_invoking_handler() 
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
     let handler = Arc::new(TrackingHandler(handler_called_clone));
-    let server_task = tokio::spawn(conn.serve(handler, rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut sender, client_task) = connect_client(endpoint, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1378,7 +1389,7 @@ async fn request_reserved_headers_extracted_and_filtered_from_metadata() {
     let handler = Arc::new(CaptureRequestHeadersHandle {
         tx: Mutex::new(Some(headers_tx)),
     });
-    let server_task = tokio::spawn(conn.serve(handler, rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1472,8 +1483,7 @@ async fn response_content_type_overwritten_when_handler_sets_it() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task =
-        tokio::spawn(conn.serve(Arc::new(ContentTypeOverrideHandle), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(ContentTypeOverrideHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1528,7 +1538,7 @@ async fn invalid_content_type_rejected_with_unsupported_media_type() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1563,7 +1573,7 @@ async fn invalid_method_rejected_with_method_not_allowed() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1598,7 +1608,7 @@ async fn unsupported_grpc_encoding_rejected_with_unimplemented() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), rt.clone(), SealedToken));
+    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1657,23 +1667,22 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
     let rt = test_runtime();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hyper.sock");
-    let listener = HyperListener::new_unix_listener(
-        path.clone(),
+    let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let listener = Http2Listener::unix(
+        socket,
         Arc::new(crate::credentials::LocalServerCredentials::new()),
-        crate::rt::UnixSocketOptions::default(),
-        &rt,
+        rt.clone(),
     )
-    .await
-    .unwrap();
+    .unwrap()
+    .build();
     let (info_tx, info_rx) = oneshot::channel();
     let handler = Arc::new(CaptureConnectionInfoHandle {
         tx: Mutex::new(Some(info_tx)),
     });
 
-    let accept_rt = rt.clone();
     let server_task = tokio::spawn(async move {
         let conn = listener.accept(SealedToken).await.unwrap();
-        conn.serve(handler, accept_rt, SealedToken).await
+        conn.serve(handler, SealedToken).await
     });
 
     let client_ep = rt

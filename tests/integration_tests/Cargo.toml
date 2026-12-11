@@ -7,25 +7,25 @@ name = "integration-tests"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-bytes = "1.0"
-prost = "0.14"
-tokio = {version = "1.0", features = ["macros", "rt-multi-thread", "net", "sync"]}
-tonic = {path = "../../tonic", features = ["tls-webpki-roots"]}
-tonic-prost = {path = "../../tonic-prost"}
-tracing-subscriber = {version = "0.3"}
+bytes = { workspace = true, default-features = true }
+prost = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync"] }
+tonic = { workspace = true, default-features = true, features = ["tls-webpki-roots"] }
+tonic-prost = { workspace = true }
+tracing-subscriber = { workspace = true, default-features = true }
 
 [dev-dependencies]
-h2 = "0.4"
-http = "1"
-http-body = "1"
-hyper-util = "0.1"
-rustls = {version = "0.23", features = ["ring"]}
-tokio-stream = {version = "0.1.5", features = ["net"]}
-tower = "0.5"
-tower-http = { version = "0.6", features = ["set-header", "trace"] }
-tower-service = "0.3"
+h2 = { workspace = true }
+http = { workspace = true, default-features = true }
+http-body = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true, default-features = true, features = ["aws_lc_rs"] }
+tokio-stream = { workspace = true, default-features = true, features = ["net"] }
+tower = { workspace = true }
+tower-http = { workspace = true, features = ["set-header", "trace"] }
+tower-service = { workspace = true }
 
 [build-dependencies]
-tonic-prost-build = {path = "../../tonic-prost-build"}
+tonic-prost-build = { workspace = true, default-features = true }
 
 [lints]

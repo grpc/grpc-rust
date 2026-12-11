@@ -50,7 +50,7 @@ use crate::client::loadbalance::pickers::ChannelPicker;
 use crate::client::route::RouteDecision;
 
 /// Ring-hash LB configuration (gRFC A42 `ring_hash_lb_config`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RingHashConfig {
     /// Minimum number of entries in the ring.
     pub min_ring_size: u64,
@@ -155,7 +155,7 @@ impl Ring {
 /// A ring-hash picker. The ring is held behind an [`ArcSwap`] so the hot path
 /// reads it lock-free while membership rebuilds publish a new ring atomically.
 pub(crate) struct RingHashPicker {
-    config: RingHashConfig,
+    pub(super) config: RingHashConfig,
     ring: ArcSwap<Ring>,
 }
 

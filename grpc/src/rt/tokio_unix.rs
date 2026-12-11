@@ -31,7 +31,6 @@ use tokio::net::UnixStream;
 use tokio::net::unix::SocketAddr;
 
 use crate::client::name_resolution::UNIX_NETWORK_TYPE;
-use crate::private::UnstableToken;
 use crate::rt::EndpointListener;
 use crate::rt::GrpcEndpoint;
 use crate::rt::StreamEndpoint;
@@ -45,16 +44,6 @@ pub(super) async fn connect(path: PathBuf) -> Result<Box<dyn GrpcEndpoint>, Stri
     let peer_addr = stream.peer_addr().map_err(|e| e.to_string())?;
     let local_addr = stream.local_addr().map_err(|e| e.to_string())?;
     Ok(endpoint(stream, &local_addr, &peer_addr))
-}
-
-pub(super) fn bind(path: PathBuf) -> Result<Box<dyn EndpointListener>, String> {
-    let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
-    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let local_addr = UnixListenerAddress::new(address_string(&local_addr), UnstableToken);
-    Ok(Box::new(TokioUnixListener {
-        listener,
-        local_addr,
-    }))
 }
 
 fn endpoint(
@@ -71,7 +60,7 @@ fn endpoint(
 }
 
 /// Formats a Unix socket address the same way as `grpc-tokio`.
-fn address_string(addr: &SocketAddr) -> String {
+pub(super) fn address_string(addr: &SocketAddr) -> String {
     if let Some(path) = addr.as_pathname() {
         return path.to_string_lossy().into_owned();
     }
@@ -82,9 +71,9 @@ fn address_string(addr: &SocketAddr) -> String {
     String::new()
 }
 
-struct TokioUnixListener {
-    listener: UnixListener,
-    local_addr: UnixListenerAddress,
+pub(super) struct TokioUnixListener {
+    pub(super) listener: UnixListener,
+    pub(super) local_addr: UnixListenerAddress,
 }
 
 #[crate::async_trait]

@@ -1,0 +1,90 @@
+name: protoc cached binaries
+description: >-
+  Restores the protoc and protoc-gen-grpc-rust binaries from the cache and
+  adds them to PATH, failing if they aren't cached.  With `build: true`,
+  instead builds and caches them if they aren't cached yet, without restoring
+  them.  Requires the repository to be checked out, the generated Cargo.lock
+  to be present, and Rust to be installed.
+inputs:
+  build:
+    description: >-
+      Whether to build the binaries if they aren't cached.  If false and they
+      aren't cached, the action fails.
+    default: "false"
+  save-rust-cache:
+    description: >-
+      With `build: true`, whether to save the Rust cache used to build the
+      binaries.
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: List protoc-gen-grpc-rust's resolved dependencies
+      # Part of the cache key, along with the C++ sources and build script, so
+      # the binaries are rebuilt when the plugin's dependencies (e.g. the cmake
+      # crate, which drives the C++ build) change.  Written under target/ (which
+      # is gitignored) so that hashFiles() can include it in the key.
+      shell: bash
+      run: |
+        mkdir -p target
+        cargo tree --locked -p protoc-gen-grpc-rust -e normal,build \
+          --prefix none --format '{p} {f}' | sed 's/ ([^)]*)//' | sort -u \
+          | tee target/protoc-gen-grpc-rust-deps.txt
+    - name: Compute cache key
+      id: key
+      shell: bash
+      run: echo "key=protoc-binaries-${{ runner.os }}-${{ hashFiles('protoc-gen-grpc-rust/src/cpp_source/**', 'protoc-gen-grpc-rust/build.rs', 'target/protoc-gen-grpc-rust-deps.txt') }}" >> "$GITHUB_OUTPUT"
+
+    # Without `build: true`: restore only, and fail if the binaries aren't
+    # cached (the build-protoc-plugin job should have cached them).
+    - uses: actions/cache/restore@v4
+      if: inputs.build != 'true'
+      with:
+        path: protoc-cache
+        key: ${{ steps.key.outputs.key }}
+        fail-on-cache-miss: true
+    - name: Add cached binaries to PATH
+      if: inputs.build != 'true'
+      shell: bash
+      run: echo "${{ github.workspace }}/protoc-cache/bin" >> "$GITHUB_PATH"
+
+    # With `build: true`: check whether the binaries are cached, and if not,
+    # build them; they're then saved to the cache at the end of the job.
+    - uses: actions/cache@v4
+      if: inputs.build == 'true'
+      id: cache
+      with:
+        path: protoc-cache
+        key: ${{ steps.key.outputs.key }}
+        lookup-only: true
+    - uses: Swatinem/rust-cache@v2
+      if: inputs.build == 'true' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        cache-targets: "false"
+        save-if: ${{ inputs.save-rust-cache }}
+    - name: Build protoc-gen-grpc-rust
+      if: inputs.build == 'true' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        # CI skips building the plugin by default and uses these cached
+        # binaries instead; this is the only step that actually builds it.
+        PROTOC_GEN_GRPC_RUST_NO_BUILD: ""
+      run: |
+        cargo build -p protoc-gen-grpc-rust --release
+        # An example binary in protoc-gen-grpc-rust prints the location of
+        # output directory.  Copy the binaries we need from there.
+        bin_dir=$(cargo run -q -p protoc-gen-grpc-rust --release --example print_bin_dir)
+        # On Windows, this is a native path (e.g. D:\...); convert it.
+        if command -v cygpath >/dev/null; then
+          bin_dir=$(cygpath -u "$bin_dir")
+        fi
+        echo "protoc-gen-grpc-rust bin directory: $bin_dir"
+        if [ ! -d "$bin_dir" ]; then
+          echo "protoc-gen-grpc-rust bin directory does not exist"
+          exit 1
+        fi
+        mkdir -p protoc-cache
+        # Copy the whole install directory (bin/ and include/).
+        cp -r "$bin_dir/../." protoc-cache/
+        echo "Cached files:"
+        find protoc-cache/ -type f -exec ls -lh {} +

@@ -36,9 +36,6 @@ use std::time::Instant;
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 
-use crate::client::RecvStream;
-use crate::client::ResponseStreamItem;
-use crate::core::RecvMessage;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::GrpcRuntime;
 
@@ -67,8 +64,8 @@ pub(crate) struct IdleManager<T> {
     writer: Mutex<Writer>,
     /// The number of active calls, plus [`IDLE`] if the channel is idle.
     calls: AtomicI64,
-    /// The time of the most recent activity (a call ending or the channel
-    /// exiting idle), as nanoseconds since `epoch`.
+    /// The time of the most recent activity (a call or `get_or_create`
+    /// ending), as nanoseconds since `epoch`.
     last_activity: AtomicU64,
     epoch: Instant,
     runtime: GrpcRuntime,
@@ -127,26 +124,29 @@ impl<T: Send + Sync + 'static> IdleManager<T> {
     }
 
     /// Returns the active state, creating it with `create` if the channel is
-    /// idle.  Unlike [`start_call`](Self::start_call), the channel may enter
-    /// idle again at any time.
+    /// idle, and resets the idle timer by recording activity.  Unlike
+    /// [`start_call`](Self::start_call), the channel may enter idle again once
+    /// `idle_timeout` elapses after this call returns.
     pub(crate) fn get_or_create(self: &Arc<Self>, create: impl FnOnce() -> Arc<T>) -> Arc<T> {
-        if let Some(current) = self.current.load_full() {
-            return current;
-        }
-        self.exit_idle(create)
+        // Treat this as a zero-duration call: `start_call` ensures the active
+        // state exists and prevents a concurrent idle transition, and dropping
+        // the guard records activity before uncounting the call.
+        let (current, _guard) = self.start_call(create);
+        current
     }
 
-    /// The slow path: creates the active state if the channel is idle.
+    /// The slow path for [`start_call`](Self::start_call): creates the active
+    /// state if the channel is idle.  Callers must hold a [`CallGuard`], which
+    /// records activity before `calls` can drop to 0.
     fn exit_idle(self: &Arc<Self>, create: impl FnOnce() -> Arc<T>) -> Arc<T> {
         let mut writer = self.writer.lock();
         if let Some(current) = self.current.load_full() {
             // Another caller exited idle while we waited for the lock.  It
-            // removed the sentinel, preserving our call's increment (if any).
+            // removed the sentinel, preserving our call's increment.
             return current;
         }
         let current = create();
         self.current.store(Some(current.clone()));
-        self.record_activity();
         // Remove the sentinel, keeping the count of calls that arrived while
         // idle.  Atomic arithmetic wraps, so this cancels out the earlier
         // addition of IDLE.
@@ -201,6 +201,9 @@ impl<T: Send + Sync + 'static> IdleManager<T> {
             .compare_exchange(0, IDLE, SeqCst, SeqCst)
             .is_err()
         {
+            // A call started since the check above, so it will record activity
+            // when it ends (at or after `now`); the channel cannot become idle
+            // for at least another `idle_timeout`.
             return Err(self.idle_timeout);
         }
         // A call may have started and ended since the checks above.  Calls
@@ -253,44 +256,12 @@ impl<T: Send + Sync + 'static> Drop for CallGuard<T> {
     }
 }
 
-/// Wraps a call's [`RecvStream`], keeping the channel from entering idle until
-/// the call completes: when the stream yields its trailers or is dropped
-/// (which cancels the call).
-pub(crate) struct IdleTrackingRecvStream<R, T: Send + Sync + 'static> {
-    recv_stream: R,
-    guard: Option<CallGuard<T>>,
-}
-
-impl<R, T: Send + Sync + 'static> IdleTrackingRecvStream<R, T> {
-    pub(crate) fn new(recv_stream: R, guard: CallGuard<T>) -> Self {
-        Self {
-            recv_stream,
-            guard: Some(guard),
-        }
-    }
-}
-
-impl<R: RecvStream, T: Send + Sync + 'static> RecvStream for IdleTrackingRecvStream<R, T> {
-    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem {
-        let item = self.recv_stream.recv(msg).await;
-        match item {
-            ResponseStreamItem::Trailers(_) | ResponseStreamItem::StreamClosed => {
-                self.guard = None;
-            }
-            ResponseStreamItem::Headers(_) | ResponseStreamItem::Message => {}
-        }
-        item
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use crate::client::Trailers;
-    use crate::client::test_util::NopRecvMessage;
     use crate::rt::test_runtime;
 
     const TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -311,18 +282,6 @@ mod tests {
         }
     }
 
-    /// Yields the given items in order, then `StreamClosed`.
-    struct ItemStream(Vec<ResponseStreamItem>);
-
-    impl RecvStream for ItemStream {
-        async fn recv(&mut self, _: &mut dyn RecvMessage) -> ResponseStreamItem {
-            if self.0.is_empty() {
-                return ResponseStreamItem::StreamClosed;
-            }
-            self.0.remove(0)
-        }
-    }
-
     fn setup(timeout: Duration) -> (Arc<IdleManager<State>>, Arc<AtomicUsize>) {
         (
             IdleManager::new(test_runtime(), timeout),
@@ -330,20 +289,20 @@ mod tests {
         )
     }
 
-    /// Lets spawned tasks (the idle timer) run without advancing time.
-    async fn settle() {
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-    }
-
+    /// Advances paused time past `d` using `sleep` (relying on Tokio's
+    /// auto-advance) rather than `tokio::time::advance`, which does not wait
+    /// for tasks waiting on earlier sleeps to complete:
+    /// <https://docs.rs/tokio/latest/tokio/time/fn.advance.html>.
+    ///
+    /// Sleeps 1ms past `d` (Tokio's timer-wheel granularity) so timers with
+    /// deadline `now + d` wake and run to completion in an earlier tick before
+    /// this returns.
     async fn advance(d: Duration) {
-        tokio::time::advance(d).await;
-        settle().await;
+        test_runtime().sleep(d + Duration::from_millis(1)).await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn starts_idle() {
+    #[test]
+    fn starts_idle() {
         let (manager, live) = setup(TIMEOUT);
         assert!(manager.load().is_none());
         assert_eq!(live.load(SeqCst), 0);
@@ -361,6 +320,26 @@ mod tests {
         advance(Duration::from_secs(1)).await;
         assert!(manager.load().is_none());
         assert_eq!(live.load(SeqCst), 0, "active state was not dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_or_create_resets_idle_timeout() {
+        let (manager, live) = setup(TIMEOUT);
+        let first = manager.get_or_create(|| State::new(&live));
+
+        advance(TIMEOUT - Duration::from_secs(1)).await;
+        let second = manager.get_or_create(|| State::new(&live));
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // The original deadline passes without entering idle.
+        advance(TIMEOUT - Duration::from_secs(1)).await;
+        assert!(manager.load().is_some());
+
+        // Enters idle once TIMEOUT elapses after the second get_or_create.
+        advance(Duration::from_secs(1)).await;
+        assert!(manager.load().is_none());
+        drop((first, second));
+        assert_eq!(live.load(SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -408,33 +387,6 @@ mod tests {
         manager.get_or_create(|| State::new(&live));
         advance(TIMEOUT * 100).await;
         assert!(manager.load().is_some());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recv_stream_releases_guard_on_trailers() {
-        let (manager, live) = setup(TIMEOUT);
-        let (_, guard) = manager.start_call(|| State::new(&live));
-        let mut stream = IdleTrackingRecvStream::new(
-            ItemStream(vec![ResponseStreamItem::Trailers(Trailers::new(Ok(())))]),
-            guard,
-        );
-        stream.recv(&mut NopRecvMessage).await;
-        // Keep the stream alive: the trailers alone end the call.
-        advance(TIMEOUT).await;
-        assert!(manager.load().is_none());
-        drop(stream);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recv_stream_releases_guard_on_drop() {
-        let (manager, live) = setup(TIMEOUT);
-        let (_, guard) = manager.start_call(|| State::new(&live));
-        let stream = IdleTrackingRecvStream::new(ItemStream(vec![]), guard);
-        advance(TIMEOUT).await;
-        assert!(manager.load().is_some());
-        drop(stream);
-        advance(TIMEOUT).await;
-        assert!(manager.load().is_none());
     }
 
     #[tokio::test(start_paused = true)]

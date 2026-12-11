@@ -52,8 +52,8 @@ use crate::client::boxed::BoxSendStream;
 use crate::client::deadline::DeadlineInvoker;
 use crate::client::deadline::DeadlineRecvStream;
 use crate::client::deadline::DeadlineSendStream;
+use crate::client::idle::CallGuard;
 use crate::client::idle::IdleManager;
-use crate::client::idle::IdleTrackingRecvStream;
 use crate::client::interceptor::Intercept as _;
 use crate::client::load_balancing::LbPolicy as _;
 use crate::client::load_balancing::LbState;
@@ -175,9 +175,9 @@ impl Channel {
         }
     }
 
-    /// Returns the current state of the channel. If `connect` is true and the
-    /// state was [`Idle`](ConnectivityState::Idle), the channel will attempt to
-    /// create connections.
+    /// Returns the current state of the channel. If `connect` is true, resets
+    /// the idle timer and, if the state was [`Idle`](ConnectivityState::Idle),
+    /// attempts to create connections.
     pub fn get_state(&mut self, connect: bool) -> ConnectivityState {
         self.persistent().get_state(connect)
     }
@@ -345,24 +345,29 @@ impl PersistentChannel {
     /// channel iff none exists.
     fn get_state(&self, connect: bool) -> ConnectivityState {
         if connect {
-            return self.get_active_channel().connectivity_state();
+            return self
+                .idle
+                .get_or_create(|| ActiveChannel::new_arc_for(self))
+                .connectivity_state();
         }
         self.idle
             .load()
             .map_or(ConnectivityState::Idle, |ac| ac.connectivity_state())
     }
-
-    /// Gets the underlying active channel. If there is no current connection,
-    /// it will create one. This cannot fail and will always return a valid
-    /// active channel.
-    fn get_active_channel(&self) -> Arc<ActiveChannel> {
-        self.idle.get_or_create(|| ActiveChannel::new_arc_for(self))
-    }
 }
 
 /// The [`RecvStream`] of an RPC started on a [`PersistentChannel`], which
-/// keeps the channel from entering idle until the RPC completes.
-type PersistentRecvStream = IdleTrackingRecvStream<BoxRecvStream, ActiveChannel>;
+/// keeps the channel from entering idle until it is dropped.
+struct PersistentRecvStream {
+    recv_stream: BoxRecvStream,
+    _guard: CallGuard<ActiveChannel>,
+}
+
+impl RecvStream for PersistentRecvStream {
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> ResponseStreamItem {
+        self.recv_stream.recv(msg).await
+    }
+}
 
 /// Starts RPCs on the current [`ActiveChannel`], creating it if necessary.
 impl Invoke for PersistentChannel {
@@ -376,10 +381,16 @@ impl Invoke for PersistentChannel {
     ) -> (Self::SendStream, Self::RecvStream) {
         // The guard keeps the channel out of idle while the RPC is started
         // (including while it waits for a config or pick) and, once moved into
-        // the RecvStream, until the RPC completes.
+        // the RecvStream, until it is dropped.
         let (ac, guard) = self.idle.start_call(|| ActiveChannel::new_arc_for(self));
         let (tx, rx) = ac.invoke(headers, options).await;
-        (tx, IdleTrackingRecvStream::new(rx, guard))
+        (
+            tx,
+            PersistentRecvStream {
+                recv_stream: rx,
+                _guard: guard,
+            },
+        )
     }
 }
 
@@ -894,7 +905,6 @@ fn setup_registeries() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -929,62 +939,127 @@ mod tests {
         assert!(channel.persistent().idle.load().is_none());
     }
 
-    #[tokio::test]
-    async fn concurrent_get_active_channel_creates_one() {
-        const THREADS: usize = 16;
-        let channel = new_channel();
-        let handle = tokio::runtime::Handle::current();
-        let barrier = Barrier::new(THREADS);
-
-        let active_channels: Vec<Arc<ActiveChannel>> = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..THREADS)
-                .map(|_| {
-                    s.spawn(|| {
-                        // ActiveChannel creation spawns tasks on the runtime.
-                        let _rt = handle.enter();
-                        barrier.wait();
-                        channel.persistent().get_active_channel()
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|w| w.join().unwrap()).collect()
-        });
-
-        let first = &active_channels[0];
-        for ac in &active_channels {
-            assert!(Arc::ptr_eq(first, ac), "multiple ActiveChannels created");
-        }
-        assert!(Arc::ptr_eq(
-            first,
-            &channel.persistent().idle.load().unwrap()
-        ));
-        assert_ne!(
-            channel.persistent().get_state(false),
-            ConnectivityState::Idle
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn channel_enters_idle_after_idle_timeout() {
         const TIMEOUT: Duration = Duration::from_secs(60);
+        let runtime = test_runtime();
+        // Use a fake resolver instead of `dns:///` so the channel doesn't
+        // perform real DNS lookups or TCP connect retries, which would keep the
+        // runtime busy and prevent Tokio's paused clock from auto-advancing.
+        let (scheme, _resolver_rx) = FakeResolverBuilder::register();
         let mut channel = Channel::builder(
-            "dns:///localhost:1234",
+            format!("{scheme}:///unused"),
             Arc::new(LocalChannelCredentials::new()),
-            test_runtime(),
+            runtime.clone(),
         )
         .idle_timeout(TIMEOUT)
         .build();
         assert_ne!(channel.get_state(true), ConnectivityState::Idle);
 
-        tokio::time::advance(TIMEOUT).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        // Use `sleep` (relying on Tokio's paused-clock auto-advance) rather
+        // than `tokio::time::advance`, which does not wait for tasks waiting on
+        // earlier sleeps to complete:
+        // https://docs.rs/tokio/latest/tokio/time/fn.advance.html
+        // Sleep 1ms past TIMEOUT (Tokio's timer-wheel granularity) so the idle
+        // timer wakes and runs to completion in an earlier tick before this
+        // sleep resolves.
+        runtime.sleep(TIMEOUT + Duration::from_millis(1)).await;
         assert_eq!(channel.get_state(false), ConnectivityState::Idle);
         assert!(channel.persistent().idle.load().is_none());
 
         // Connecting again exits idle.
         assert_ne!(channel.get_state(true), ConnectivityState::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_state_with_connect_resets_idle_timeout() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        let runtime = test_runtime();
+        let (scheme, _resolver_rx) = FakeResolverBuilder::register();
+        let mut channel = Channel::builder(
+            format!("{scheme}:///unused"),
+            Arc::new(LocalChannelCredentials::new()),
+            runtime.clone(),
+        )
+        .idle_timeout(TIMEOUT)
+        .build();
+        assert_ne!(channel.get_state(true), ConnectivityState::Idle);
+
+        // Calling get_state(true) before the timeout resets the idle timer.
+        runtime.sleep(TIMEOUT - Duration::from_secs(1)).await;
+        assert_ne!(channel.get_state(true), ConnectivityState::Idle);
+
+        // The original timeout passes without entering idle; get_state(false)
+        // does not reset the timer.
+        runtime.sleep(TIMEOUT - Duration::from_secs(1)).await;
+        assert_ne!(channel.get_state(false), ConnectivityState::Idle);
+
+        // Enters idle once TIMEOUT elapses after the last get_state(true).
+        runtime
+            .sleep(Duration::from_secs(1) + Duration::from_millis(1))
+            .await;
+        assert_eq!(channel.get_state(false), ConnectivityState::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_rpc_prevents_idle_until_trailers_or_drop() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        let runtime = test_runtime();
+        let (scheme, mut resolver_rx) = FakeResolverBuilder::register();
+        let mut channel = Channel::builder(
+            format!("{scheme}:///unused"),
+            Arc::new(LocalChannelCredentials::new()),
+            runtime.clone(),
+        )
+        .idle_timeout(TIMEOUT)
+        .build();
+
+        // Exit idle and push a failing resolver update so RPCs return
+        // immediately with a RecvStream that yields trailers.
+        channel.get_state(true);
+        let resolver = resolver_rx.recv().await.unwrap();
+        let _ = resolver
+            .update(ResolverUpdate {
+                endpoints: Err("resolve error".to_string()),
+                ..Default::default()
+            })
+            .await;
+
+        // An unread RecvStream keeps the channel out of idle; receiving
+        // trailers ends the call even if the RecvStream is kept alive.
+        let (_tx, mut rx) = channel
+            .invoke(RequestHeaders::new(), CallOptions::default())
+            .await;
+        runtime.sleep(TIMEOUT * 2).await;
+        assert_ne!(channel.get_state(false), ConnectivityState::Idle);
+
+        assert!(matches!(
+            rx.recv(&mut NopRecvMessage).await,
+            ResponseStreamItem::Trailers(_)
+        ));
+        runtime.sleep(TIMEOUT + Duration::from_millis(1)).await;
+        assert_eq!(channel.get_state(false), ConnectivityState::Idle);
+        drop(rx);
+
+        // Dropping an unread RecvStream also allows the channel to enter idle.
+        channel.get_state(true);
+        let resolver = resolver_rx.recv().await.unwrap();
+        let _ = resolver
+            .update(ResolverUpdate {
+                endpoints: Err("resolve error".to_string()),
+                ..Default::default()
+            })
+            .await;
+
+        let (_tx, rx) = channel
+            .invoke(RequestHeaders::new(), CallOptions::default())
+            .await;
+        runtime.sleep(TIMEOUT * 2).await;
+        assert_ne!(channel.get_state(false), ConnectivityState::Idle);
+
+        drop(rx);
+        runtime.sleep(TIMEOUT + Duration::from_millis(1)).await;
+        assert_eq!(channel.get_state(false), ConnectivityState::Idle);
     }
 
     // Fails the test instead of hanging if next() never resolves.

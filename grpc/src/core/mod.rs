@@ -52,26 +52,38 @@ use crate::byte_str::ByteStr;
 use crate::credentials::SecurityInfo;
 
 /// Represents a message sent by either a client or a server.
-#[allow(unused)]
 pub trait SendMessage: Send + Sync {
     /// Encodes the message (`self`) as binary data.
     fn encode(&self) -> Result<Box<dyn Buf + Send + Sync>, String>;
 
-    #[doc(hidden)]
-    unsafe fn _ptr_for(&self, id: TypeId) -> Option<*const ()> {
-        None
+    /// Not intended to be called directly; call `downcast_ref` on a `&dyn
+    /// SendMessage` instead.  Codecs implement this to make their messages
+    /// downcastable.
+    ///
+    /// Implementations call [`slot.fill::<T>(view)`](DowncastSlot::fill) with
+    /// the [`MessageType`] `T` they support, where `view` is borrowed from
+    /// `self`.  The default implementation does nothing, meaning the message
+    /// cannot be downcast.
+    fn downcast_into<'b>(&'b self, slot: DowncastSlot<'_, 'b>) {
+        let _ = slot;
     }
 }
 
 /// Represents a message received by either a client or a server.
-#[allow(unused)]
 pub trait RecvMessage: Send + Sync {
-    /// Encodes `data` into `self`.
+    /// Decodes `data` into `self`.
     fn decode(&mut self, data: &mut dyn Buf) -> Result<(), String>;
 
-    #[doc(hidden)]
-    unsafe fn _ptr_for(&mut self, id: TypeId) -> Option<*mut ()> {
-        None
+    /// Not intended to be called directly; call `downcast_mut` on a `&mut dyn
+    /// RecvMessage` instead.  Codecs implement this to make their messages
+    /// downcastable.
+    ///
+    /// Implementations call [`slot.fill::<T>(view)`](DowncastSlot::fill) with
+    /// the [`MessageType`] `T` they support, where `view` is mutably borrowed
+    /// from `self`.  The default implementation does nothing, meaning the
+    /// message cannot be downcast.
+    fn downcast_into<'b>(&'b mut self, slot: DowncastSlot<'_, 'b>) {
+        let _ = slot;
     }
 }
 
@@ -110,54 +122,110 @@ impl Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
-/// Describes what underlying message is inside a [`SendMessage`] or
-/// [`RecvMessage`] so that it can be downcast, e.g. by interceptors.
+/// Names a kind of message view that a [`SendMessage`] or [`RecvMessage`] can
+/// be downcast to, e.g. by interceptors.
 ///
-/// Allows for safe downcasting to views containing a lifetime.
-pub trait MessageType {
-    /// The message view's type, which may have a lifetime.
+/// The implementing type is a `'static` marker that is never instantiated; it
+/// only identifies the view type.  The view itself, [`Target`](Self::Target),
+/// may borrow from the message, so it is parameterized by a lifetime.  For
+/// example, a marker for protobuf message `M` might use `M::View<'a>` as its
+/// `Target<'a>`.
+///
+/// Markers are compared by their own [`TypeId`], so only the crate that
+/// defines a marker can decide what it downcasts to.
+pub trait MessageType: 'static {
+    /// The view type produced by downcasting, borrowed for `'a`.
     type Target<'a>;
 }
 
-fn msg_type_id<T: MessageType>() -> TypeId
-where
-    T::Target<'static>: 'static,
-{
-    TypeId::of::<T::Target<'static>>()
+/// A destination for a downcast view, passed to [`SendMessage::downcast_into`]
+/// and [`RecvMessage::downcast_into`].
+///
+/// The slot was created for exactly one [`MessageType`] chosen by the caller.
+/// Implementations provide views via [`fill`](Self::fill); non-matching
+/// `MessageType`s are ignored.
+///
+/// `'b` is the lifetime of the borrow of the message being downcast; views
+/// passed to `fill` must be valid for at least that long.  `'s` is the lifetime
+/// of the slot itself.
+pub struct DowncastSlot<'s, 'b>(&'s mut (dyn ErasedSlot<'b> + 's));
+
+/// The storage behind a [`DowncastSlot`] for marker type `T`.
+struct TaggedSlot<'b, T: MessageType>(Option<T::Target<'b>>);
+
+/// Erases `T` from a [`TaggedSlot`] so that [`DowncastSlot`] (and therefore
+/// `downcast_into`) need not be generic.  Trait objects are invariant in their
+/// lifetime parameters, so `'b` cannot change after erasure.
+///
+/// This trait is private and `TaggedSlot` is its only implementation, which
+/// `DowncastSlot::fill` relies on for soundness.
+trait ErasedSlot<'b> {
+    /// Returns the `TypeId` of the marker type `T` of the `TaggedSlot`.
+    fn marker_type_id(&self) -> TypeId;
+}
+
+impl<'b, T: MessageType> ErasedSlot<'b> for TaggedSlot<'b, T> {
+    fn marker_type_id(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+
+impl<'s, 'b> DowncastSlot<'s, 'b> {
+    /// Returns true if this slot is requesting a view of type `T`.
+    //
+    // Not public for now; it would only be needed to allow multiple view types
+    // from one message, since a mutable view borrows `self` for `'b` and so
+    // only one can be constructed.  Making it public later is non-breaking.
+    fn is<T: MessageType>(&self) -> bool {
+        self.0.marker_type_id() == TypeId::of::<T>()
+    }
+
+    /// Provides `view` as the result of the downcast if this slot is
+    /// requesting a view of type `T`; otherwise does nothing.
+    pub fn fill<T: MessageType>(self, view: T::Target<'b>) {
+        if self.is::<T>() {
+            let erased: *mut (dyn ErasedSlot<'b> + 's) = self.0;
+            // SAFETY: `ErasedSlot` is private and only implemented by
+            // `TaggedSlot<'b, U>`, whose `marker_type_id` is
+            // `TypeId::of::<U>()`.  `is::<T>()` passed, so `U == T`, and
+            // `DowncastSlot` is invariant in `'b`, so the pointee is a
+            // `TaggedSlot<'b, T>`.
+            let slot = unsafe { &mut *(erased as *mut TaggedSlot<'b, T>) };
+            slot.0 = Some(view);
+        }
+    }
+}
+
+impl std::fmt::Debug for DowncastSlot<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("DowncastSlot").finish_non_exhaustive()
+    }
 }
 
 impl dyn SendMessage + '_ {
-    /// Downcasts the SendMessage to T::Target if the SendMessage contains a T.
-    pub fn downcast_ref<T: MessageType>(&self) -> Option<&T::Target<'_>>
-    where
-        T::Target<'static>: 'static,
-    {
-        unsafe {
-            if let Some(ptr) = self._ptr_for(msg_type_id::<T>()) {
-                Some(&*(ptr as *mut T::Target<'_>))
-            } else {
-                None
-            }
-        }
+    /// Returns a view of this message as `T::Target`, if it supports `T`.
+    pub fn downcast_ref<T: MessageType>(&self) -> Option<T::Target<'_>> {
+        let mut slot = TaggedSlot::<T>(None);
+        self.downcast_into(DowncastSlot(&mut slot));
+        slot.0
     }
 }
 
-#[allow(unused)]
 impl dyn RecvMessage + '_ {
-    /// Downcasts the RecvMessage to T::Target if the RecvMessage contains a T.
-    pub fn downcast_mut<T: MessageType>(&mut self) -> Option<&mut T::Target<'_>>
-    where
-        T::Target<'static>: 'static,
-    {
-        unsafe {
-            if let Some(ptr) = self._ptr_for(msg_type_id::<T>()) {
-                Some(&mut *(ptr as *mut T::Target<'_>))
-            } else {
-                None
-            }
-        }
+    /// Returns a mutable view of this message as `T::Target`, if it supports
+    /// `T`.
+    pub fn downcast_mut<T: MessageType>(&mut self) -> Option<T::Target<'_>> {
+        let mut slot = TaggedSlot::<T>(None);
+        self.downcast_into(DowncastSlot(&mut slot));
+        slot.0
     }
 }
+
+#[cfg(test)]
+mod downcast_tests;
+
+#[cfg(doctest)]
+mod downcast_compile_fail;
 
 /// An Address is an identifier that indicates how to connect to a server.
 #[non_exhaustive]

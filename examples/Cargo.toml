@@ -266,6 +266,16 @@ name = "grpc-helloworld-client"
 path = "src/grpc-helloworld/client.rs"
 required-features = ["grpc-helloworld"]
 
+[[bin]]
+name = "grpc-interceptors-server"
+path = "src/grpc-interceptors/server.rs"
+required-features = ["grpc-interceptors"]
+
+[[bin]]
+name = "grpc-interceptors-client"
+path = "src/grpc-interceptors/client.rs"
+required-features = ["grpc-interceptors"]
+
 
 [features]
 gcp = ["dep:prost-types", "tonic/tls-ring"]
@@ -291,10 +301,11 @@ grpc-gcp = [ "dep:protobuf", "dep:grpc-protobuf", "dep:grpc", "dep:grpc-tokio", 
 "dep:grpc-rustls", "dep:rustls", "dep:protobuf-well-known-types" ]
 grpc-routeguide = ["dep:grpc", "dep:grpc-tokio", "dep:grpc-protobuf", "dep:protobuf", "dep:rand"]
 grpc-helloworld = ["dep:grpc", "dep:grpc-tokio", "dep:grpc-protobuf", "dep:protobuf"]
+grpc-interceptors = ["dep:grpc", "dep:grpc-tokio", "dep:grpc-protobuf", "dep:protobuf"]
 default = ["gcp", "routeguide", "reflection", "autoreload", "health", "grpc-web",
 "tracing", "uds", "streaming", "mock", "json-codec", "compression", "tls",
 "tls-rustls", "tls-client-auth", "types", "cancellation", "h2c",
-"grpc-routeguide", "grpc-helloworld"]
+"grpc-routeguide", "grpc-helloworld", "grpc-interceptors"]
 # Workaround for cargo-udeps bug.
 # TODO: Remove once the fix is released: https://github.com/est31/cargo-udeps/pull/338
 h2 = []

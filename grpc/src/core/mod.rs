@@ -34,7 +34,8 @@
 //! # Key Concepts
 //!
 //! - **[`Address`]:** Trait representing network addresses (with built-in
-//!   [`TcpAddress`] and [`UnixAddress`]).
+//!   [`TcpAddress`] and [`UnixAddress`]), passed around type-erased as
+//!   [`ArcAddress`].
 //! - **[`SendMessage`] / [`RecvMessage`]:** Traits for encoding and decoding
 //!   messages.
 //! - **[`StreamEnded`]:** Returned when sending on a stream that has ended.
@@ -53,6 +54,7 @@ use bytes::Buf;
 use crate::client::name_resolution::EndpointAddress;
 use crate::credentials::SecurityInfo;
 pub use address::Address;
+pub use address::ArcAddress;
 pub(crate) use address::HttpProxyAddress;
 pub(crate) use address::ProxyOptions;
 pub use address::TcpAddress;

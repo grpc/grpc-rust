@@ -52,6 +52,7 @@ use crate::client::boxed::BoxSendStream;
 use crate::client::deadline::DeadlineInvoker;
 use crate::client::deadline::DeadlineRecvStream;
 use crate::client::deadline::DeadlineSendStream;
+use crate::client::idle::ActiveStateBuilder;
 use crate::client::idle::CallGuard;
 use crate::client::idle::IdleManager;
 use crate::client::interceptor::Intercept as _;
@@ -290,12 +291,18 @@ impl ChannelBuilder {
             authority: Authority::from_host_port_str(&authority),
             handshake_info: ClientHandshakeInfo::default(),
         };
-        let persistent = PersistentChannel {
-            idle: IdleManager::new(self.runtime.clone(), self.idle_timeout),
+        let active_channel_builder = ActiveChannelBuilder {
             target,
             security_opts,
             runtime: self.runtime.clone(),
             resolver_builder,
+        };
+        let persistent = PersistentChannel {
+            idle: IdleManager::new(
+                active_channel_builder,
+                self.runtime.clone(),
+                self.idle_timeout,
+            ),
         };
         Channel {
             inner: Arc::new(DeadlineInvoker::new(self.runtime, persistent)),
@@ -328,15 +335,7 @@ struct PersistentChannel {
     /// Owns the current active channel (`None` if the channel is idle),
     /// creating it on demand and dropping it after the idle timeout.  Reads are
     /// lock-free, and at most one `ActiveChannel` is built at a time.
-    idle: Arc<IdleManager<ActiveChannel>>,
-
-    // Configuration
-    target: Target,
-    security_opts: SecurityOpts,
-    runtime: GrpcRuntime,
-
-    // Inferred Configuration
-    resolver_builder: Arc<dyn ResolverBuilder>,
+    idle: Arc<IdleManager<ActiveChannelBuilder>>,
 }
 
 impl PersistentChannel {
@@ -345,10 +344,7 @@ impl PersistentChannel {
     /// channel iff none exists.
     fn get_state(&self, connect: bool) -> ConnectivityState {
         if connect {
-            return self
-                .idle
-                .get_or_create(|| ActiveChannel::new_arc_for(self))
-                .connectivity_state();
+            return self.idle.get_or_create().connectivity_state();
         }
         self.idle
             .load()
@@ -360,7 +356,7 @@ impl PersistentChannel {
 /// keeps the channel from entering idle until it is dropped.
 struct PersistentRecvStream {
     recv_stream: BoxRecvStream,
-    _guard: CallGuard<ActiveChannel>,
+    _guard: CallGuard<ActiveChannelBuilder>,
 }
 
 impl RecvStream for PersistentRecvStream {
@@ -382,7 +378,7 @@ impl Invoke for PersistentChannel {
         // The guard keeps the channel out of idle while the RPC is started
         // (including while it waits for a config or pick) and, once moved into
         // the RecvStream, until it is dropped.
-        let (ac, guard) = self.idle.start_call(|| ActiveChannel::new_arc_for(self));
+        let (ac, guard) = self.idle.start_call();
         let (tx, rx) = ac.invoke(headers, options).await;
         (
             tx,
@@ -394,21 +390,22 @@ impl Invoke for PersistentChannel {
     }
 }
 
-// A channel that is not idle (connecting, ready, or erroring).
-struct ActiveChannel {
-    /// Starts RPCs on subchannels picked by the LB policy.  Used directly when
-    /// there is no config selector interceptor, avoiding dynamic dispatch.
-    lb: Arc<LbInvoker>,
-    /// `lb`, but type-erased (sharing the same allocation) to pass to the
-    /// config selector interceptor.  Passed by reference to avoid the need to
-    /// clone when calling.
-    erased_lb: ArcInvoker,
-    config_selector: SharedConfigSelector,
+/// Configuration used to build an [`ActiveChannel`] when exiting idle.
+struct ActiveChannelBuilder {
+    // Configuration
+    target: Target,
+    security_opts: SecurityOpts,
+    runtime: GrpcRuntime,
+
+    // Inferred Configuration
+    resolver_builder: Arc<dyn ResolverBuilder>,
 }
 
-impl ActiveChannel {
-    fn new_arc_for(persistent_channel: &PersistentChannel) -> Arc<Self> {
-        let runtime = persistent_channel.runtime.clone();
+impl ActiveStateBuilder for ActiveChannelBuilder {
+    type Output = ActiveChannel;
+
+    fn build(&self) -> ActiveChannel {
+        let runtime = self.runtime.clone();
 
         let lb_watcher = Arc::new(Watcher::new(LbState {
             connectivity_state: ConnectivityState::Connecting,
@@ -421,22 +418,17 @@ impl ActiveChannel {
             wqtx.clone(),
             runtime.clone(),
             lb_watcher.clone(),
-            persistent_channel.security_opts.clone(),
+            self.security_opts.clone(),
             config_selector.clone(),
         );
 
         let work_scheduler = Arc::new(ResolverWorkScheduler { wqtx });
         let resolver_opts = name_resolution::ResolverOptions {
-            authority: persistent_channel
-                .security_opts
-                .authority
-                .host_port_string(),
+            authority: self.security_opts.authority.host_port_string(),
             work_scheduler,
             runtime: runtime.clone(),
         };
-        let mut resolver = persistent_channel
-            .resolver_builder
-            .build(&persistent_channel.target, resolver_opts);
+        let mut resolver = self.resolver_builder.build(&self.target, resolver_opts);
 
         let abort_handle = runtime.spawn(Box::pin(async move {
             while let Some(w) = wqrx.recv().await {
@@ -458,13 +450,27 @@ impl ActiveChannel {
             abort_handle,
             lb_watcher,
         });
-        Arc::new(Self {
+        ActiveChannel {
             erased_lb: ArcInvoker::from_arc(lb.clone()),
             lb,
             config_selector,
-        })
+        }
     }
+}
 
+// A channel that is not idle (connecting, ready, or erroring).
+struct ActiveChannel {
+    /// Starts RPCs on subchannels picked by the LB policy.  Used directly when
+    /// there is no config selector interceptor, avoiding dynamic dispatch.
+    lb: Arc<LbInvoker>,
+    /// `lb`, but type-erased (sharing the same allocation) to pass to the
+    /// config selector interceptor.  Passed by reference to avoid the need to
+    /// clone when calling.
+    erased_lb: ArcInvoker,
+    config_selector: SharedConfigSelector,
+}
+
+impl ActiveChannel {
     fn connectivity_state(&self) -> ConnectivityState {
         self.lb.lb_watcher.snapshot().value().connectivity_state
     }

@@ -31,6 +31,7 @@ use crate::error::Result;
 use crate::lrs::message::LoadStatsRequest;
 use crate::lrs::message::LoadStatsResponse;
 
+mod backend_metrics;
 #[cfg_attr(
     not(test),
     expect(
@@ -41,6 +42,8 @@ use crate::lrs::message::LoadStatsResponse;
 mod load_store;
 pub mod message;
 
+pub use backend_metrics::BackendMetricPropagation;
+pub use backend_metrics::BackendMetrics;
 pub use load_store::CallOutcome;
 pub use load_store::CallTracker;
 pub use load_store::ClusterLevelStats;

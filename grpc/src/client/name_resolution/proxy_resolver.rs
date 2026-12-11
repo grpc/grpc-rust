@@ -37,7 +37,7 @@ use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
 use crate::client::name_resolution::dns;
 use crate::client::service_config::ParseResult;
-use crate::client::transport::ProxyOptions;
+use crate::core::ProxyOptions;
 use crate::credentials::common::Authority;
 
 static MATCHER: LazyLock<Option<Matcher>> = LazyLock::new(build_matcher);

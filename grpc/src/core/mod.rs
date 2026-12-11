@@ -33,11 +33,15 @@
 //!
 //! # Key Concepts
 //!
+//! - **[`Address`]:** Trait representing network addresses (with built-in
+//!   [`TcpAddress`] and [`UnixAddress`]).
 //! - **[`SendMessage`] / [`RecvMessage`]:** Traits for encoding and decoding
 //!   messages.
 //! - **[`StreamEnded`]:** Returned when sending on a stream that has ended.
 //! - **[`StreamError`]:** Returned when receiving on a server stream that
 //!   terminated early.
+
+mod address;
 
 use std::any::TypeId;
 use std::fmt::Display;
@@ -48,6 +52,11 @@ use bytes::Buf;
 
 use crate::client::name_resolution::EndpointAddress;
 use crate::credentials::SecurityInfo;
+pub use address::Address;
+pub(crate) use address::HttpProxyAddress;
+pub(crate) use address::ProxyOptions;
+pub use address::TcpAddress;
+pub use address::UnixAddress;
 
 /// Represents a message sent by either a client or a server.
 pub trait SendMessage: Send + Sync {

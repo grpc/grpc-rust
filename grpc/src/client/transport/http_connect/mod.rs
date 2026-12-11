@@ -29,8 +29,8 @@ use bytes::Bytes;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::client::transport::ProxyOptions;
 use crate::client::transport::http_connect::rewind::Rewind;
+use crate::core::ProxyOptions;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::ProtocolInfo;
 use crate::credentials::call::CallCredentials;

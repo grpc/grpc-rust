@@ -26,7 +26,6 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::HeaderValue;
 use tokio::sync::oneshot;
 
 use crate::async_trait;
@@ -34,6 +33,7 @@ use crate::client::Invoke;
 use crate::client::boxed::BoxInvoker;
 use crate::client::name_resolution::EndpointAddress;
 use crate::core::ConnectionInfo;
+use crate::core::ProxyOptions;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::client::ClientHandshakeInfo;
 use crate::credentials::common::Authority;
@@ -194,45 +194,7 @@ pub(crate) struct SecurityOpts {
     pub(crate) handshake_info: ClientHandshakeInfo,
 }
 
-/// Configuration options for establishing an HTTP `CONNECT` proxy tunnel.
-///
-/// This may be added as an [`EndpointAddress`] attribute by a
-/// [`crate::client::name_resolution::Resolver`]. If present, the subchannel
-/// will automatically handle the HTTP `CONNECT` handshake.
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub(crate) struct ProxyOptions {
-    proxy_authorization_header: Option<HeaderValue>,
-    target_authority: String,
-}
-
 impl ProxyOptions {
-    /// Creates a new `ProxyOptions`.
-    ///
-    /// # Arguments
-    /// * `target_authority` - The address of the target server to connect to
-    ///   (host:port). Must be a valid hostname.
-    /// * `proxy_authorization_header` - The value of the `Proxy-Authorization` header, if present.
-    pub(crate) fn new(
-        target_authority: String,
-        proxy_authorization_header: Option<HeaderValue>,
-    ) -> Self {
-        Self {
-            proxy_authorization_header,
-            target_authority,
-        }
-    }
-
-    /// Returns the value of the `Proxy-Authorization` header, if present.
-    pub(crate) fn proxy_authorization_header(&self) -> Option<&HeaderValue> {
-        self.proxy_authorization_header.as_ref()
-    }
-
-    /// Returns the address of the proxy server to connect to (host:port).
-    /// This is Punycode-encoded, i.e., it's a valid URL host:port.
-    pub(crate) fn target_authority(&self) -> &str {
-        &self.target_authority
-    }
-
     /// Extracts `ProxyOptions` from the given `EndpointAddress` attributes, if present.
     pub(crate) fn from_addr(addr: &EndpointAddress) -> Option<&Self> {
         addr.attributes.get::<Arc<Self>>().map(AsRef::as_ref)

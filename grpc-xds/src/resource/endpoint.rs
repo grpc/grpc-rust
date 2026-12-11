@@ -26,21 +26,33 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt;
 
 use protobuf::Parse;
 use xds_client::Error;
 use xds_client::Resource;
 use xds_client::resource::TypeUrl;
 
-use crate::generated::envoy::config::core::v3::HealthStatus as EnvoyHealthStatus;
-use crate::generated::envoy::config::endpoint::v3::ClusterLoadAssignment;
-use crate::generated::envoy::config::endpoint::v3::lb_endpoint::HostIdentifierOneof;
+use crate::generated::envoy_config_core_v3_health_check_proto::HealthStatus as EnvoyHealthStatus;
+use crate::generated::envoy_config_endpoint_v3_endpoint_components_proto::lb_endpoint::HostIdentifierOneof;
+use crate::generated::envoy_config_endpoint_v3_endpoint_proto::ClusterLoadAssignment;
+use crate::generated::envoy_type_v3_percent_proto::FractionalPercentView;
+use crate::generated::envoy_type_v3_percent_proto::fractional_percent::DenominatorType;
 
 /// Validated ClusterLoadAssignment (EDS resource).
 #[derive(Debug, Clone)]
 pub(crate) struct EndpointsResource {
     pub(crate) cluster_name: String,
     pub(crate) localities: Vec<LocalityLbEndpoints>,
+    pub(crate) drop_overloads: Vec<DropOverload>,
+}
+
+/// An EDS drop overload category and rate (gRFC A27).
+#[derive(Debug, Clone)]
+pub(crate) struct DropOverload {
+    pub(crate) category: String,
+    /// Number of requests to drop per million (`0..=1_000_000`).
+    pub(crate) requests_per_million: u32,
 }
 
 /// Endpoints within a single locality.
@@ -62,6 +74,19 @@ pub(crate) struct Locality {
     pub(crate) region: String,
     pub(crate) zone: String,
     pub(crate) sub_zone: String,
+}
+
+/// Formats the locality as `{region="<region>", zone="<zone>",
+/// sub_zone="<sub_zone>"}`: the name of the locality's child policy under
+/// `xds_wrr_locality`, and its metric label value (gRFC A78).
+impl fmt::Display for Locality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{{region=\"{}\", zone=\"{}\", sub_zone=\"{}\"}}",
+            self.region, self.zone, self.sub_zone
+        )
+    }
 }
 
 /// A single validated endpoint.
@@ -226,15 +251,71 @@ impl Resource for EndpointsResource {
             }
         }
 
+        let drop_overloads = validate_drop_overloads(&message)?;
+
         Ok(EndpointsResource {
             cluster_name,
             localities,
+            drop_overloads,
         })
     }
 }
 
+/// Extracts `ClusterLoadAssignment.policy.drop_overloads` (gRFC A27),
+/// normalizing each `drop_percentage` to requests per million. Empty or
+/// non-UTF-8 categories, missing `drop_percentage` fields, and unknown
+/// denominators are rejected, matching gRPC C-core.
+fn validate_drop_overloads(
+    message: &ClusterLoadAssignment,
+) -> xds_client::Result<Vec<DropOverload>> {
+    if !message.has_policy() {
+        return Ok(Vec::new());
+    }
+    message
+        .policy()
+        .drop_overloads()
+        .iter()
+        .map(|d| -> xds_client::Result<DropOverload> {
+            let category = d
+                .category()
+                .to_str()
+                .map_err(|e| {
+                    Error::Validation(format!("drop_overloads category is not valid UTF-8: {e}"))
+                })?
+                .to_string();
+            if category.is_empty() {
+                return Err(Error::Validation(
+                    "drop_overloads category must be non-empty".to_string(),
+                ));
+            }
+            let frac = d.drop_percentage_opt().ok_or_else(|| {
+                Error::Validation(format!(
+                    "drop_overloads category {category:?}: drop_percentage not present"
+                ))
+            })?;
+            let requests_per_million = fractional_percent_to_million(frac).map_err(|e| {
+                Error::Validation(format!("drop_overloads category {category:?}: {e}"))
+            })?;
+            Ok(DropOverload {
+                category,
+                requests_per_million,
+            })
+        })
+        .collect()
+}
+
+fn fractional_percent_to_million(frac: FractionalPercentView<'_>) -> Result<u32, String> {
+    let scale = match frac.denominator() {
+        DenominatorType::Hundred => 10_000,
+        DenominatorType::TenThousand => 100,
+        DenominatorType::Million => 1,
+        other => return Err(format!("unknown drop_percentage denominator: {other:?}")),
+    };
+    Ok(frac.numerator().saturating_mul(scale).min(1_000_000))
+}
+
 fn validate_lb_endpoint(
-    lb_ep: crate::generated::envoy::config::endpoint::v3::LbEndpointView<'_>,
+    lb_ep: crate::generated::envoy_config_endpoint_v3_endpoint_components_proto::LbEndpointView<'_>,
 ) -> xds_client::Result<Option<LbEndpoint>> {
     let health_status = HealthStatus::from(lb_ep.health_status());
 
@@ -316,12 +397,12 @@ impl EndpointsResource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generated::envoy::config::core::v3::Address;
-    use crate::generated::envoy::config::core::v3::Locality as EnvoyLocality;
-    use crate::generated::envoy::config::core::v3::SocketAddress;
-    use crate::generated::envoy::config::endpoint::v3::Endpoint;
-    use crate::generated::envoy::config::endpoint::v3::LbEndpoint as EnvoyLbEndpoint;
-    use crate::generated::envoy::config::endpoint::v3::LocalityLbEndpoints as EnvoyLocalityLbEndpoints;
+    use crate::generated::envoy_config_core_v3_address_proto::Address;
+    use crate::generated::envoy_config_core_v3_address_proto::SocketAddress;
+    use crate::generated::envoy_config_core_v3_base_proto::Locality as EnvoyLocality;
+    use crate::generated::envoy_config_endpoint_v3_endpoint_components_proto::Endpoint;
+    use crate::generated::envoy_config_endpoint_v3_endpoint_components_proto::LbEndpoint as EnvoyLbEndpoint;
+    use crate::generated::envoy_config_endpoint_v3_endpoint_components_proto::LocalityLbEndpoints as EnvoyLocalityLbEndpoints;
     use protobuf::Serialize;
     use protobuf_well_known_types::UInt32Value;
 
@@ -653,5 +734,132 @@ mod tests {
         let bytes = cla.serialize().expect("serialize");
         let deserialized = EndpointsResource::deserialize(bytes::Bytes::from(bytes)).unwrap();
         assert_eq!(EndpointsResource::name(&deserialized), "test");
+    }
+
+    #[test]
+    fn validate_drop_overloads() {
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::Policy;
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::policy::DropOverload as EnvoyDropOverload;
+        use crate::generated::envoy_type_v3_percent_proto::FractionalPercent;
+
+        let make_drop = |category: &str, num: u32, denom: DenominatorType| {
+            let mut frac = FractionalPercent::new();
+            frac.set_numerator(num);
+            frac.set_denominator(denom);
+            let mut drop_overload = EnvoyDropOverload::new();
+            drop_overload.set_category(category);
+            drop_overload.set_drop_percentage(frac);
+            drop_overload
+        };
+
+        let mut policy = Policy::new();
+        policy
+            .drop_overloads_mut()
+            .push(make_drop("hundred", 25, DenominatorType::Hundred));
+        policy.drop_overloads_mut().push(make_drop(
+            "ten_thousand",
+            500,
+            DenominatorType::TenThousand,
+        ));
+        policy
+            .drop_overloads_mut()
+            .push(make_drop("million", 123_456, DenominatorType::Million));
+        policy
+            .drop_overloads_mut()
+            .push(make_drop("capped", 150, DenominatorType::Hundred));
+
+        let mut cla = make_cla("my-cluster");
+        cla.set_policy(policy);
+
+        let validated = EndpointsResource::validate(cla).unwrap();
+        let got: Vec<_> = validated
+            .drop_overloads
+            .iter()
+            .map(
+                |DropOverload {
+                     category,
+                     requests_per_million,
+                 }| (category.as_str(), *requests_per_million),
+            )
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("hundred", 250_000),
+                ("ten_thousand", 50_000),
+                ("million", 123_456),
+                ("capped", 1_000_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_rejects_missing_drop_percentage() {
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::Policy;
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::policy::DropOverload as EnvoyDropOverload;
+
+        let mut drop_overload = EnvoyDropOverload::new();
+        drop_overload.set_category("unset_pct");
+        let mut policy = Policy::new();
+        policy.drop_overloads_mut().push(drop_overload);
+
+        let mut cla = make_cla("my-cluster");
+        cla.set_policy(policy);
+
+        let err = EndpointsResource::validate(cla).unwrap_err();
+        assert!(
+            err.to_string().contains("drop_percentage not present"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_drop_category() {
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::Policy;
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::policy::DropOverload as EnvoyDropOverload;
+        use crate::generated::envoy_type_v3_percent_proto::FractionalPercent;
+
+        let mut frac = FractionalPercent::new();
+        frac.set_numerator(10);
+        frac.set_denominator(DenominatorType::Hundred);
+        let mut drop_overload = EnvoyDropOverload::new();
+        drop_overload.set_drop_percentage(frac);
+        let mut policy = Policy::new();
+        policy.drop_overloads_mut().push(drop_overload);
+
+        let mut cla = make_cla("my-cluster");
+        cla.set_policy(policy);
+
+        let err = EndpointsResource::validate(cla).unwrap_err();
+        assert!(
+            err.to_string().contains("category must be non-empty"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unknown_drop_denominator() {
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::Policy;
+        use crate::generated::envoy_config_endpoint_v3_endpoint_proto::cluster_load_assignment::policy::DropOverload as EnvoyDropOverload;
+        use crate::generated::envoy_type_v3_percent_proto::FractionalPercent;
+
+        let mut frac = FractionalPercent::new();
+        frac.set_numerator(10);
+        frac.set_denominator(DenominatorType::from(99));
+        let mut drop_overload = EnvoyDropOverload::new();
+        drop_overload.set_category("bad_denominator");
+        drop_overload.set_drop_percentage(frac);
+        let mut policy = Policy::new();
+        policy.drop_overloads_mut().push(drop_overload);
+
+        let mut cla = make_cla("my-cluster");
+        cla.set_policy(policy);
+
+        let err = EndpointsResource::validate(cla).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown drop_percentage denominator"),
+            "got: {err}"
+        );
     }
 }

@@ -4,13 +4,15 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-prost = "0.14"
+prost = { workspace = true, default-features = true }
 
 [dev-dependencies]
-static_assertions = "1"
-trybuild = "1"
-tonic = {path = "../../tonic"}
-tonic-prost = {path = "../../tonic-prost"}
+static_assertions = { workspace = true }
+trybuild = { workspace = true }
+tonic = { workspace = true, default-features = true }
+tonic-prost = { workspace = true }
 
 [build-dependencies]
-tonic-prost-build = {path = "../../tonic-prost-build"}
+tonic-prost-build = { workspace = true, default-features = true }
+
+[lints]

@@ -266,6 +266,7 @@ mod tests {
     use crate::client::name_resolution::test_utils::TestChannelController;
     use crate::client::name_resolution::test_utils::TestWorkScheduler;
     use crate::core::Address;
+    use crate::private::UnstableToken;
     use crate::rt;
     use crate::rt::GrpcEndpoint;
     use crate::rt::GrpcRuntime;
@@ -330,19 +331,19 @@ mod tests {
             self.inner.tcp_stream(target, opts)
         }
 
-        fn tcp_listener(
+        fn tcp_listener_from_std(
             &self,
-            addr: std::net::SocketAddr,
-        ) -> rt::BoxFuture<Result<Box<dyn rt::EndpointListener>, String>> {
-            self.inner.tcp_listener(addr)
+            listener: std::net::TcpListener,
+        ) -> Result<Box<dyn rt::EndpointListener>, String> {
+            self.inner.tcp_listener_from_std(listener)
         }
 
-        fn unix_listener(
+        #[cfg(unix)]
+        fn unix_listener_from_std(
             &self,
-            path: std::path::PathBuf,
-            opts: rt::UnixSocketOptions,
-        ) -> rt::BoxFuture<Result<Box<dyn rt::EndpointListener>, String>> {
-            self.inner.unix_listener(path, opts)
+            listener: std::os::unix::net::UnixListener,
+        ) -> Result<Box<dyn rt::EndpointListener>, String> {
+            self.inner.unix_listener_from_std(listener)
         }
     }
 
@@ -385,7 +386,7 @@ mod tests {
         };
         let options = ResolverOptions {
             authority: target.authority_host_port(),
-            runtime: GrpcRuntime::new(runtime),
+            runtime: GrpcRuntime::new(runtime, UnstableToken),
             work_scheduler,
         };
 
@@ -507,7 +508,7 @@ mod tests {
         };
         let options = ResolverOptions {
             authority: target.authority_host_port(),
-            runtime: GrpcRuntime::new(runtime),
+            runtime: GrpcRuntime::new(runtime, UnstableToken),
             work_scheduler,
         };
 

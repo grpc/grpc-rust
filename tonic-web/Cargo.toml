@@ -5,32 +5,31 @@ description = """
 grpc-web protocol translation for tonic services.
 """
 edition = "2024"
-homepage = "https://github.com/grpc/grpc-rust"
 keywords = ["rpc", "grpc", "grpc-web"]
 license = "MIT"
 name = "tonic-web"
 readme = "README.md"
 repository = "https://github.com/grpc/grpc-rust"
-version = "0.14.9"
+version = "0.14.10"
 rust-version = { workspace = true }
 
 [dependencies]
-base64 = "0.22"
-bytes = "1"
-tokio-stream = { version = "0.1", default-features = false }
-http = "1"
-http-body = "1"
-pin-project = "1"
-tonic = { version = "0.14.9", path = "../tonic", default-features = false }
-tower-service = "0.3"
-tower-layer = "0.3"
-tracing = "0.1"
+base64 = { workspace = true, default-features = true }
+bytes = { workspace = true, default-features = true }
+tokio-stream = { workspace = true }
+http = { workspace = true, default-features = true }
+http-body = { workspace = true }
+pin-project = { workspace = true }
+tonic = { workspace = true }
+tower-service = { workspace = true }
+tower-layer = { workspace = true }
+tracing = { workspace = true, default-features = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
-tower-http = { version = "0.6", features = ["cors"] }
-axum = { version = "0.8", default-features = false }
-http-body-util = "0.1"
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower-http = { workspace = true, features = ["cors"] }
+axum = { workspace = true }
+http-body-util = { workspace = true }
 
 [lints]
 workspace = true

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.10](https://github.com/grpc/grpc-rust/compare/tonic-v0.14.9...tonic-v0.14.10) - 2026-12-09
+
+### Fixed
+
+- *(codec)* don't end a cancelled request with END_STREAM ([#2985](https://github.com/grpc/grpc-rust/pull/2985))
+
+### Other
+
+- check unary request stream for single message and EOS ([#3121](https://github.com/grpc/grpc-rust/pull/3121))
+- declare all dependencies in [workspace.dependencies]
+- update hyper to 1.13.1
+- fix test expectation due to upstream hyper bug fix ([#3110](https://github.com/grpc/grpc-rust/pull/3110))
+- Fail with INTERNAL when request body ends partway. ([#3094](https://github.com/grpc/grpc-rust/pull/3094))
+- *(deps)* Switch to tls_aws_lc ([#3103](https://github.com/grpc/grpc-rust/pull/3103))
+- point compile_protos at tonic-prost-build ([#3078](https://github.com/grpc/grpc-rust/pull/3078))
+- document Server::timeout semantics ([#2718](https://github.com/grpc/grpc-rust/pull/2718))
+- updates for Rust 1.100 warnings ([#3063](https://github.com/grpc/grpc-rust/pull/3063))
+
 ## [0.14.9](https://github.com/grpc/grpc-rust/compare/tonic-v0.14.8...tonic-v0.14.9) - 2026-10-29
 
 ### Added

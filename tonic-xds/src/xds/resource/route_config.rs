@@ -37,6 +37,7 @@ use prost::Message;
 use xds_client::resource::TypeUrl;
 use xds_client::{Error, Resource};
 
+use super::hash_policy::HashPolicyConfig;
 use super::proto_duration;
 use super::safe_regex::SafeRegex;
 use super::string_matcher::StringMatcher;
@@ -256,11 +257,32 @@ pub(crate) struct VirtualHostConfig {
     pub routes: Vec<RouteConfig>,
 }
 
+impl VirtualHostConfig {
+    /// Returns cluster names referenced by routes in this virtual host.
+    pub(crate) fn cluster_names(&self) -> HashSet<&str> {
+        let mut clusters = HashSet::new();
+        for route in &self.routes {
+            match &route.action {
+                RouteConfigAction::Cluster(name) => {
+                    clusters.insert(name.as_str());
+                }
+                RouteConfigAction::WeightedClusters(wcs) => {
+                    for wc in wcs {
+                        clusters.insert(wc.name.as_str());
+                    }
+                }
+            }
+        }
+        clusters
+    }
+}
+
 /// A validated route with match criteria and action.
 #[derive(Debug, Clone)]
 pub(crate) struct RouteConfig {
     pub match_criteria: RouteConfigMatch,
     pub action: RouteConfigAction,
+    pub hash_policies: Vec<HashPolicyConfig>,
     /// Validated retry settings (gRFC A44): the route's own `RouteAction.retry_policy`,
     /// else the inherited `VirtualHost.retry_policy` (route-level fully overrides,
     /// no merge), else `None`. Routes that inherit share one `Arc`.
@@ -422,40 +444,31 @@ fn validate_route(
         .action
         .ok_or_else(|| Error::Validation("route missing action field".into()))?;
 
-    let validated_action;
-    let (route_retry, max_stream_duration) = match action {
-        route::Action::Route(mut route_action) => {
-            // Take the retry policy and max stream duration before `route_action`
-            // is consumed; parse them only if the route is kept, so dropped
-            // routes cost no parse. `RouteAction.timeout` is ignored per A31.
-            let retry_policy = route_action.retry_policy.take();
-            let max_stream_duration = route_action.max_stream_duration.take();
-            match validate_route_action(route_action)? {
-                Some(action) => validated_action = action,
-                None => return Ok(None),
-            }
-            (
-                retry_policy.as_ref().map(parse_retry).transpose()?,
-                max_stream_duration
-                    .as_ref()
-                    .map(parse_max_stream_duration)
-                    .transpose()?
-                    .flatten(),
-            )
-        }
-        // Per A28: action field must be "route", otherwise NACK.
-        _ => {
-            return Err(Error::Validation(
-                "only route action is supported for client routing".into(),
-            ));
-        }
+    let route::Action::Route(route_action) = action else {
+        return Err(Error::Validation(
+            "only route action is supported for client routing".into(),
+        ));
+    };
+    let Some(action) = validate_route_action(route_action.cluster_specifier)? else {
+        return Ok(None);
     };
 
     Ok(Some(RouteConfig {
         match_criteria,
-        action: validated_action,
-        retry_config: route_retry.or_else(|| vh_retry.cloned()),
-        max_stream_duration,
+        action,
+        hash_policies: HashPolicyConfig::from_protos(route_action.hash_policy)?,
+        retry_config: route_action
+            .retry_policy
+            .as_ref()
+            .map(parse_retry)
+            .transpose()?
+            .or_else(|| vh_retry.cloned()),
+        max_stream_duration: route_action
+            .max_stream_duration
+            .as_ref()
+            .map(parse_max_stream_duration)
+            .transpose()?
+            .flatten(),
     }))
 }
 
@@ -575,9 +588,9 @@ fn validate_header_matcher(
 
 /// Returns `Ok(None)` for routes with unsupported cluster specifiers (e.g. `cluster_header`).
 fn validate_route_action(
-    ra: envoy_types::pb::envoy::config::route::v3::RouteAction,
+    cluster_specifier: Option<route_action::ClusterSpecifier>,
 ) -> xds_client::Result<Option<RouteConfigAction>> {
-    match ra.cluster_specifier {
+    match cluster_specifier {
         Some(route_action::ClusterSpecifier::Cluster(name)) => {
             if name.is_empty() {
                 return Err(Error::Validation("cluster name is empty".into()));
@@ -607,26 +620,6 @@ fn validate_route_action(
 }
 
 impl RouteConfigResource {
-    /// Returns cluster names referenced by this route configuration for cascading CDS subscriptions.
-    pub(crate) fn cluster_names(&self) -> HashSet<String> {
-        let mut clusters = HashSet::new();
-        for vh in &self.virtual_hosts {
-            for route in &vh.routes {
-                match &route.action {
-                    RouteConfigAction::Cluster(name) => {
-                        clusters.insert(name.clone());
-                    }
-                    RouteConfigAction::WeightedClusters(wcs) => {
-                        for wc in wcs {
-                            clusters.insert(wc.name.clone());
-                        }
-                    }
-                }
-            }
-        }
-        clusters
-    }
-
     /// Applies the listener's `HttpConnectionManager` max stream duration to
     /// every route that sets none of its own (gRFC A31).
     pub(crate) fn with_default_max_stream_duration(mut self, default: Duration) -> Self {
@@ -746,7 +739,7 @@ mod tests {
     fn test_cluster_names() {
         let rc = make_route_config("rc-1");
         let validated = RouteConfigResource::validate(rc).unwrap();
-        let clusters = validated.cluster_names();
+        let clusters = validated.virtual_hosts[0].cluster_names();
         assert_eq!(clusters.len(), 1);
         assert!(clusters.contains("cluster-1"));
     }
@@ -945,7 +938,7 @@ mod tests {
             ..Default::default()
         };
         let validated = RouteConfigResource::validate(rc).unwrap();
-        let clusters = validated.cluster_names();
+        let clusters = validated.virtual_hosts[0].cluster_names();
         assert_eq!(clusters.len(), 2);
         assert!(clusters.contains("c1"));
         assert!(clusters.contains("c2"));
@@ -1380,8 +1373,6 @@ mod tests {
         assert!(RouteConfigResource::validate(rc).is_err());
     }
 
-    // --- gRFC A31 max_stream_duration ---
-
     fn validate_with_route_action(action: RouteAction) -> xds_client::Result<RouteConfigResource> {
         let rc = RouteConfiguration {
             name: "rc".to_string(),
@@ -1408,6 +1399,84 @@ mod tests {
             cluster_specifier: Some(ClusterSpecifier::Cluster("c1".to_string())),
             ..Default::default()
         }
+    }
+
+    fn hash_header(name: &str) -> route_action::hash_policy::Header {
+        route_action::hash_policy::Header {
+            header_name: name.into(),
+            regex_rewrite: None,
+        }
+    }
+
+    #[test]
+    fn hash_policy_keeps_supported_headers_in_order() {
+        use envoy_types::pb::envoy::r#type::matcher::v3::{RegexMatchAndSubstitute, RegexMatcher};
+        use route_action::hash_policy::PolicySpecifier::*;
+        let mut rewritten = hash_header("x-a");
+        rewritten.regex_rewrite = Some(RegexMatchAndSubstitute {
+            pattern: Some(RegexMatcher {
+                regex: "^x-".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let policies = [
+            (Some(Header(hash_header("X-A-Bin"))), false),
+            (Some(Header(hash_header("x-a"))), false),
+            (Some(Header(rewritten)), true),
+            (Some(Cookie(Default::default())), true),
+            (Some(FilterState(Default::default())), true),
+            (Some(QueryParameter(Default::default())), true),
+            (Some(ConnectionProperties(Default::default())), true),
+            (None, true),
+            (Some(Header(hash_header("x-b"))), true),
+            (Some(Header(hash_header("x-c"))), false),
+        ];
+        let rc = validate_with_route_action(RouteAction {
+            hash_policy: policies
+                .into_iter()
+                .map(|(policy_specifier, terminal)| route_action::HashPolicy {
+                    policy_specifier,
+                    terminal,
+                })
+                .collect(),
+            ..cluster_action()
+        })
+        .unwrap();
+        let mut headers = http::HeaderMap::new();
+        for key in ["x-a-bin", "x-a", "x-b", "x-c"] {
+            headers.insert(key, key.parse().unwrap());
+        }
+        let hash =
+            HashPolicyConfig::request_hash(&headers, &rc.virtual_hosts[0].routes[0].hash_policies);
+        let xxh64 = xxhash_rust::xxh64::xxh64;
+        assert_eq!(
+            hash,
+            Some(xxh64(b"x-a", 0).rotate_left(1) ^ xxh64(b"x-b", 0))
+        );
+    }
+
+    #[test]
+    fn empty_hash_header_is_rejected_only_on_kept_routes() {
+        let action = RouteAction {
+            hash_policy: vec![route_action::HashPolicy {
+                policy_specifier: Some(route_action::hash_policy::PolicySpecifier::Header(
+                    hash_header(""),
+                )),
+                ..Default::default()
+            }],
+            ..cluster_action()
+        };
+        assert!(matches!(
+            validate_with_route_action(action.clone()),
+            Err(Error::Validation(_))
+        ));
+        let dropped = validate_with_route_action(RouteAction {
+            cluster_specifier: Some(ClusterSpecifier::ClusterHeader("x-cluster".into())),
+            ..action
+        })
+        .unwrap();
+        assert!(dropped.virtual_hosts[0].routes.is_empty());
     }
 
     /// A route action whose `max_stream_duration` message sets the given fields.

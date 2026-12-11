@@ -1,9 +1,8 @@
 [package]
 name = "xds-client"
 description = "An xDS client implementation in Rust"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.6"
 edition = "2024"
-homepage = "https://github.com/grpc/grpc-rust"
 repository = "https://github.com/grpc/grpc-rust"
 license = "MIT"
 rust-version = { workspace = true }
@@ -13,25 +12,26 @@ publish = true
 workspace = true
 
 [dependencies]
-bytes = "1.11.0"
-thiserror = "2"
-tokio = { version = "1", features = ["sync", "macros"] }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros"] }
+rand = { workspace = true, features = ["thread_rng"] }
 
 # Optional dependencies for tonic transport
-tonic = { version = "0.14", optional = true }
-tokio-stream = { version = "0.1", optional = true }
-http = { version = "1", optional = true }
+tonic = { version = "0.14.6", default-features = false, optional = true }
+tokio-stream = { workspace = true, optional = true }
+http = { workspace = true, default-features = true, optional = true }
 
 # Optional dependencies for prost codec
-envoy-types = { version = "0.7", optional = true }
-prost = { version = "0.14", optional = true }
+envoy-types = { workspace = true, optional = true }
+prost = { workspace = true, default-features = true, optional = true }
 
 [features]
 default = ["transport-tonic", "codegen-prost"]
 transport-tonic = [
     "rt-tokio",
     "dep:tonic",
+    "tonic/channel",
     "tonic/codegen",
     "dep:tokio-stream",
     "dep:http",
@@ -44,17 +44,12 @@ codegen-prost = ["dep:envoy-types", "dep:prost"]
 test-util = []
 
 [dev-dependencies]
-tokio = { version = "1", features = [
-    "rt-multi-thread",
-    "macros",
-    "net",
-    "test-util",
-] }
-tonic = { version = "0.14" }
-async-stream = "0.3"
-envoy-types = "0.7"
-prost = "0.14"
-xds-test-util = { path = "../xds-test-util" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
+tonic = { version = "0.14.6" }
+async-stream = { workspace = true }
+envoy-types = { workspace = true }
+prost = { workspace = true, default-features = true }
+xds-test-util = { workspace = true }
 
 [[example]]
 name = "basic"

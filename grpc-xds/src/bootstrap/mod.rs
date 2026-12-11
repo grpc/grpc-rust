@@ -27,13 +27,14 @@
 // TODO: remove once the xDS resolver / channel integrates bootstrap.
 #![allow(dead_code, unused_imports)]
 
+mod credentials;
 mod json;
 
 use std::fmt;
 use std::sync::Arc;
 
-use grpc::__unstable::rt::GrpcRuntime;
 use grpc::credentials::ChannelCredentials;
+use grpc::rt::GrpcRuntime;
 pub use json::BootstrapError;
 use xds_client::message::Node;
 

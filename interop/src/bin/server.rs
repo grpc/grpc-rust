@@ -22,12 +22,15 @@
  *
  */
 
+use std::ffi::OsString;
+use std::net::Ipv6Addr;
+use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use grpc::credentials::LocalServerCredentials;
 use grpc::credentials::ServerCredentials;
-use grpc::server::Http2Config;
+use grpc::server::Http2Listener;
 use grpc::server::Server as GrpcServer;
 use grpc_rustls::Identity as GrpcIdentity;
 use grpc_rustls::StaticProvider;
@@ -41,6 +44,7 @@ use tonic::transport::ServerTlsConfig as TonicServerTlsConfig;
 
 #[derive(Debug)]
 struct Opts {
+    port: u16,
     use_tls: bool,
     codec: Codec,
 }
@@ -65,9 +69,19 @@ impl FromStr for Codec {
 
 impl Opts {
     fn parse() -> Result<Self, pico_args::Error> {
-        let mut pargs = pico_args::Arguments::from_env();
+        // interop/test.sh passes `--use_tls` bare; gRPC's interop harness
+        // passes it with a value (`--use_tls=true`).
+        let args: Vec<OsString> = std::env::args_os()
+            .skip(1)
+            .map(|arg| match arg.to_str() {
+                Some("--use_tls") => OsString::from("--use_tls=true"),
+                _ => arg,
+            })
+            .collect();
+        let mut pargs = pico_args::Arguments::from_vec(args);
         Ok(Self {
-            use_tls: pargs.contains("--use_tls"),
+            port: pargs.opt_value_from_str("--port")?.unwrap_or(10000),
+            use_tls: pargs.opt_value_from_str("--use_tls")?.unwrap_or(false),
             codec: pargs.value_from_str("--codec")?,
         })
     }
@@ -79,7 +93,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     let matches = Opts::parse()?;
 
-    let addr = "127.0.0.1:10000".parse().unwrap();
+    let addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, matches.port));
 
     match matches.codec {
         Codec::Prost => {
@@ -119,7 +133,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .build();
 
             let creds: Arc<dyn ServerCredentials> = if matches.use_tls {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
                 let cert = std::fs::read("interop/data/server1.pem")?;
                 let key = std::fs::read("interop/data/server1.key")?;
                 let identity = GrpcIdentity::from_pem(cert, key);
@@ -130,7 +144,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 Arc::new(LocalServerCredentials::new())
             };
 
-            let listener = GrpcServer::tcp_listener(addr, creds, Http2Config::default()).await?;
+            let socket = std::net::TcpListener::bind(addr)?;
+            let listener = Http2Listener::tcp(socket, creds, grpc_tokio::runtime())?.build();
             server.serve(listener).await?;
         }
     };

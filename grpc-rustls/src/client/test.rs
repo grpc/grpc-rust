@@ -47,12 +47,13 @@ use crate::StaticProvider;
 use crate::client::ClientTlsConfig;
 use crate::client::RustlsChannelCredentials;
 use grpc::__unstable::UnstableToken;
-use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use grpc::__unstable::credentials::client::ClientHandshakeInfo;
 use grpc::__unstable::credentials::common::Authority;
 use grpc::__unstable::rt::BoxEndpoint;
 use grpc::__unstable::rt::EndpointIoStream;
 use grpc::__unstable::rt::StreamEndpoint;
+use grpc::core::ArcAddress;
+use grpc::core::TcpAddress;
 use grpc::credentials::ChannelCredentials;
 use grpc::credentials::SecurityLevel;
 
@@ -65,9 +66,8 @@ async fn connect_endpoint(addr: SocketAddr) -> BoxEndpoint {
     let peer_addr = stream.peer_addr().unwrap();
     Box::new(StreamEndpoint::new(
         stream,
-        local_addr.to_string().into_boxed_str(),
-        peer_addr.to_string().into_boxed_str(),
-        TCP_IP_NETWORK_TYPE,
+        ArcAddress::new(TcpAddress(local_addr)),
+        ArcAddress::new(TcpAddress(peer_addr)),
     ))
 }
 

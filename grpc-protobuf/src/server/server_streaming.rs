@@ -135,11 +135,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use grpc::__unstable::client::name_resolution::EndpointAddress;
+    use grpc::core::ArcAddress;
     use grpc::core::ConnectionInfo;
     use grpc::core::RecvMessage;
     use grpc::core::StreamEnded;
     use grpc::core::StreamError;
+    use grpc::core::UnixAddress;
     use grpc::credentials::SecurityInfo;
     use grpc::server::RecvStream;
     use grpc::server::ResponseStreamItem;
@@ -206,8 +207,8 @@ mod tests {
         });
 
         let connection_info = ConnectionInfo::new(
-            EndpointAddress::default(),
-            EndpointAddress::default(),
+            ArcAddress::new(UnixAddress::unnamed()),
+            ArcAddress::new(UnixAddress::unnamed()),
             SecurityInfo::new(""),
         );
         let headers = RequestHeaders::new("/test.TestService/TestMethod", connection_info);

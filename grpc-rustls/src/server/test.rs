@@ -44,9 +44,10 @@ use crate::server::RustlsServerCredentials;
 use crate::server::ServerTlsConfig;
 use crate::server::TlsClientCertificateRequestType;
 use grpc::__unstable::UnstableToken;
-use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use grpc::__unstable::rt::EndpointIoStream;
 use grpc::__unstable::rt::StreamEndpoint;
+use grpc::core::ArcAddress;
+use grpc::core::TcpAddress;
 use grpc::credentials::ServerCredentials;
 
 static INIT: Once = Once::new();
@@ -57,9 +58,8 @@ fn endpoint_from_tcp(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, Str
     let peer_addr = stream.peer_addr().map_err(|e| e.to_string())?;
     Ok(StreamEndpoint::new(
         stream,
-        local_addr.to_string().into_boxed_str(),
-        peer_addr.to_string().into_boxed_str(),
-        TCP_IP_NETWORK_TYPE,
+        ArcAddress::new(TcpAddress(local_addr)),
+        ArcAddress::new(TcpAddress(peer_addr)),
     ))
 }
 

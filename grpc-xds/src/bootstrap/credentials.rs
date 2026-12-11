@@ -98,11 +98,11 @@ impl ChannelCredentials for InsecureChannelCredentials {
 
 #[cfg(test)]
 mod tests {
-    use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
-    use grpc::__unstable::rt;
     use grpc::__unstable::rt::BoxEndpoint;
     use grpc::__unstable::rt::EndpointIoStream;
     use grpc::__unstable::rt::StreamEndpoint;
+    use grpc::core::ArcAddress;
+    use grpc::core::TcpAddress;
     use std::net::SocketAddr;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
@@ -119,9 +119,8 @@ mod tests {
         let peer_addr = stream.peer_addr().unwrap();
         Box::new(StreamEndpoint::new(
             stream,
-            local_addr.to_string().into_boxed_str(),
-            peer_addr.to_string().into_boxed_str(),
-            TCP_IP_NETWORK_TYPE,
+            ArcAddress::new(TcpAddress(local_addr)),
+            ArcAddress::new(TcpAddress(peer_addr)),
         ))
     }
 

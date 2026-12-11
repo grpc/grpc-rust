@@ -24,7 +24,6 @@
 
 //! End-to-end tests for channels and servers running on the Tokio runtime.
 
-use std::any::Any;
 use std::future::Future;
 use std::mem;
 use std::panic;
@@ -48,6 +47,7 @@ use grpc::client::SendOptions;
 use grpc::client::SendStream as _;
 use grpc::core::RecvMessage;
 use grpc::core::SendMessage;
+use grpc::core::TcpAddress;
 use grpc::credentials::LocalChannelCredentials;
 use grpc::credentials::LocalServerCredentials;
 use grpc::rt::GrpcRuntime;
@@ -63,7 +63,6 @@ use grpc::server::ResponseStreamItem as ServerResponseStreamItem;
 use grpc::server::SendOptions as ServerSendOptions;
 use grpc::server::SendStream as ServerSendStream;
 use grpc::server::Server;
-use grpc::server::TcpAddress;
 use grpc::server::Trailers as ServerTrailers;
 use grpc::server::descriptor::MethodDescriptor;
 use grpc::server::descriptor::ServiceDescriptor;
@@ -164,7 +163,8 @@ async fn bind_server(rt: GrpcRuntime) -> (u16, impl Future<Output = ()> + Send) 
     let listener = Http2Listener::tcp(socket, Arc::new(LocalServerCredentials::new()), rt)
         .unwrap()
         .build();
-    let port = (listener.local_addr() as &dyn Any)
+    let port = listener
+        .local_address()
         .downcast_ref::<TcpAddress>()
         .expect("expected a TcpAddress")
         .0

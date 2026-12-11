@@ -36,6 +36,8 @@
 //! - **[`Address`]:** Trait representing network addresses (with built-in
 //!   [`TcpAddress`] and [`UnixAddress`]), passed around type-erased as
 //!   [`ArcAddress`].
+//! - **[`ConnectionInfo`]:** Local/remote addresses and security info for an
+//!   established connection.
 //! - **[`SendMessage`] / [`RecvMessage`]:** Traits for encoding and decoding
 //!   messages.
 //! - **[`StreamEnded`]:** Returned when sending on a stream that has ended.
@@ -51,7 +53,6 @@ use std::fmt::Result as FmtResult;
 
 use bytes::Buf;
 
-use crate::client::name_resolution::EndpointAddress;
 use crate::credentials::SecurityInfo;
 pub use address::Address;
 pub use address::ArcAddress;
@@ -242,16 +243,16 @@ mod downcast_compile_fail;
 /// pair).
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
-    local_address: EndpointAddress,
-    remote_address: EndpointAddress,
+    local_address: ArcAddress,
+    remote_address: ArcAddress,
     security_info: SecurityInfo,
 }
 
 impl ConnectionInfo {
     /// Constructs a new instance with the given fields.
     pub fn new(
-        local_address: EndpointAddress,
-        remote_address: EndpointAddress,
+        local_address: ArcAddress,
+        remote_address: ArcAddress,
         security_info: SecurityInfo,
     ) -> Self {
         Self {
@@ -262,12 +263,12 @@ impl ConnectionInfo {
     }
 
     /// Returns the connection's local address.
-    pub fn local_address(&self) -> &EndpointAddress {
+    pub fn local_address(&self) -> &ArcAddress {
         &self.local_address
     }
 
     /// Returns the peer's address.
-    pub fn remote_address(&self) -> &EndpointAddress {
+    pub fn remote_address(&self) -> &ArcAddress {
         &self.remote_address
     }
 
@@ -279,17 +280,10 @@ impl ConnectionInfo {
 
 #[cfg(test)]
 pub(crate) fn test_connection_info() -> ConnectionInfo {
+    let addr = ArcAddress::new(UnixAddress::unnamed());
     ConnectionInfo {
-        local_address: EndpointAddress {
-            network_type: "",
-            address: crate::byte_str::ByteStr::default(),
-            attributes: crate::attributes::Attributes::new(),
-        },
-        remote_address: EndpointAddress {
-            network_type: "",
-            address: crate::byte_str::ByteStr::default(),
-            attributes: crate::attributes::Attributes::new(),
-        },
+        local_address: addr.clone(),
+        remote_address: addr,
         security_info: SecurityInfo::new(""),
     }
 }

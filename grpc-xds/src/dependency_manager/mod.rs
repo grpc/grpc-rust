@@ -56,9 +56,9 @@ use std::sync::Arc;
 use grpc::rt::BoxedTaskHandle;
 use grpc::rt::GrpcRuntime;
 pub(crate) use subscriptions::ClusterSubscriber;
-// TODO: remove once the xds resolver / cds LB policy uses subscriptions.
-#[expect(unused_imports)]
 pub(crate) use subscriptions::ClusterSubscription;
+#[cfg(test)]
+pub(crate) use subscriptions::new as new_test_subscriber;
 use xds_client::XdsClient;
 
 use crate::xds_config::XdsConfig;

@@ -56,7 +56,8 @@ pub(crate) fn generate_internal<T: Service>(
     let server_service = quote::format_ident!("{}Server", service.name());
     let server_trait = quote::format_ident!("{}", service.name());
     let server_mod = quote::format_ident!("{}_server", naive_snake_case(service.name()));
-    let trait_attributes = attributes.for_trait(service.name());
+    let service_name = format_service_name(service, emit_package);
+    let trait_attributes = attributes.for_trait(&service_name);
     let generated_trait = generate_trait(
         service,
         emit_package,
@@ -70,7 +71,6 @@ pub(crate) fn generate_internal<T: Service>(
     );
     let package = if emit_package { service.package() } else { "" };
     // Transport based implementations
-    let service_name = format_service_name(service, emit_package);
 
     let service_doc = if disable_comments.contains(&service_name) {
         TokenStream::new()
@@ -708,5 +708,81 @@ fn generate_streaming<T: Method>(
         };
 
         Box::pin(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Attributes;
+    use crate::code_gen::CodeGenBuilder;
+    use crate::manual::Service;
+    use quote::ToTokens;
+
+    fn extract_trait_attrs(tokens: proc_macro2::TokenStream) -> Vec<String> {
+        let file: syn::File = syn::parse2(tokens).expect("generated code should parse");
+        let Some(syn::Item::Mod(item_mod)) = file.items.into_iter().next() else {
+            panic!("expected generated server module");
+        };
+        let (_, items) = item_mod.content.expect("expected inline module");
+        for item in items {
+            if let syn::Item::Trait(item_trait) = item {
+                return item_trait
+                    .attrs
+                    .into_iter()
+                    .map(|attr| attr.to_token_stream().to_string())
+                    .collect();
+            }
+        }
+        panic!("expected generated server trait");
+    }
+
+    #[test]
+    fn trait_attribute_matches_package_qualified_name() {
+        let mut attrs = Attributes::default();
+        attrs.push_trait("myservice.MyService", "#[allow(dead_code)]");
+
+        let matching = Service::builder()
+            .name("MyService")
+            .package("myservice")
+            .build();
+        let non_matching = Service::builder()
+            .name("MyService")
+            .package("other")
+            .build();
+
+        let mut builder = CodeGenBuilder::new();
+        builder.attributes(attrs);
+
+        let matched_attrs = extract_trait_attrs(builder.generate_server(&matching, ""));
+        assert!(
+            matched_attrs.iter().any(|a| a.contains("dead_code")),
+            "expected attribute on myservice.MyService, got: {matched_attrs:?}"
+        );
+
+        let unmatched_attrs = extract_trait_attrs(builder.generate_server(&non_matching, ""));
+        assert!(
+            !unmatched_attrs.iter().any(|a| a.contains("dead_code")),
+            "unexpected attribute on other.MyService, got: {unmatched_attrs:?}"
+        );
+    }
+
+    #[test]
+    fn trait_attribute_matches_unqualified_suffix() {
+        let mut attrs = Attributes::default();
+        attrs.push_trait("MyService", "#[allow(dead_code)]");
+
+        let service = Service::builder()
+            .name("MyService")
+            .package("myservice")
+            .build();
+
+        let mut builder = CodeGenBuilder::new();
+        builder.attributes(attrs);
+
+        let trait_attrs = extract_trait_attrs(builder.generate_server(&service, ""));
+        assert!(
+            trait_attrs.iter().any(|a| a.contains("dead_code")),
+            "expected unqualified suffix match on myservice.MyService, got: {trait_attrs:?}"
+        );
     }
 }

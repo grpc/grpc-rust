@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use rand::RngExt;
 
-#[derive(Clone)]
-pub(crate) struct BackoffConfig {
+#[derive(Clone, Debug)]
+pub struct BackoffConfig {
     /// The amount of time to backoff after the first failure.
     pub base_delay: Duration,
 
@@ -42,7 +42,8 @@ pub(crate) struct BackoffConfig {
     pub max_delay: Duration,
 }
 
-pub(crate) struct ExponentialBackoff {
+#[derive(Debug)]
+pub struct ExponentialBackoff {
     config: BackoffConfig,
 
     /// The delay for the next retry, without the random jitter. Store as f64
@@ -55,7 +56,7 @@ pub(crate) struct ExponentialBackoff {
 ///
 /// This should be useful for callers who want to configure backoff with
 /// non-default values only for a subset of the options.
-pub(crate) const DEFAULT_EXPONENTIAL_CONFIG: BackoffConfig = BackoffConfig {
+pub const DEFAULT_EXPONENTIAL_CONFIG: BackoffConfig = BackoffConfig {
     base_delay: Duration::from_secs(1),
     multiplier: 1.6,
     jitter: 0.2,

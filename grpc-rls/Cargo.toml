@@ -21,8 +21,9 @@ workspace = true
 allowed_external_types = []
 
 [dependencies]
-grpc = { workspace = true }
+grpc = { workspace = true, features = ["__internal"] }
 grpc-protobuf = { workspace = true }
+lru = { workspace = true }
 protobuf = { workspace = true }
 protobuf-well-known-types = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }

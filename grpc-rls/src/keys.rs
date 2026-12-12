@@ -30,13 +30,21 @@
 //! request paths to key builders. [`KeyBuilderMap::build_key_map`] builds the
 //! keys for a single RPC from its path, request metadata, and the channel's
 //! host.
+//!
+//! The data cache is keyed by these keys. [`CacheKey`] is the owned form that
+//! the cache stores, and [`CacheKeyRef`] lets the cache be looked up with the
+//! borrowed [`KeyMap`] of an RPC, so a lookup doesn't allocate.
 
+use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::btree_map;
 use std::collections::hash_map;
 use std::fmt::Display;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::slice;
 
 use grpc::metadata::AsciiMetadataKey;
 use grpc::metadata::MetadataMap;
@@ -165,17 +173,193 @@ pub(crate) struct KeyMap<'a> {
     ///
     /// Values are a `Cow` because a repeated header is joined with "," into a
     /// new string that can't be borrowed. All other values are borrowed.
-    entries: Vec<(&'a str, Cow<'a, str>)>,
+    key_values: Vec<(&'a str, Cow<'a, str>)>,
 }
 
 impl KeyMap<'_> {
     /// Returns the key/value pairs, sorted by key.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries
+        self.key_values
             .iter()
             .map(|(key, value)| (*key, value.as_ref()))
     }
+
+    /// Copies the keys into an owned [`CacheKey`].
+    ///
+    /// Only tests call this until the RLS LB policy is implemented. The policy
+    /// will call it when it records an RLS response or failure for an RPC's
+    /// keys, because the data cache stores owned keys (`DataCache`'s
+    /// `update_success` and `update_failure` take a `CacheKey`). Lookups don't
+    /// need it; they use the borrowed `KeyMap` through [`CacheKeyRef`].
+    pub(crate) fn to_cache_key(&self) -> CacheKey {
+        CacheKey {
+            key_values: self
+                .iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        }
+    }
 }
+
+/// Owned RLS request keys, sorted by key: the key type of the data cache.
+///
+/// A [`KeyMap`] borrows from the RPC it was built for, so the cache can't
+/// store it. It is copied into a `CacheKey` only when an entry is inserted.
+/// Lookups pass the `KeyMap` itself, as a [`CacheKeyRef`], so they don't
+/// allocate.
+#[derive(Debug, Clone)]
+pub(crate) struct CacheKey {
+    key_values: Box<[(Box<str>, Box<str>)]>,
+}
+
+impl CacheKey {
+    /// Returns the bytes this key holds on the heap: the slice of key/value
+    /// pairs plus the contents of each key and value.
+    pub(crate) fn heap_size(&self) -> usize {
+        let contents: usize = self
+            .key_values
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        size_of_val(&*self.key_values) + contents
+    }
+}
+
+/// The contents of a cache key, borrowed. Implemented by the owned
+/// [`CacheKey`] and by the borrowed [`KeyMap`].
+///
+/// This is what makes lookups with a `KeyMap` possible. A map can be looked
+/// up with any type that its key type can be borrowed as (see [`Borrow`]).
+/// `CacheKey` implements `Borrow<dyn CacheKeyRef>`, so a map keyed by
+/// `CacheKey` can be looked up with a `&dyn CacheKeyRef`, and a `&KeyMap`
+/// converts to one.
+///
+/// A lookup only finds the entry if the `dyn CacheKeyRef` hashes and compares
+/// exactly like the `CacheKey` with the same contents. Both therefore use
+/// [`hash_key_values`] and [`key_values_eq`].
+pub(crate) trait CacheKeyRef {
+    /// Returns the key/value pairs, sorted by key.
+    ///
+    /// Hashing or comparing a `dyn CacheKeyRef` makes this one dynamically
+    /// dispatched call and then reads the pairs directly.
+    fn key_values(&self) -> KeyValues<'_>;
+}
+
+/// The key/value pairs of a [`CacheKeyRef`], in either owned or borrowed form.
+///
+/// [`KeyMap`] and [`CacheKey`] store their pairs as different types. This
+/// holds a slice of either, so the code that hashes and compares keys can read
+/// both the same way.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KeyValues<'a> {
+    /// The key/value pairs of a [`KeyMap`].
+    Borrowed(&'a [(&'a str, Cow<'a, str>)]),
+    /// The key/value pairs of a [`CacheKey`].
+    Owned(&'a [(Box<str>, Box<str>)]),
+}
+
+impl<'a> KeyValues<'a> {
+    fn len(self) -> usize {
+        match self {
+            KeyValues::Borrowed(key_values) => key_values.len(),
+            KeyValues::Owned(key_values) => key_values.len(),
+        }
+    }
+
+    fn iter(self) -> KeyValuesIter<'a> {
+        match self {
+            KeyValues::Borrowed(key_values) => KeyValuesIter::Borrowed(key_values.iter()),
+            KeyValues::Owned(key_values) => KeyValuesIter::Owned(key_values.iter()),
+        }
+    }
+}
+
+/// Iterates over [`KeyValues`] as `(&str, &str)` pairs, whichever form they
+/// are in. It is its own type because the two forms have different slice
+/// iterators.
+enum KeyValuesIter<'a> {
+    Borrowed(slice::Iter<'a, (&'a str, Cow<'a, str>)>),
+    Owned(slice::Iter<'a, (Box<str>, Box<str>)>),
+}
+
+impl<'a> Iterator for KeyValuesIter<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            KeyValuesIter::Borrowed(iter) => iter.next().map(|(key, value)| (*key, value.as_ref())),
+            KeyValuesIter::Owned(iter) => iter.next().map(|(key, value)| (&**key, &**value)),
+        }
+    }
+}
+
+/// Hashes key/value pairs. Both [`CacheKey`] and `dyn CacheKeyRef` hash
+/// through this, so a `CacheKey` and an equal `KeyMap` have equal hashes.
+fn hash_key_values<H: Hasher>(key_values: KeyValues<'_>, state: &mut H) {
+    state.write_usize(key_values.len());
+    for (key, value) in key_values.iter() {
+        key.hash(state);
+        value.hash(state);
+    }
+}
+
+/// Compares key/value pairs. Both [`CacheKey`] and `dyn CacheKeyRef` compare
+/// through this, for the same reason as [`hash_key_values`].
+fn key_values_eq(a: KeyValues<'_>, b: KeyValues<'_>) -> bool {
+    a.len() == b.len() && a.iter().eq(b.iter())
+}
+
+// Hashing and equality for the borrowed form: what a map applies to the lookup
+// key.
+impl Hash for dyn CacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_key_values(self.key_values(), state);
+    }
+}
+
+impl PartialEq for dyn CacheKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        key_values_eq(self.key_values(), other.key_values())
+    }
+}
+
+impl Eq for dyn CacheKeyRef + '_ {}
+
+impl CacheKeyRef for KeyMap<'_> {
+    fn key_values(&self) -> KeyValues<'_> {
+        KeyValues::Borrowed(&self.key_values)
+    }
+}
+
+impl CacheKeyRef for CacheKey {
+    fn key_values(&self) -> KeyValues<'_> {
+        KeyValues::Owned(&self.key_values)
+    }
+}
+
+// Lets a map keyed by `CacheKey` take a `&dyn CacheKeyRef` as the lookup key.
+// `Borrow` requires the owned and borrowed forms to hash and compare
+// identically, so `Hash` and `Eq` for `CacheKey` are written with the shared
+// helpers below rather than derived.
+impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
+    fn borrow(&self) -> &(dyn CacheKeyRef + 'a) {
+        self
+    }
+}
+
+impl Hash for CacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_key_values(self.key_values(), state);
+    }
+}
+
+impl PartialEq for CacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        key_values_eq(self.key_values(), other.key_values())
+    }
+}
+
+impl Eq for CacheKey {}
 
 impl<'de> Deserialize<'de> for KeyBuilderMap {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -280,7 +464,7 @@ impl KeyBuilderMap {
         // `builder.entries` was sorted by key when the config was parsed, and
         // its keys are unique, so pushing them in order keeps the result sorted
         // without sorting on each RPC.
-        let mut entries = Vec::with_capacity(builder.entries.len());
+        let mut key_values = Vec::with_capacity(builder.entries.len());
         for entry in &builder.entries {
             let value = match &entry.source {
                 KeySource::Header(names) => {
@@ -295,9 +479,9 @@ impl KeyBuilderMap {
                 KeySource::Service => Cow::Borrowed(service),
                 KeySource::Method => Cow::Borrowed(method),
             };
-            entries.push((&*entry.key, value));
+            key_values.push((&*entry.key, value));
         }
-        KeyMap { entries }
+        KeyMap { key_values }
     }
 }
 
@@ -442,6 +626,9 @@ fn header_value<'a>(metadata: &'a MetadataMap, name: &AsciiMetadataKey) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use std::hash::BuildHasher;
+    use std::hash::RandomState;
+
     use grpc::metadata::MetadataValue;
     use serde_json::json;
 
@@ -480,6 +667,28 @@ mod tests {
             },
         ]))
         .expect("valid key builders")
+    }
+
+    /// Returns key builders that give every RPC to service `s` exactly the
+    /// keys and values in `pairs`, as constant keys.
+    fn constant_key_builder_map(pairs: &[(&str, &str)]) -> KeyBuilderMap {
+        let constant_keys: serde_json::Map<String, serde_json::Value> = pairs
+            .iter()
+            .map(|&(key, value)| (key.to_string(), value.into()))
+            .collect();
+        parse(json!([{
+            "names": [{ "service": "s" }],
+            "constantKeys": constant_keys,
+        }]))
+        .expect("valid key builders")
+    }
+
+    /// Returns the cache key whose keys and values are `pairs`.
+    fn cache_key_from(pairs: &[(&str, &str)]) -> CacheKey {
+        let map = constant_key_builder_map(pairs);
+        let metadata = MetadataMap::new();
+        map.build_key_map("/s/m", &metadata, "dummy-host")
+            .to_cache_key()
     }
 
     #[test]
@@ -923,5 +1132,123 @@ mod tests {
         let key_map = map.build_key_map("/gFoo/method1", &first, "dummy-host");
         let same = map.build_key_map("/gFoo/method1", &second, "dummy-host");
         assert_eq!(key_map, same);
+    }
+
+    #[test]
+    fn cache_key_hashes_and_compares_like_key_map() {
+        let map = test_key_builder_map();
+        // The repeated n1 header gives owned (joined) values too.
+        let metadata = metadata_from(&[("n1", "v1"), ("n1", "v2")]);
+        let key_map = map.build_key_map("/gFoo/method1", &metadata, "dummy-host");
+        let cache_key = key_map.to_cache_key();
+
+        let hasher = RandomState::new();
+        let borrowed: &dyn CacheKeyRef = &key_map;
+        let owned: &dyn CacheKeyRef = cache_key.borrow();
+        assert!(borrowed == owned);
+        assert_eq!(hasher.hash_one(borrowed), hasher.hash_one(owned));
+        assert_eq!(hasher.hash_one(borrowed), hasher.hash_one(&cache_key));
+        assert_eq!(cache_key, key_map.to_cache_key());
+    }
+
+    #[test]
+    fn cache_key_differs_from_other_keys() {
+        struct TestCase {
+            name: &'static str,
+            pairs: &'static [(&'static str, &'static str)],
+        }
+
+        let cache_key = cache_key_from(&[("a", "bc"), ("d", "e")]);
+        let cases = [
+            TestCase {
+                name: "different_value",
+                pairs: &[("a", "bc"), ("d", "x")],
+            },
+            TestCase {
+                name: "different_key",
+                pairs: &[("a", "bc"), ("x", "e")],
+            },
+            TestCase {
+                name: "key_value_boundary",
+                pairs: &[("ab", "c"), ("d", "e")],
+            },
+            TestCase {
+                name: "missing_key_value",
+                pairs: &[("a", "bc")],
+            },
+            TestCase {
+                name: "extra_key_value",
+                pairs: &[("a", "bc"), ("d", "e"), ("f", "g")],
+            },
+            TestCase {
+                name: "empty",
+                pairs: &[],
+            },
+        ];
+
+        let metadata = MetadataMap::new();
+        for case in cases {
+            let map = constant_key_builder_map(case.pairs);
+            let key_map = map.build_key_map("/s/m", &metadata, "dummy-host");
+            let owned: &dyn CacheKeyRef = cache_key.borrow();
+            assert!(owned != &key_map as &dyn CacheKeyRef, "case {}", case.name);
+            assert_ne!(cache_key, key_map.to_cache_key(), "case {}", case.name);
+        }
+    }
+
+    #[test]
+    fn cache_key_heap_size_counts_pairs_and_contents() {
+        let pair_size = size_of::<(Box<str>, Box<str>)>();
+        assert_eq!(cache_key_from(&[]).heap_size(), 0);
+        // The keys and values are 5 bytes in total.
+        assert_eq!(
+            cache_key_from(&[("a", "bc"), ("d", "e")]).heap_size(),
+            2 * pair_size + 5
+        );
+    }
+
+    #[test]
+    fn key_map_finds_cache_keys_in_maps() {
+        struct TestCase {
+            name: &'static str,
+            pairs: &'static [(&'static str, &'static str)],
+            want: Option<u32>,
+        }
+
+        let cases = [
+            TestCase {
+                name: "hit",
+                pairs: &[("k1", "v1"), ("k2", "v2")],
+                want: Some(1),
+            },
+            TestCase {
+                name: "empty_key_hit",
+                pairs: &[],
+                want: Some(2),
+            },
+            TestCase {
+                name: "miss",
+                pairs: &[("k1", "v1")],
+                want: None,
+            },
+        ];
+
+        let first = cache_key_from(&[("k1", "v1"), ("k2", "v2")]);
+        let empty = cache_key_from(&[]);
+        let mut hash_map = HashMap::new();
+        hash_map.insert(first.clone(), 1);
+        hash_map.insert(empty.clone(), 2);
+        let mut lru_cache = lru::LruCache::unbounded();
+        lru_cache.put(first, 1);
+        lru_cache.put(empty, 2);
+
+        let metadata = MetadataMap::new();
+        for case in cases {
+            let map = constant_key_builder_map(case.pairs);
+            let key_map = map.build_key_map("/s/m", &metadata, "dummy-host");
+            let key: &dyn CacheKeyRef = &key_map;
+            assert_eq!(hash_map.get(key).copied(), case.want, "case {}", case.name);
+            assert_eq!(lru_cache.get(key).copied(), case.want, "case {}", case.name);
+        }
     }
 }

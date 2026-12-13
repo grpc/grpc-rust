@@ -77,7 +77,6 @@ use crate::client::name_resolution::config_selector::ConfigSelector;
 use crate::client::name_resolution::config_selector::DefaultConfigSelector;
 use crate::client::name_resolution::config_selector::RpcConfig;
 use crate::client::name_resolution::config_selector::SelectConfigOptions;
-use crate::client::name_resolution::dns;
 use crate::client::name_resolution::global_registry;
 use crate::client::name_resolution::proxy_resolver;
 use crate::client::name_resolution::{self};
@@ -90,7 +89,6 @@ use crate::client::subchannel::NopBackoff;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::TransportRegistry;
-use crate::client::transport::tonic as tonic_transport;
 use crate::core::Address;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -275,8 +273,6 @@ impl ChannelBuilder {
         // consideration for:
         // - error handling (inc. always-failing resolvers due to invalid targets))
         // - testing (inc. credential and transport configuration)
-
-        setup_registeries();
 
         // TODO(nathanielford): Return errors here instead of panicking.
         let target = Target::from_str(self.target.as_str()).unwrap();
@@ -895,18 +891,6 @@ impl SharedConfigSelector {
         // after the first.
         let _ = self.inner.resolved.set(());
     }
-}
-
-// Sets up the default registries for transports, name resolvers, and load
-// balancers.
-fn setup_registeries() {
-    load_balancing::register();
-    dns::reg();
-    #[cfg(unix)]
-    name_resolution::unix::reg();
-    #[cfg(target_os = "linux")]
-    name_resolution::unix_abstract::reg();
-    tonic_transport::reg();
 }
 
 #[cfg(test)]

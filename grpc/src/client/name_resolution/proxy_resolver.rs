@@ -527,7 +527,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_path_bypass() {
-        crate::client::name_resolution::unix::reg();
         let unix_builder = crate::client::name_resolution::global_registry()
             .get("unix")
             .expect("unix resolver not registered");

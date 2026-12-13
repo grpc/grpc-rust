@@ -41,7 +41,6 @@ use std::sync::Arc;
 use crate::client::ConnectivityState;
 use crate::client::load_balancing::ChannelController;
 use crate::client::load_balancing::FailingPicker;
-use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
 use crate::client::load_balancing::LbConfigJson;
 use crate::client::load_balancing::LbPolicy;
 use crate::client::load_balancing::LbPolicyBuilder;
@@ -55,6 +54,7 @@ use crate::client::load_balancing::child_manager::ChildManager;
 use crate::client::load_balancing::child_manager::ChildUpdate;
 use crate::client::load_balancing::pick_first::PickFirstBuilder;
 use crate::client::load_balancing::pick_first::PickFirstConfig;
+use crate::client::load_balancing::registry::LbPolicyRegistry;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::ResolverUpdate;
 
@@ -80,7 +80,7 @@ struct LeastRequestConfigJson {
 
 /// Validated configuration for `least_request_experimental`.
 #[derive(Debug, Clone)]
-pub(crate) struct LeastRequestConfig {
+struct LeastRequestConfig {
     /// Number of children randomly sampled per pick, in
     /// `[MIN_CHOICE_COUNT, MAX_CHOICE_COUNT]`.
     choice_count: u32,
@@ -113,7 +113,7 @@ impl LeastRequestConfig {
 }
 
 #[derive(Debug)]
-pub(crate) struct LeastRequestBuilder {}
+struct LeastRequestBuilder {}
 
 impl LbPolicyBuilder for LeastRequestBuilder {
     type LbPolicy = LeastRequestPolicy;
@@ -140,12 +140,11 @@ impl LbPolicyBuilder for LeastRequestBuilder {
     }
 }
 
-/// Register least request as an LbPolicy.
-pub(crate) fn reg() {
-    GLOBAL_LB_REGISTRY.add_builder(LeastRequestBuilder {});
+pub(super) fn reg(registry: &LbPolicyRegistry) {
+    registry.add_builder(LeastRequestBuilder {});
 }
 
-pub(crate) struct LeastRequestPolicy {
+struct LeastRequestPolicy {
     child_manager: ChildManager<Endpoint, PickFirstBuilder>,
     /// Outstanding request counters, one per endpoint (child).  Counters are
     /// local to this policy instance and live as long as the endpoint remains
@@ -561,7 +560,6 @@ mod test {
 
     #[test]
     fn policy_is_registered() {
-        super::super::register();
         let parsed =
             ParsedLbConfig::parse(r#"[{"least_request_experimental": {"choiceCount": 3}}]"#)
                 .unwrap();

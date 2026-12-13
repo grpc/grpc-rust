@@ -133,6 +133,9 @@ pub mod __internal {
                 pub use crate::client::name_resolution::config_selector::*;
             }
         }
+        pub mod service_config {
+            pub use crate::client::service_config::duration::GrpcDuration;
+        }
     }
 }
 

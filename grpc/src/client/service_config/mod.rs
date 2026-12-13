@@ -222,7 +222,7 @@ mod test {
 
         assert_eq!(
             mc.timeout,
-            Some(GrpcDuration(Duration::new(1, 500_000_000)))
+            Some(GrpcDuration::from(Duration::new(1, 500_000_000)))
         );
         assert_eq!(mc.max_request_message_bytes, Some(SerdeU32(1024)));
         assert_eq!(mc.max_response_message_bytes, Some(SerdeU32(2048)));
@@ -324,7 +324,7 @@ mod test {
         assert!(method_configs[0].name.is_empty());
         assert_eq!(
             method_configs[0].timeout,
-            Some(GrpcDuration(Duration::from_secs(5)))
+            Some(GrpcDuration::from(Duration::from_secs(5)))
         );
         assert_eq!(method_configs[1].name.len(), 1);
         assert_eq!(method_configs[1].name[0].service, "");
@@ -350,7 +350,7 @@ mod test {
         assert_eq!(method_configs[1].name[0].method, "SpecialCall");
         assert_eq!(
             method_configs[1].timeout,
-            Some(GrpcDuration(Duration::from_millis(500)))
+            Some(GrpcDuration::from(Duration::from_millis(500)))
         );
     }
 

@@ -1151,6 +1151,7 @@ mod tests {
         use grpc::__unstable::client::load_balancing::WorkData;
         use grpc::__unstable::client::load_balancing::endpoint_filtering::set_path_in_endpoint;
         use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
+        use grpc::__unstable::client::load_balancing::test_utils::register_default_policies;
         use grpc::__unstable::client::name_resolution::Endpoint as GrpcEndpoint;
         use grpc::__unstable::client::name_resolution::ResolverUpdate;
         use grpc::core::Address as GrpcAddress;
@@ -1267,6 +1268,11 @@ mod tests {
             serde_json::from_value(Value::Array(validated.lb_policy_config))
                 .expect("validated lb_policy_config must parse");
         assert_eq!(parsed.builder.name(), WRR_LOCALITY_POLICY_NAME);
+
+        // Register default channel LB policies (including
+        // `weighted_target_experimental`, which `xds_wrr_locality_experimental`
+        // delegates to) since this test drives the policy without a `Channel`.
+        register_default_policies();
 
         let mut env = TestEnv::new(|work_scheduler| {
             parsed.builder.build(LbPolicyOptions {

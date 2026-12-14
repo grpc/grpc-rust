@@ -24,16 +24,26 @@
 
 //! Validated Cluster resource (CDS).
 
+use grpc::__unstable::client::load_balancing::ParsedLbConfig;
+use grpc::__unstable::client::load_balancing::least_request::POLICY_NAME as LEAST_REQUEST_POLICY_NAME;
+use grpc::__unstable::client::load_balancing::round_robin::POLICY_NAME as ROUND_ROBIN_POLICY_NAME;
 use protobuf::Parse;
+use serde_json::Value;
+use serde_json::json;
 use xds_client::Error;
 use xds_client::Resource;
 use xds_client::resource::TypeUrl;
 
+use super::lb_policy_registry::XdsLbPolicyRegistry;
+use super::lb_policy_registry::least_request_config_json;
 use crate::generated::envoy_config_cluster_v3_cluster_proto::Cluster;
 use crate::generated::envoy_config_cluster_v3_cluster_proto::cluster::ClusterDiscoveryTypeOneof;
 use crate::generated::envoy_config_cluster_v3_cluster_proto::cluster::DiscoveryType;
+use crate::generated::envoy_config_cluster_v3_cluster_proto::cluster::LbConfigOneof;
+use crate::generated::envoy_config_cluster_v3_cluster_proto::cluster::LbPolicy;
 use crate::generated::envoy_config_core_v3_base_proto::RoutingPriority;
 use crate::generated::envoy_extensions_clusters_aggregate_v3_cluster_proto::ClusterConfig as AggregateClusterConfig;
+use crate::load_balancing::wrr_locality::POLICY_NAME as WRR_LOCALITY_POLICY_NAME;
 
 /// Default limit on concurrent in-flight requests per cluster (gRFC A32).
 pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: u32 = 1024;
@@ -43,19 +53,35 @@ const AGGREGATE_CLUSTER_NAME: &str = "envoy.clusters.aggregate";
 const AGGREGATE_CLUSTER_CONFIG_TYPE_URL: &str =
     "type.googleapis.com/envoy.extensions.clusters.aggregate.v3.ClusterConfig";
 
+/// Returns the default gRPC LB policy config array for a cluster (gRFC A52):
+/// `xds_wrr_locality_experimental` wrapping `round_robin`.
+pub(crate) fn default_lb_policy_config() -> Vec<Value> {
+    wrap_in_wrr_locality(json!([{ ROUND_ROBIN_POLICY_NAME: {} }]))
+}
+
+fn wrap_in_wrr_locality(child_policy: Value) -> Vec<Value> {
+    vec![json!({
+        WRR_LOCALITY_POLICY_NAME: {
+            "childPolicy": child_policy
+        }
+    })]
+}
+
 // TODO: model `transport_socket` (security, consumed by `xds_cluster_impl`
-// once `XdsCredentials` exists), LRS config (`lrs_server`,
-// `lrs_report_endpoint_metrics`), and the cluster's xDS LB policy config.
+// once `XdsCredentials` exists) and LRS config (`lrs_server`,
+// `lrs_report_endpoint_metrics`).
 /// Validated Cluster resource.
 ///
-/// Models the discovery mechanism (gRFC A27/A37) and circuit-breaking
-/// limits (gRFC A32).
+/// Models the discovery mechanism (gRFC A27/A37), circuit-breaking limits
+/// (gRFC A32), and gRPC LB policy configuration (gRFC A52).
 #[derive(Debug, Clone)]
 pub(crate) struct ClusterResource {
     pub(crate) name: String,
     pub(crate) discovery: ClusterDiscovery,
     /// Circuit-breaking limit on concurrent in-flight requests (gRFC A32).
     pub(crate) max_concurrent_requests: u32,
+    /// Validated gRPC `LoadBalancingConfig` JSON array (gRFC A52).
+    pub(crate) lb_policy_config: Vec<Value>,
 }
 
 /// How a cluster's endpoints are discovered, mirroring the
@@ -125,12 +151,64 @@ impl Resource for ClusterResource {
         };
 
         let max_concurrent_requests = extract_max_concurrent_requests(&message);
+        let lb_policy_config = validate_lb_policy_config(&message)?;
 
         Ok(ClusterResource {
             name,
             discovery,
             max_concurrent_requests,
+            lb_policy_config,
         })
+    }
+}
+
+/// Converts and validates the cluster's LB policy configuration (gRFC A52).
+///
+/// If `Cluster.load_balancing_policy` is set, it takes precedence over the
+/// legacy `lb_policy` and `lb_config` fields and is converted through
+/// [`XdsLbPolicyRegistry`]. Otherwise, legacy `lb_policy` (`ROUND_ROBIN` or
+/// `LEAST_REQUEST`) and `lb_config` are converted for backward compatibility.
+///
+/// In both cases, the resulting gRPC `LoadBalancingConfig` JSON array is
+/// validated against the gRPC LB policy registry via [`ParsedLbConfig`].
+fn validate_lb_policy_config(message: &Cluster) -> xds_client::Result<Vec<Value>> {
+    // Ensure xDS LB policies (such as `xds_wrr_locality_experimental`) are
+    // registered in `GLOBAL_LB_REGISTRY` before validating the converted JSON.
+    crate::load_balancing::register();
+
+    let lb_policy_config = if let Some(load_balancing_policy) = message.load_balancing_policy_opt()
+    {
+        XdsLbPolicyRegistry::global()
+            .convert_to_service_config(load_balancing_policy)
+            .map_err(Error::Validation)?
+    } else {
+        convert_legacy_lb_policy(message)?
+    };
+
+    serde_json::from_value::<ParsedLbConfig>(Value::Array(lb_policy_config.clone()))
+        .map_err(|e| Error::Validation(format!("invalid cluster lb_policy_config: {e}")))?;
+
+    Ok(lb_policy_config)
+}
+
+fn convert_legacy_lb_policy(message: &Cluster) -> xds_client::Result<Vec<Value>> {
+    match message.lb_policy() {
+        LbPolicy::RoundRobin => Ok(default_lb_policy_config()),
+        LbPolicy::LeastRequest => {
+            let choice_count = match message.lb_config() {
+                LbConfigOneof::LeastRequestLbConfig(cfg) => {
+                    cfg.choice_count_opt().map(|v| v.value())
+                }
+                _ => None,
+            };
+            let lr_config = least_request_config_json(choice_count).map_err(Error::Validation)?;
+            Ok(wrap_in_wrr_locality(json!([{
+                LEAST_REQUEST_POLICY_NAME: lr_config
+            }])))
+        }
+        other => Err(Error::Validation(format!(
+            "unsupported cluster lb_policy: {other:?}"
+        ))),
     }
 }
 
@@ -627,6 +705,601 @@ mod tests {
         assert_eq!(
             validated.max_concurrent_requests,
             DEFAULT_MAX_CONCURRENT_REQUESTS
+        );
+    }
+
+    fn make_lb_policy_entry(
+        any: Any,
+    ) -> crate::generated::envoy_config_cluster_v3_cluster_proto::load_balancing_policy::Policy
+    {
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::load_balancing_policy::Policy;
+        use crate::generated::envoy_config_core_v3_extension_proto::TypedExtensionConfig;
+
+        let mut ext = TypedExtensionConfig::new();
+        ext.set_name("ext");
+        ext.set_typed_config(any);
+        let mut policy = Policy::new();
+        policy.set_typed_extension_config(ext);
+        policy
+    }
+
+    fn pack_any_msg<M: protobuf::Message>(type_url: &str, msg: &M) -> Any {
+        let mut any = Any::new();
+        any.set_type_url(type_url);
+        any.set_value(msg.serialize().expect("serialize"));
+        any
+    }
+
+    #[test]
+    fn validate_default_lb_policy_config_is_wrr_locality_round_robin() {
+        let cluster = make_cluster("my-cluster");
+        let validated = ClusterResource::validate(cluster).expect("should validate");
+        assert_eq!(
+            validated.lb_policy_config,
+            vec![json!({
+                "xds_wrr_locality_experimental": {
+                    "childPolicy": [{ "round_robin": {} }]
+                }
+            })]
+        );
+    }
+
+    #[test]
+    fn validate_legacy_least_request_lb_policy() {
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::cluster::LeastRequestLbConfig;
+        use protobuf_well_known_types::UInt32Value;
+
+        // Without lb_config -> empty least_request config wrapped in wrr_locality.
+        let mut cluster = make_cluster("lr-default");
+        cluster.set_lb_policy(LbPolicy::LeastRequest);
+        let validated = ClusterResource::validate(cluster).expect("should validate");
+        assert_eq!(
+            validated.lb_policy_config,
+            vec![json!({
+                "xds_wrr_locality_experimental": {
+                    "childPolicy": [{ "least_request_experimental": {} }]
+                }
+            })]
+        );
+
+        // With valid choice_count (including > 10 which least_request_experimental caps to 10).
+        for count in [2, 5, 15] {
+            let mut cluster = make_cluster("lr-custom");
+            cluster.set_lb_policy(LbPolicy::LeastRequest);
+            let mut lr_cfg = LeastRequestLbConfig::new();
+            let mut cc = UInt32Value::new();
+            cc.set_value(count);
+            lr_cfg.set_choice_count(cc);
+            cluster.set_least_request_lb_config(lr_cfg);
+
+            let validated = ClusterResource::validate(cluster).expect("should validate");
+            assert_eq!(
+                validated.lb_policy_config,
+                vec![json!({
+                    "xds_wrr_locality_experimental": {
+                        "childPolicy": [{
+                            "least_request_experimental": { "choiceCount": count }
+                        }]
+                    }
+                })]
+            );
+        }
+
+        // choice_count < 2 (0 and 1) must be rejected.
+        for invalid in [0, 1] {
+            let mut cluster = make_cluster("lr-invalid");
+            cluster.set_lb_policy(LbPolicy::LeastRequest);
+            let mut lr_cfg = LeastRequestLbConfig::new();
+            let mut cc = UInt32Value::new();
+            cc.set_value(invalid);
+            lr_cfg.set_choice_count(cc);
+            cluster.set_least_request_lb_config(lr_cfg);
+
+            let err = ClusterResource::validate(cluster).unwrap_err();
+            assert!(err.to_string().contains("at least 2"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_legacy_unsupported_lb_policies_rejected() {
+        for unsupported in [
+            LbPolicy::RingHash,
+            LbPolicy::Random,
+            LbPolicy::Maglev,
+            LbPolicy::ClusterProvided,
+            LbPolicy::LoadBalancingPolicyConfig,
+        ] {
+            let mut cluster = make_cluster("unsupported-lb");
+            cluster.set_lb_policy(unsupported);
+            let err = ClusterResource::validate(cluster).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported cluster lb_policy"),
+                "policy={unsupported:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_load_balancing_policy_overrides_legacy_fields() {
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::LoadBalancingPolicy;
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::cluster::LeastRequestLbConfig;
+        use crate::generated::envoy_extensions_load_balancing_policies_round_robin_v3_round_robin_proto::RoundRobin;
+        use protobuf_well_known_types::UInt32Value;
+
+        let rr_lbp = || {
+            let mut lbp = LoadBalancingPolicy::new();
+            lbp.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+                "type.googleapis.com/envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin",
+                &RoundRobin::new(),
+            )));
+            lbp
+        };
+
+        // Even when legacy lb_policy is LOAD_BALANCING_POLICY_CONFIG or RANDOM,
+        // load_balancing_policy takes precedence.
+        for legacy in [
+            LbPolicy::LoadBalancingPolicyConfig,
+            LbPolicy::Random,
+            LbPolicy::RingHash,
+        ] {
+            let mut cluster = make_cluster("a52-override");
+            cluster.set_lb_policy(legacy);
+            cluster.set_load_balancing_policy(rr_lbp());
+            let validated = ClusterResource::validate(cluster).expect("should validate");
+            assert_eq!(
+                validated.lb_policy_config,
+                vec![json!({ "round_robin": {} })]
+            );
+        }
+
+        // Invalid legacy lb_config is ignored when load_balancing_policy is set.
+        let mut cluster = make_cluster("a52-ignore-legacy-config");
+        cluster.set_lb_policy(LbPolicy::LeastRequest);
+        let mut bad_lr = LeastRequestLbConfig::new();
+        let mut cc = UInt32Value::new();
+        cc.set_value(1);
+        bad_lr.set_choice_count(cc);
+        cluster.set_least_request_lb_config(bad_lr);
+        cluster.set_load_balancing_policy(rr_lbp());
+        let validated = ClusterResource::validate(cluster).expect("should ignore legacy lb_config");
+        assert_eq!(
+            validated.lb_policy_config,
+            vec![json!({ "round_robin": {} })]
+        );
+
+        // Present but empty load_balancing_policy must NACK rather than falling
+        // back to legacy lb_policy.
+        let mut cluster = make_cluster("a52-empty");
+        cluster.set_lb_policy(LbPolicy::RoundRobin);
+        cluster.set_load_balancing_policy(LoadBalancingPolicy::new());
+        let err = ClusterResource::validate(cluster).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no supported load balancing policy"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_load_balancing_policy_parses_custom_config_with_grpc_lb_registry() {
+        use grpc::__unstable::client::load_balancing::ChannelController;
+        use grpc::__unstable::client::load_balancing::GLOBAL_LB_REGISTRY;
+        use grpc::__unstable::client::load_balancing::LbConfigJson;
+        use grpc::__unstable::client::load_balancing::LbPolicy as GrpcLbPolicy;
+        use grpc::__unstable::client::load_balancing::LbPolicyBuilder;
+        use grpc::__unstable::client::load_balancing::LbPolicyOptions;
+        use grpc::__unstable::client::load_balancing::WorkData;
+        use grpc::__unstable::client::name_resolution::ResolverUpdate;
+        use protobuf_well_known_types::Struct;
+        use protobuf_well_known_types::Value as ProtoValue;
+        use serde::Deserialize;
+
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::LoadBalancingPolicy;
+        use crate::generated::envoy_extensions_load_balancing_policies_round_robin_v3_round_robin_proto::RoundRobin;
+        use crate::generated::envoy_extensions_load_balancing_policies_wrr_locality_v3_wrr_locality_proto::WrrLocality;
+        use crate::generated::xds_type_v3_typed_struct_proto::TypedStruct;
+
+        const CUSTOM_NAME: &str = "test.a52.ClusterValidatedCustomLb";
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StrictCustomConfig {
+            choice_count: u32,
+        }
+
+        #[derive(Debug)]
+        struct StrictCustomPolicy;
+
+        impl GrpcLbPolicy for StrictCustomPolicy {
+            type LbConfig = StrictCustomConfig;
+
+            fn resolver_update(
+                &mut self,
+                _update: ResolverUpdate,
+                _config: &Self::LbConfig,
+                _channel_controller: &mut dyn ChannelController,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn work(
+                &mut self,
+                _data: Option<WorkData>,
+                _channel_controller: &mut dyn ChannelController,
+            ) {
+            }
+
+            fn exit_idle(&mut self, _channel_controller: &mut dyn ChannelController) {}
+        }
+
+        #[derive(Debug)]
+        struct StrictCustomBuilder;
+
+        impl LbPolicyBuilder for StrictCustomBuilder {
+            type LbPolicy = StrictCustomPolicy;
+
+            fn build(&self, _options: LbPolicyOptions) -> Self::LbPolicy {
+                StrictCustomPolicy
+            }
+
+            fn name(&self) -> &'static str {
+                CUSTOM_NAME
+            }
+
+            fn parse_config(&self, config: &LbConfigJson) -> Result<StrictCustomConfig, String> {
+                let parsed: StrictCustomConfig = config
+                    .convert_to()
+                    .map_err(|e| format!("invalid custom config: {e}"))?;
+                if parsed.choice_count < 2 {
+                    return Err("custom choiceCount must be >= 2".into());
+                }
+                Ok(parsed)
+            }
+        }
+
+        GLOBAL_LB_REGISTRY.add_builder(StrictCustomBuilder);
+
+        let make_custom_entry = |choice_count: Option<ProtoValue>| {
+            let mut s = Struct::new();
+            if let Some(val) = choice_count {
+                s.fields_mut().insert("choiceCount", val);
+            }
+            let mut ts = TypedStruct::new();
+            ts.set_type_url(format!("type.googleapis.com/{CUSTOM_NAME}"));
+            ts.set_value(s);
+            make_lb_policy_entry(pack_any_msg(
+                "type.googleapis.com/xds.type.v3.TypedStruct",
+                &ts,
+            ))
+        };
+
+        let rr_entry = || {
+            make_lb_policy_entry(pack_any_msg(
+                "type.googleapis.com/envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin",
+                &RoundRobin::new(),
+            ))
+        };
+
+        // Valid custom policy inside WrrLocality -> accepted.
+        let mut valid_val = ProtoValue::new();
+        valid_val.set_number_value(5.0);
+        let mut inner_lbp = LoadBalancingPolicy::new();
+        inner_lbp
+            .policies_mut()
+            .push(make_custom_entry(Some(valid_val)));
+        inner_lbp.policies_mut().push(rr_entry());
+        let mut wrr = WrrLocality::new();
+        wrr.set_endpoint_picking_policy(inner_lbp);
+        let mut outer_lbp = LoadBalancingPolicy::new();
+        outer_lbp.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality",
+            &wrr,
+        )));
+
+        let mut cluster = make_cluster("custom-valid");
+        cluster.set_load_balancing_policy(outer_lbp);
+        let validated = ClusterResource::validate(cluster).expect("valid custom LB should pass");
+        assert_eq!(
+            validated.lb_policy_config,
+            vec![json!({
+                "xds_wrr_locality_experimental": {
+                    "childPolicy": [{
+                        CUSTOM_NAME: { "choiceCount": 5 }
+                    }]
+                }
+            })]
+        );
+
+        // Invalid custom policy config (choiceCount = 1) fails gRPC LB policy
+        // registry parsing and NACKs even though RoundRobin follows it.
+        let mut bad_num = ProtoValue::new();
+        bad_num.set_number_value(1.0);
+        let mut bad_lbp = LoadBalancingPolicy::new();
+        bad_lbp
+            .policies_mut()
+            .push(make_custom_entry(Some(bad_num)));
+        bad_lbp.policies_mut().push(rr_entry());
+
+        let mut cluster = make_cluster("custom-bad-value");
+        cluster.set_load_balancing_policy(bad_lbp);
+        let err = ClusterResource::validate(cluster).unwrap_err();
+        assert!(
+            err.to_string().contains("custom choiceCount must be >= 2"),
+            "got: {err}"
+        );
+
+        // Wrong field type in custom policy nested inside WrrLocality also NACKs.
+        let mut wrong_type = ProtoValue::new();
+        wrong_type.set_string_value("not_a_number");
+        let mut bad_inner = LoadBalancingPolicy::new();
+        bad_inner
+            .policies_mut()
+            .push(make_custom_entry(Some(wrong_type)));
+        let mut wrr_bad = WrrLocality::new();
+        wrr_bad.set_endpoint_picking_policy(bad_inner);
+        let mut outer_bad = LoadBalancingPolicy::new();
+        outer_bad.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality",
+            &wrr_bad,
+        )));
+
+        let mut cluster = make_cluster("custom-wrong-type-nested");
+        cluster.set_load_balancing_policy(outer_bad);
+        let err = ClusterResource::validate(cluster).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid cluster lb_policy_config"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_load_balancing_policy_recursion_limit_nacks() {
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::LoadBalancingPolicy;
+        use crate::generated::envoy_extensions_load_balancing_policies_round_robin_v3_round_robin_proto::RoundRobin;
+        use crate::generated::envoy_extensions_load_balancing_policies_wrr_locality_v3_wrr_locality_proto::WrrLocality;
+
+        let mut lbp = LoadBalancingPolicy::new();
+        lbp.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin",
+            &RoundRobin::new(),
+        )));
+        for _ in 0..16 {
+            let mut wrr = WrrLocality::new();
+            wrr.set_endpoint_picking_policy(lbp);
+            let mut outer = LoadBalancingPolicy::new();
+            outer.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+                "type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality",
+                &wrr,
+            )));
+            lbp = outer;
+        }
+
+        let mut cluster = make_cluster("too-deep");
+        cluster.set_load_balancing_policy(lbp);
+        let err = ClusterResource::validate(cluster).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeded max recursion depth of 16"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_aggregate_cluster_with_load_balancing_policy() {
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::LoadBalancingPolicy;
+        use crate::generated::envoy_extensions_load_balancing_policies_least_request_v3_least_request_proto::LeastRequest;
+        use crate::generated::envoy_extensions_load_balancing_policies_wrr_locality_v3_wrr_locality_proto::WrrLocality;
+        use protobuf_well_known_types::UInt32Value;
+
+        let mut inner = AggregateClusterConfig::new();
+        inner.clusters_mut().push("leaf-a");
+
+        let mut custom = CustomClusterType::new();
+        custom.set_name("envoy.clusters.aggregate");
+        custom.set_typed_config(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.clusters.aggregate.v3.ClusterConfig",
+            &inner,
+        ));
+
+        let mut lr = LeastRequest::new();
+        let mut cc = UInt32Value::new();
+        cc.set_value(3);
+        lr.set_choice_count(cc);
+        let mut inner_lbp = LoadBalancingPolicy::new();
+        inner_lbp.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.load_balancing_policies.least_request.v3.LeastRequest",
+            &lr,
+        )));
+        let mut wrr = WrrLocality::new();
+        wrr.set_endpoint_picking_policy(inner_lbp);
+        let mut lbp = LoadBalancingPolicy::new();
+        lbp.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality",
+            &wrr,
+        )));
+
+        let mut cluster = Cluster::new();
+        cluster.set_name("agg-cluster");
+        cluster.set_cluster_type(custom);
+        cluster.set_load_balancing_policy(lbp);
+
+        let validated = ClusterResource::validate(cluster).expect("should validate");
+        assert_eq!(
+            validated.lb_policy_config,
+            vec![json!({
+                "xds_wrr_locality_experimental": {
+                    "childPolicy": [{
+                        "least_request_experimental": { "choiceCount": 3 }
+                    }]
+                }
+            })]
+        );
+    }
+
+    #[test]
+    fn validate_cluster_wrr_locality_custom_policy_runs_end_to_end() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use grpc::__unstable::client::load_balancing::ChannelController;
+        use grpc::__unstable::client::load_balancing::GLOBAL_LB_REGISTRY;
+        use grpc::__unstable::client::load_balancing::LbConfigJson;
+        use grpc::__unstable::client::load_balancing::LbPolicy as GrpcLbPolicy;
+        use grpc::__unstable::client::load_balancing::LbPolicyBuilder;
+        use grpc::__unstable::client::load_balancing::LbPolicyOptions;
+        use grpc::__unstable::client::load_balancing::LbState;
+        use grpc::__unstable::client::load_balancing::WorkData;
+        use grpc::__unstable::client::load_balancing::endpoint_filtering::set_path_in_endpoint;
+        use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
+        use grpc::__unstable::client::name_resolution::Endpoint as GrpcEndpoint;
+        use grpc::__unstable::client::name_resolution::ResolverUpdate;
+        use grpc::core::Address as GrpcAddress;
+        use grpc::rt::test_runtime;
+        use protobuf_well_known_types::Struct;
+        use protobuf_well_known_types::Value as ProtoValue;
+        use serde::Deserialize;
+
+        use crate::generated::envoy_config_cluster_v3_cluster_proto::LoadBalancingPolicy;
+        use crate::generated::envoy_extensions_load_balancing_policies_wrr_locality_v3_wrr_locality_proto::WrrLocality;
+        use crate::generated::xds_type_v3_typed_struct_proto::TypedStruct;
+        use crate::load_balancing::wrr_locality::set_locality_weight;
+        use crate::resource::Locality;
+
+        const E2E_POLICY_NAME: &str = "test.a52.EndToEndCustomLb";
+
+        #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+        struct E2eConfig {
+            tag: String,
+            count: u32,
+        }
+
+        #[derive(Debug)]
+        struct E2ePolicy {
+            seen: Arc<Mutex<Vec<E2eConfig>>>,
+        }
+
+        impl GrpcLbPolicy for E2ePolicy {
+            type LbConfig = E2eConfig;
+
+            fn resolver_update(
+                &mut self,
+                _update: ResolverUpdate,
+                config: &Self::LbConfig,
+                channel_controller: &mut dyn ChannelController,
+            ) -> Result<(), String> {
+                self.seen.lock().unwrap().push(config.clone());
+                channel_controller.update_picker(LbState::initial());
+                Ok(())
+            }
+
+            fn work(
+                &mut self,
+                _data: Option<WorkData>,
+                _channel_controller: &mut dyn ChannelController,
+            ) {
+            }
+
+            fn exit_idle(&mut self, _channel_controller: &mut dyn ChannelController) {}
+        }
+
+        #[derive(Debug)]
+        struct E2eBuilder {
+            seen: Arc<Mutex<Vec<E2eConfig>>>,
+        }
+
+        impl LbPolicyBuilder for E2eBuilder {
+            type LbPolicy = E2ePolicy;
+
+            fn build(&self, _options: LbPolicyOptions) -> Self::LbPolicy {
+                E2ePolicy {
+                    seen: Arc::clone(&self.seen),
+                }
+            }
+
+            fn name(&self) -> &'static str {
+                E2E_POLICY_NAME
+            }
+
+            fn parse_config(&self, config: &LbConfigJson) -> Result<E2eConfig, String> {
+                config.convert_to().map_err(|e| e.to_string())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        GLOBAL_LB_REGISTRY.add_builder(E2eBuilder {
+            seen: Arc::clone(&seen),
+        });
+
+        let mut s = Struct::new();
+        let mut tag_val = ProtoValue::new();
+        tag_val.set_string_value("from-cds");
+        s.fields_mut().insert("tag", tag_val);
+        let mut count_val = ProtoValue::new();
+        count_val.set_number_value(3.0);
+        s.fields_mut().insert("count", count_val);
+
+        let mut ts = TypedStruct::new();
+        ts.set_type_url(format!("type.googleapis.com/{E2E_POLICY_NAME}"));
+        ts.set_value(s);
+
+        let mut inner_lbp = LoadBalancingPolicy::new();
+        inner_lbp
+            .policies_mut()
+            .push(make_lb_policy_entry(pack_any_msg(
+                "type.googleapis.com/xds.type.v3.TypedStruct",
+                &ts,
+            )));
+        let mut wrr = WrrLocality::new();
+        wrr.set_endpoint_picking_policy(inner_lbp);
+        let mut outer_lbp = LoadBalancingPolicy::new();
+        outer_lbp.policies_mut().push(make_lb_policy_entry(pack_any_msg(
+            "type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality",
+            &wrr,
+        )));
+
+        let mut cluster = make_cluster("e2e-custom-cluster");
+        cluster.set_load_balancing_policy(outer_lbp);
+        let validated = ClusterResource::validate(cluster).expect("cluster should validate");
+
+        // Parse the validated lb_policy_config and drive the resulting
+        // `xds_wrr_locality_experimental` policy with a weighted locality endpoint.
+        let parsed: ParsedLbConfig =
+            serde_json::from_value(Value::Array(validated.lb_policy_config))
+                .expect("validated lb_policy_config must parse");
+        assert_eq!(parsed.builder.name(), WRR_LOCALITY_POLICY_NAME);
+
+        let mut env = TestEnv::new(|work_scheduler| {
+            parsed.builder.build(LbPolicyOptions {
+                work_scheduler,
+                runtime: test_runtime(),
+            })
+        });
+
+        let locality = Locality {
+            region: "r1".to_string(),
+            zone: "z1".to_string(),
+            sub_zone: "sz1".to_string(),
+        };
+        let mut addr = GrpcAddress::default();
+        addr.address = "10.0.0.1:8080".to_string().into();
+        let mut ep = GrpcEndpoint::default();
+        ep.addresses = vec![addr];
+        ep.attributes = ep.attributes.add(locality.clone());
+        let ep = set_locality_weight(ep, 10);
+        let ep = set_path_in_endpoint(ep, vec![locality.to_string()]);
+
+        let mut update = ResolverUpdate::default();
+        update.endpoints = Ok(vec![ep]);
+        env.policy
+            .resolver_update(update, &parsed.config, &mut env.tcc)
+            .expect("wrr_locality resolver_update should succeed");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![E2eConfig {
+                tag: "from-cds".to_string(),
+                count: 3,
+            }]
         );
     }
 }

@@ -34,6 +34,7 @@
 
 mod cluster;
 mod endpoint;
+mod lb_policy_registry;
 mod listener;
 mod route;
 mod safe_regex;
@@ -42,6 +43,7 @@ mod string_matcher;
 pub(crate) use cluster::ClusterDiscovery;
 pub(crate) use cluster::ClusterResource;
 pub(crate) use cluster::DEFAULT_MAX_CONCURRENT_REQUESTS;
+pub(crate) use cluster::default_lb_policy_config;
 pub(crate) use endpoint::DropOverload;
 pub(crate) use endpoint::EndpointAddress;
 pub(crate) use endpoint::EndpointsResource;
@@ -49,6 +51,7 @@ pub(crate) use endpoint::HealthStatus;
 pub(crate) use endpoint::LbEndpoint;
 pub(crate) use endpoint::Locality;
 pub(crate) use endpoint::LocalityLbEndpoints;
+pub(crate) use lb_policy_registry::XdsLbPolicyRegistry;
 pub(crate) use listener::ListenerResource;
 pub(crate) use listener::RouteSource;
 pub(crate) use route::DomainMatcher;

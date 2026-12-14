@@ -142,11 +142,11 @@ mod test {
     use super::*;
     use crate::attributes::Attributes;
     use crate::byte_str::ByteStr;
-    use crate::core::Address;
+    use crate::client::name_resolution::EndpointAddress;
 
     fn test_endpoint(addr: &str) -> Endpoint {
         Endpoint {
-            addresses: vec![Address {
+            addresses: vec![EndpointAddress {
                 network_type: "tcp",
                 address: ByteStr::from(addr.to_string()),
                 attributes: Attributes::new(),

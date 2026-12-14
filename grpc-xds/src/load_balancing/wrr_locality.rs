@@ -294,7 +294,7 @@ mod tests {
     use grpc::__unstable::client::load_balancing::test_utils;
     use grpc::__unstable::client::load_balancing::test_utils::StubPolicyFuncs;
     use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
-    use grpc::core::Address;
+    use grpc::__unstable::client::name_resolution::EndpointAddress;
     use grpc::rt::test_runtime;
 
     use super::*;
@@ -458,7 +458,7 @@ mod tests {
     async fn weighted_locality_endpoints_become_ready_through_child_policies() {
         let mut t = new_env();
         let mut endpoint = locality_endpoint("r1", "z1", "sz1", 10);
-        let mut address = Address::default();
+        let mut address = EndpointAddress::default();
         address.address = "addr1".to_string().into();
         endpoint.addresses = vec![address];
         // weighted_target gives each endpoint to the target named by the first

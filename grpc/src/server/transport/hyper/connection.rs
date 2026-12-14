@@ -36,7 +36,7 @@ use hyper::server::conn::http2::Connection as Http2Connection;
 use rand::RngExt;
 
 use crate::attributes::Attributes;
-use crate::core::Address;
+use crate::client::name_resolution::EndpointAddress;
 use crate::core::ConnectionInfo;
 use crate::credentials::ServerCredentials;
 use crate::credentials::server::HandshakeOutput;
@@ -242,12 +242,12 @@ impl HyperServingConnection {
     ) -> HyperH2Connection {
         let endpoint = handshake.endpoint;
         let network_type = endpoint.get_network_type();
-        let local_address = Address {
+        let local_address = EndpointAddress {
             network_type,
             address: endpoint.get_local_address().to_string().into(),
             attributes: Attributes::new(),
         };
-        let remote_address = Address {
+        let remote_address = EndpointAddress {
             network_type,
             address: endpoint.get_peer_address().to_string().into(),
             attributes: Attributes::new(),

@@ -285,8 +285,8 @@ mod tests {
     use crate::client::load_balancing::test_utils::StubPolicyFuncs;
     use crate::client::load_balancing::test_utils::TestEnv;
     use crate::client::name_resolution::Endpoint;
+    use crate::client::name_resolution::EndpointAddress;
     use crate::client::name_resolution::ResolverUpdateAttributes;
-    use crate::core::Address;
     use crate::metadata::MetadataMap;
     use crate::rt::test_runtime;
 
@@ -312,7 +312,7 @@ mod tests {
                     .get::<TargetName>()
                     .expect("parent should inject TargetName");
                 if data.test_data.is_none() {
-                    let address = Address {
+                    let address = EndpointAddress {
                         address: target.to_string().into(),
                         ..Default::default()
                     };
@@ -830,7 +830,7 @@ mod tests {
             StubPolicyFuncs {
                 resolver_update: Some(Arc::new(|data, _update, _cfg, controller| {
                     controller.new_subchannel(
-                        &Address::default(),
+                        &EndpointAddress::default(),
                         data.lb_policy_options.work_scheduler.clone(),
                     );
                     Ok(())

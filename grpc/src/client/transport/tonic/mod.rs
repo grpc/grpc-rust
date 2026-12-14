@@ -66,6 +66,7 @@ use crate::client::ResponseStreamItem;
 use crate::client::SendOptions;
 use crate::client::SendStream;
 use crate::client::Trailers;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use crate::client::name_resolution::UNIX_NETWORK_TYPE;
 use crate::client::transport::SecurityOpts;
@@ -73,7 +74,6 @@ use crate::client::transport::Transport;
 use crate::client::transport::TransportOptions;
 use crate::client::transport::TransportRegistry;
 use crate::codec::BufCodec;
-use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -401,7 +401,7 @@ impl Transport for TransportBuilder {
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &EndpointAddress,
         runtime: GrpcRuntime,
         security_info: &SecurityOpts,
         opts: &TransportOptions,
@@ -467,12 +467,12 @@ impl Transport for TransportBuilder {
             )
             .await?;
 
-        let local_address = Address {
+        let local_address = EndpointAddress {
             network_type: handshake_output.endpoint.get_network_type(),
             address: ByteStr::from(handshake_output.endpoint.get_local_address().to_string()),
             attributes: Attributes::new(),
         };
-        let remote_address = Address {
+        let remote_address = EndpointAddress {
             network_type: handshake_output.endpoint.get_network_type(),
             address: ByteStr::from(handshake_output.endpoint.get_peer_address().to_string()),
             attributes: Attributes::new(),

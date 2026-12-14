@@ -54,6 +54,7 @@ use crate::client::SendStream as ClientSendStream;
 use crate::client::Trailers as ClientTrailers;
 use crate::client::name_resolution::ChannelController as ResolverChannelController;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverOptions;
@@ -64,7 +65,6 @@ use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport;
 use crate::client::transport::TransportOptions;
-use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -430,7 +430,7 @@ impl Transport for InMemoryTransport {
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &EndpointAddress,
         _runtime: GrpcRuntime,
         _security_opts: &SecurityOpts,
         _options: &TransportOptions,
@@ -452,7 +452,7 @@ impl Transport for InMemoryTransport {
         let (closed_tx, closed_rx) = oneshot::channel();
         let sec_info = SecurityInfo::new("inmemory")
             .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "http");
-        let local_address = Address {
+        let local_address = EndpointAddress {
             network_type: address.network_type,
             address: ByteStr::default(),
             attributes: Attributes::new(),
@@ -499,7 +499,7 @@ impl Resolver for InMemoryResolver {
             .ids
             .iter()
             .map(|id| Endpoint {
-                addresses: vec![Address {
+                addresses: vec![EndpointAddress {
                     network_type: "inmemory",
                     address: crate::byte_str::ByteStr::from(id.clone()),
                     ..Default::default()

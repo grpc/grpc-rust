@@ -24,7 +24,7 @@
 
 use crate::attributes::Attributes;
 use crate::byte_str::ByteStr;
-use crate::client::name_resolution::Address;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::Target;
@@ -71,13 +71,13 @@ impl ResolverBuilder for Builder {
 /// - In the second form (`unix:///absolute_path`), the path must be absolute.
 ///   The last of the three slashes is treated as the root of the filesystem
 ///   path (e.g., `/absolute_path`).
-fn parse_target(target: &Target) -> Result<Address, String> {
+fn parse_target(target: &Target) -> Result<EndpointAddress, String> {
     let host_port = target.authority_host_port();
     if !host_port.is_empty() {
         return Err(format!("invalid (non-empty) authority: {host_port}"));
     }
     let addr_string = target.path().to_owned();
-    Ok(Address {
+    Ok(EndpointAddress {
         network_type: UNIX_NETWORK_TYPE,
         address: ByteStr::from(addr_string),
         attributes: Attributes::new(),
@@ -114,7 +114,7 @@ mod tests {
 
         let update = update_rx.recv().await.unwrap();
         let want_endpoint = Endpoint {
-            addresses: vec![Address {
+            addresses: vec![EndpointAddress {
                 network_type: UNIX_NETWORK_TYPE,
                 address: ByteStr::from(want_addr.to_owned()),
                 ..Default::default()

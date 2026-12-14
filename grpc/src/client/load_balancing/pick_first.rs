@@ -54,9 +54,9 @@ use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
-use crate::core::Address;
 use crate::metadata::MetadataMap;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::GrpcRuntime;
@@ -121,7 +121,7 @@ pub(crate) struct PickFirstPolicy {
     /// The subchannels for the current address list, in connection order. Once
     /// one is selected, only it is kept.
     subchannels: Vec<Arc<dyn Subchannel>>,
-    subchannel_states: HashMap<Address, SubchannelEntry>, // Cached states for all subchannels by address.
+    subchannel_states: HashMap<EndpointAddress, SubchannelEntry>, // Cached states for all subchannels by address.
     selected: Option<Arc<dyn Subchannel>>,
     frontier_index: usize,
 
@@ -134,7 +134,7 @@ pub(crate) struct PickFirstPolicy {
 
     /// The address list from the latest resolver update. `exit_idle`
     /// connects using it, since no subchannels remain after a disconnect.
-    addresses: Vec<Address>,
+    addresses: Vec<EndpointAddress>,
 
     /// Injectable shuffler for deterministic testing.
     shuffler: Arc<ShufflerFn>,
@@ -193,8 +193,8 @@ enum AddressFamily {
     Unknown,
 }
 
-impl From<&Address> for AddressFamily {
-    fn from(addr: &Address) -> Self {
+impl From<&EndpointAddress> for AddressFamily {
+    fn from(addr: &EndpointAddress) -> Self {
         if addr.network_type != TCP_IP_NETWORK_TYPE {
             return Self::Unknown;
         }
@@ -210,11 +210,11 @@ impl From<&Address> for AddressFamily {
 impl PickFirstPolicy {
     fn rebuild_subchannels(
         &mut self,
-        new_addresses: Vec<Address>,
+        new_addresses: Vec<EndpointAddress>,
         channel_controller: &mut dyn ChannelController,
     ) -> Option<Arc<dyn Subchannel>> {
         // Map existing subchannels by address.
-        let mut existing_subchannels: HashMap<Address, Arc<dyn Subchannel>> = self
+        let mut existing_subchannels: HashMap<EndpointAddress, Arc<dyn Subchannel>> = self
             .subchannels
             .drain(..)
             .map(|sc| (sc.address(), sc))
@@ -504,7 +504,7 @@ impl PickFirstPolicy {
         mut endpoints: Vec<Endpoint>,
         config: &PickFirstConfig,
         channel_controller: &mut dyn ChannelController,
-    ) -> Vec<Address> {
+    ) -> Vec<EndpointAddress> {
         // Shuffle endpoints if enabled.
         if config.shuffle_address_list {
             (self.shuffler)(&mut endpoints);
@@ -512,7 +512,7 @@ impl PickFirstPolicy {
 
         // Flatten and de-duplicate unique addresses in order.
         let mut seen = HashSet::new();
-        let unique_addresses: Vec<Address> = endpoints
+        let unique_addresses: Vec<EndpointAddress> = endpoints
             .into_iter()
             .flat_map(|ep| ep.addresses)
             .filter(|addr| seen.insert(addr.clone()))
@@ -521,7 +521,7 @@ impl PickFirstPolicy {
         // Group the addresses by address family. Families are kept in order of
         // first appearance.
         let total = unique_addresses.len();
-        let mut families: Vec<(AddressFamily, VecDeque<Address>)> = Vec::new();
+        let mut families: Vec<(AddressFamily, VecDeque<EndpointAddress>)> = Vec::new();
         for addr in unique_addresses {
             let family = AddressFamily::from(&addr);
             match families.iter_mut().find(|(f, _)| *f == family) {
@@ -932,7 +932,7 @@ mod test {
     impl ChannelController for InitialStateController<'_> {
         fn new_subchannel(
             &mut self,
-            address: &Address,
+            address: &EndpointAddress,
             work_scheduler: Arc<dyn WorkScheduler>,
         ) -> (Arc<dyn Subchannel>, SubchannelState) {
             let (sc, state) = self.tcc.new_subchannel(address, work_scheduler);
@@ -958,7 +958,7 @@ mod test {
         Endpoint {
             addresses: addrs
                 .iter()
-                .map(|addr| Address {
+                .map(|addr| EndpointAddress {
                     address: crate::byte_str::ByteStr::from(addr.to_string()),
                     network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
                     ..Default::default()

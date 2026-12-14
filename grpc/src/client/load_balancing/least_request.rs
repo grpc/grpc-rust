@@ -422,7 +422,7 @@ mod test {
     use crate::client::load_balancing::subchannel::SubchannelState;
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestEnv;
-    use crate::core::Address;
+    use crate::client::name_resolution::EndpointAddress;
     use crate::rt::test_runtime;
 
     /// A scripted source of random indices.  Each call pops the next value
@@ -462,7 +462,7 @@ mod test {
     fn create_endpoints(num_endpoints: usize) -> Vec<Endpoint> {
         (0..num_endpoints)
             .map(|i| Endpoint {
-                addresses: vec![Address {
+                addresses: vec![EndpointAddress {
                     address: format!("{}.{}.{}.{}:1", i + 1, i + 1, i + 1, i + 1).into(),
                     ..Default::default()
                 }],

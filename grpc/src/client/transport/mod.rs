@@ -32,7 +32,7 @@ use tokio::sync::oneshot;
 use crate::async_trait;
 use crate::client::Invoke;
 use crate::client::boxed::BoxInvoker;
-use crate::core::Address;
+use crate::client::name_resolution::EndpointAddress;
 use crate::core::ConnectionInfo;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::client::ClientHandshakeInfo;
@@ -85,7 +85,7 @@ pub(crate) trait Transport: Sync {
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &EndpointAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -106,7 +106,7 @@ pub(crate) trait Transport: Sync {
 trait DynTransport: Send + Sync {
     async fn dyn_connect(
         &self,
-        address: &Address,
+        address: &EndpointAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -126,7 +126,7 @@ trait DynTransport: Send + Sync {
 impl<T: Transport> DynTransport for T {
     async fn dyn_connect(
         &self,
-        address: &Address,
+        address: &EndpointAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -169,7 +169,7 @@ impl Transport for ArcTransport {
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &EndpointAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -196,7 +196,7 @@ pub(crate) struct SecurityOpts {
 
 /// Configuration options for establishing an HTTP `CONNECT` proxy tunnel.
 ///
-/// This may be added as an [`Address`] attribute by a
+/// This may be added as an [`EndpointAddress`] attribute by a
 /// [`crate::client::name_resolution::Resolver`]. If present, the subchannel
 /// will automatically handle the HTTP `CONNECT` handshake.
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -233,13 +233,13 @@ impl ProxyOptions {
         &self.target_authority
     }
 
-    /// Extracts `ProxyOptions` from the given `Address` attributes, if present.
-    pub(crate) fn from_addr(addr: &Address) -> Option<&Self> {
+    /// Extracts `ProxyOptions` from the given `EndpointAddress` attributes, if present.
+    pub(crate) fn from_addr(addr: &EndpointAddress) -> Option<&Self> {
         addr.attributes.get::<Arc<Self>>().map(AsRef::as_ref)
     }
 
-    /// Adds these `ProxyOptions` to the given `Address` attributes.
-    pub(crate) fn add_to_addr(addr: &mut Address, options: Arc<Self>) {
+    /// Adds these `ProxyOptions` to the given `EndpointAddress` attributes.
+    pub(crate) fn add_to_addr(addr: &mut EndpointAddress, options: Arc<Self>) {
         addr.attributes = addr.attributes.add(options);
     }
 }

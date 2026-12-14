@@ -70,6 +70,7 @@ use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel_sharing::SubchannelSharing;
 use crate::client::load_balancing::{self};
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
@@ -89,7 +90,6 @@ use crate::client::subchannel::NopBackoff;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::TransportRegistry;
-use crate::core::Address;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
 use crate::core::StreamEnded;
@@ -686,7 +686,7 @@ struct LbChannelController {
 impl load_balancing::ChannelController for LbChannelController {
     fn new_subchannel(
         &mut self,
-        address: &Address,
+        address: &EndpointAddress,
         work_scheduler: Arc<dyn WorkScheduler>,
     ) -> (Arc<dyn Subchannel>, SubchannelState) {
         let transport = self
@@ -1278,7 +1278,7 @@ mod tests {
         resolver
             .update(ResolverUpdate {
                 endpoints: Ok(vec![Endpoint {
-                    addresses: vec![Address {
+                    addresses: vec![EndpointAddress {
                         network_type: name_resolution::TCP_IP_NETWORK_TYPE,
                         address: "127.0.0.1:1".to_string().into(),
                         ..Default::default()

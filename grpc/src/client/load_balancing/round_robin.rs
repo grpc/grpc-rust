@@ -234,7 +234,7 @@ mod test {
     use crate::client::load_balancing::subchannel::SubchannelState;
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestEnv;
-    use crate::core::Address;
+    use crate::client::name_resolution::EndpointAddress;
     use crate::rt::test_runtime;
 
     // Constructs the test environment for RoundRobinPolicy tests.
@@ -247,7 +247,7 @@ mod test {
     fn create_endpoints(num_endpoints: usize) -> Vec<Endpoint> {
         let mut endpoints = Vec::with_capacity(num_endpoints);
         for i in 0..num_endpoints {
-            let addresses = vec![Address {
+            let addresses = vec![EndpointAddress {
                 address: format!("{}.{}.{}.{}:{}", i + 1, i + 1, i + 1, i + 1, 1).into(),
                 ..Default::default()
             }];
@@ -263,7 +263,7 @@ mod test {
     fn create_endpoint(num_addresses: usize) -> Endpoint {
         let mut addresses = Vec::with_capacity(num_addresses);
         for i in 0..num_addresses {
-            addresses.push(Address {
+            addresses.push(EndpointAddress {
                 address: format!("{}.{}.{}.{}:{}", i, i, i, i, i).into(),
                 ..Default::default()
             });
@@ -546,11 +546,11 @@ mod test {
         let mut env = new_env();
 
         // Two initial endpoints: subchannel_one, subchannel_two
-        let addr_one = Address {
+        let addr_one = EndpointAddress {
             address: "subchannel_one".to_string().into(),
             ..Default::default()
         };
-        let addr_two = Address {
+        let addr_two = EndpointAddress {
             address: "subchannel_two".to_string().into(),
             ..Default::default()
         };
@@ -595,7 +595,7 @@ mod test {
         assert!(picked.contains(subchannel_two));
 
         // Resolver update removes subchannel_one and adds "new"
-        let new_addr = Address {
+        let new_addr = EndpointAddress {
             address: "new".to_string().into(),
             ..Default::default()
         };

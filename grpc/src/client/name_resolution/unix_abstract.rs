@@ -24,7 +24,7 @@
 
 use crate::attributes::Attributes;
 use crate::byte_str::ByteStr;
-use crate::client::name_resolution::Address;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::Target;
@@ -73,13 +73,13 @@ impl ResolverBuilder for Builder {
 ///   This function automatically prepends the null byte; it should not be
 ///   included it in `abstract_path`.
 /// - Note: Abstract sockets are a Linux-specific kernel feature.
-fn parse_target(target: &Target) -> Result<Address, String> {
+fn parse_target(target: &Target) -> Result<EndpointAddress, String> {
     let host_port = target.authority_host_port();
     if !host_port.is_empty() {
         return Err(format!("invalid (non-empty) authority: {host_port}"));
     }
     let addr_string = format!("\0{}", target.path());
-    Ok(Address {
+    Ok(EndpointAddress {
         network_type: UNIX_NETWORK_TYPE,
         address: ByteStr::from(addr_string),
         attributes: Attributes::new(),
@@ -119,7 +119,7 @@ mod tests {
 
         let update = update_rx.recv().await.unwrap();
         let want_endpoint = Endpoint {
-            addresses: vec![Address {
+            addresses: vec![EndpointAddress {
                 network_type: UNIX_NETWORK_TYPE,
                 address: ByteStr::from("\0abstract_name".to_owned()),
                 ..Default::default()

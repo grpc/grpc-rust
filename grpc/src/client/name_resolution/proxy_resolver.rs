@@ -263,9 +263,9 @@ mod tests {
     use super::*;
     use crate::attributes::Attributes;
     use crate::byte_str::ByteStr;
+    use crate::client::name_resolution::EndpointAddress;
     use crate::client::name_resolution::test_utils::TestChannelController;
     use crate::client::name_resolution::test_utils::TestWorkScheduler;
-    use crate::core::Address;
     use crate::private::UnstableToken;
     use crate::rt;
     use crate::rt::GrpcEndpoint;
@@ -351,7 +351,7 @@ mod tests {
 
     impl ResolverBuilder for MockResolverBuilder {
         fn build(&self, _target: &Target, options: ResolverOptions) -> Box<dyn Resolver> {
-            let addr = Address {
+            let addr = EndpointAddress {
                 network_type: "tcp",
                 address: ByteStr::from(DIRECT_ADDRESS.to_string()),
                 attributes: Attributes::new(),
@@ -373,7 +373,7 @@ mod tests {
         dns_ips: Vec<IpAddr>,
         matcher: Option<&Matcher>,
         child_builder: Arc<dyn ResolverBuilder>,
-    ) -> Vec<Address> {
+    ) -> Vec<EndpointAddress> {
         let builder = Builder { child_builder };
 
         let target: Target = target_uri.parse().unwrap();
@@ -413,7 +413,7 @@ mod tests {
         target_uri: &str,
         dns_ips: Vec<IpAddr>,
         matcher: Option<&Matcher>,
-    ) -> Vec<Address> {
+    ) -> Vec<EndpointAddress> {
         let child_builder = Arc::new(MockResolverBuilder {});
         run_resolver_and_get_addresses_with_builder(target_uri, dns_ips, matcher, child_builder)
             .await
@@ -654,7 +654,7 @@ mod tests {
 
     impl ResolverBuilder for CustomAuthorityBuilder {
         fn build(&self, _target: &Target, options: ResolverOptions) -> Box<dyn Resolver> {
-            let addr = Address {
+            let addr = EndpointAddress {
                 network_type: "tcp",
                 address: ByteStr::from(DIRECT_ADDRESS.to_string()),
                 attributes: Attributes::new(),

@@ -52,6 +52,7 @@ use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::load_balancing::subchannel::private::Sealed;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::stream_util::FailingRecvStream;
 use crate::client::transport::ArcTransport;
 use crate::client::transport::ProxyOptions;
@@ -59,7 +60,6 @@ use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport as _;
 use crate::client::transport::TransportOptions;
 use crate::client::transport::http_connect::HttpConnectHandshaker;
-use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::credentials::call::CallCredentials;
 use crate::credentials::call::CallDetails;
@@ -259,13 +259,13 @@ impl Invoke for InternalSubchannel {
 }
 
 pub(crate) struct InternalSubchannel {
-    address: Address,
+    address: EndpointAddress,
     data: Arc<Mutex<InternalSubchannelData>>,
     on_drop: Arc<Notify>,
 }
 
 struct InternalSubchannelData {
-    address: Address,
+    address: EndpointAddress,
     state: InternalSubchannelState,
     work_scheduler: Arc<dyn WorkScheduler>,
     on_drop: Arc<Notify>,
@@ -297,7 +297,7 @@ impl InternalSubchannelData {
 impl Sealed for InternalSubchannel {}
 
 impl Subchannel for InternalSubchannel {
-    fn address(&self) -> Address {
+    fn address(&self) -> EndpointAddress {
         self.address.clone()
     }
 
@@ -343,7 +343,7 @@ impl InternalSubchannel {
     }
 
     pub(super) fn new_arc(
-        address: Address,
+        address: EndpointAddress,
         transport: ArcTransport,
         backoff: Arc<dyn Backoff>,
         runtime: GrpcRuntime,
@@ -382,7 +382,7 @@ impl InternalSubchannel {
         this
     }
 
-    pub(super) fn address(&self) -> Address {
+    pub(super) fn address(&self) -> EndpointAddress {
         self.address.clone()
     }
 }

@@ -41,8 +41,8 @@ use crate::client::load_balancing::test_utils;
 use crate::client::load_balancing::test_utils::StubPolicyFuncs;
 use crate::client::load_balancing::test_utils::TestEnv;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdateAttributes;
-use crate::core::Address;
 use crate::rt::test_runtime;
 
 impl ChildData {
@@ -186,7 +186,7 @@ async fn advance_time(duration: Duration) {
 /// Helper creating an Endpoint configured with a hierarchical path.
 fn new_test_endpoint(child_name: &str, addr: &str) -> Endpoint {
     let endpoint = Endpoint {
-        addresses: vec![Address {
+        addresses: vec![EndpointAddress {
             address: addr.to_string().into(),
             ..Default::default()
         }],

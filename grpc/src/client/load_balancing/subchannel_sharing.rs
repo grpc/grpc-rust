@@ -42,8 +42,8 @@ use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::load_balancing::subchannel::WeakSubchannel;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::core::Address;
 
 /// Implements subchannel sharing for T.  Whenever T creates a subchannel, this
 /// policy wraps what the channel returns, and if another subchannel is created
@@ -125,7 +125,7 @@ impl<T> SubchannelSharing<T> {
 
 #[derive(Debug)]
 struct Inner {
-    subchannels_by_address: HashMap<Address, Arc<dyn Subchannel>>,
+    subchannels_by_address: HashMap<EndpointAddress, Arc<dyn Subchannel>>,
     subchannels_int_to_ext: HashMap<Arc<dyn Subchannel>, InternalSubchannelEntry>,
 }
 
@@ -281,7 +281,7 @@ struct SharingChannelController<'a> {
 impl ChannelController for SharingChannelController<'_> {
     fn new_subchannel(
         &mut self,
-        address: &Address,
+        address: &EndpointAddress,
         work_scheduler: Arc<dyn WorkScheduler>,
     ) -> (Arc<dyn Subchannel>, SubchannelState) {
         // Find the existing internal subchannel with this address, if any.
@@ -401,8 +401,8 @@ mod tests {
     use crate::client::load_balancing::test_utils::TestWorkScheduler;
     use crate::client::load_balancing::test_utils::new_request_headers;
     use crate::client::load_balancing::test_utils::run_pending_work;
+    use crate::client::name_resolution::EndpointAddress;
     use crate::client::name_resolution::ResolverUpdate;
-    use crate::core::Address;
     use crate::metadata::MetadataMap;
     use crate::rt::test_runtime;
 
@@ -432,7 +432,7 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr = Address {
+                let addr = EndpointAddress {
                     address: "127.0.0.1:80".to_string().into(),
                     ..Default::default()
                 };
@@ -464,7 +464,7 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr = Address {
+                let addr = EndpointAddress {
                     address: "127.0.0.1:80".to_string().into(),
                     ..Default::default()
                 };
@@ -512,11 +512,11 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr1 = Address {
+                let addr1 = EndpointAddress {
                     address: "127.0.0.1:80".to_string().into(),
                     ..Default::default()
                 };
-                let addr2 = Address {
+                let addr2 = EndpointAddress {
                     address: "127.0.0.2:80".to_string().into(),
                     ..Default::default()
                 };
@@ -572,7 +572,7 @@ mod tests {
                     *update_calls_clone.lock().unwrap() += 1;
                     return;
                 }
-                let addr = Address {
+                let addr = EndpointAddress {
                     address: "127.0.0.1:80".to_string().into(),
                     ..Default::default()
                 };
@@ -677,7 +677,7 @@ mod tests {
                     *update_calls_clone.lock().unwrap() += 1;
                     return;
                 }
-                let addr = Address {
+                let addr = EndpointAddress {
                     address: "127.0.0.1:80".to_string().into(),
                     ..Default::default()
                 };
@@ -728,7 +728,7 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr = Address {
+                let addr = EndpointAddress {
                     address: "127.0.0.1:80".to_string().into(),
                     ..Default::default()
                 };
@@ -843,7 +843,7 @@ mod tests {
             ..Default::default()
         });
 
-        let addr = Address {
+        let addr = EndpointAddress {
             address: "127.0.0.2:80".to_string().into(),
             ..Default::default()
         };
@@ -910,7 +910,7 @@ mod tests {
     impl ChannelController for EagerUpdateChannelController {
         fn new_subchannel(
             &mut self,
-            address: &Address,
+            address: &EndpointAddress,
             work_scheduler: Arc<dyn WorkScheduler>,
         ) -> (Arc<dyn Subchannel>, SubchannelState) {
             let subchannel: Arc<dyn Subchannel> =
@@ -966,7 +966,7 @@ mod tests {
                             .push(update.state.connectivity_state);
                         return;
                     }
-                    let addr = Address {
+                    let addr = EndpointAddress {
                         address: "127.0.0.1:80".to_string().into(),
                         ..Default::default()
                     };

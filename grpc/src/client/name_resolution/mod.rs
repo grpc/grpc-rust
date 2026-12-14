@@ -43,9 +43,9 @@ use url::Url;
 use crate::attributes::AnyAttribute;
 use crate::attributes::Attributes;
 use crate::attributes::RawAttributes;
+use crate::byte_str::ByteStr;
 use crate::client::service_config::ParseResult;
 use crate::client::service_config::ServiceConfig;
-use crate::core::Address;
 use crate::rt::GrpcRuntime;
 
 mod backoff;
@@ -390,7 +390,7 @@ impl ResolverUpdate {
 #[non_exhaustive]
 pub struct Endpoint {
     /// Addresses contains a list of addresses used to access this endpoint.
-    pub addresses: Vec<Address>,
+    pub addresses: Vec<EndpointAddress>,
 
     /// Attributes contains arbitrary data about this endpoint intended for
     /// consumption by the LB policy.
@@ -400,6 +400,37 @@ pub struct Endpoint {
 impl Hash for Endpoint {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.addresses.hash(state);
+    }
+}
+
+/// An EndpointAddress is an identifier that indicates how to connect to a server.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointAddress {
+    /// The network type is used to identify what kind of transport to create
+    /// when connecting to this address.  Typically TCP_IP_ADDRESS_TYPE.
+    pub network_type: &'static str,
+
+    /// The address itself is passed to the transport in order to create a
+    /// connection to it.
+    pub address: ByteStr,
+
+    /// Attributes contains arbitrary data about this address intended for
+    /// consumption by the subchannel.
+    pub attributes: Attributes,
+}
+
+impl Hash for EndpointAddress {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.network_type.hash(state);
+        self.address.hash(state);
+    }
+}
+
+impl Display for EndpointAddress {
+    #[allow(clippy::to_string_in_format_args)]
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.network_type, self.address.to_string())
     }
 }
 
@@ -439,7 +470,7 @@ impl NopResolver {
         })
     }
 
-    fn new_with_addr(addr: Address, options: ResolverOptions) -> Box<dyn Resolver> {
+    fn new_with_addr(addr: EndpointAddress, options: ResolverOptions) -> Box<dyn Resolver> {
         options.work_scheduler.schedule_work();
         Box::new(NopResolver {
             update: Some(ResolverUpdate {
@@ -546,7 +577,7 @@ mod test {
         );
     }
 
-    // This test ensures that the Address struct correctly maintains its
+    // This test ensures that the EndpointAddress struct correctly maintains its
     // asymmetric PartialEq and Hash contracts.
     // Specifically, two addresses with the same physical coordinates but
     // different metadata attributes must hash to the same HashMap bucket
@@ -557,16 +588,16 @@ mod test {
     fn test_address_hashmap_asymmetric_collision() {
         let addr_base = "127.0.0.1:8080";
 
-        // Address A: without metadata attributes
-        let addr_a = Address {
+        // EndpointAddress A: without metadata attributes
+        let addr_a = EndpointAddress {
             network_type: "tcp",
             address: ByteStr::from(addr_base.to_string()),
             attributes: Attributes::new(),
         };
 
-        // Address B: with metadata attributes
+        // EndpointAddress B: with metadata attributes
         let attrs = Attributes::new().add("metadata_payload".to_string());
-        let addr_b = Address {
+        let addr_b = EndpointAddress {
             network_type: "tcp",
             address: ByteStr::from(addr_base.to_string()),
             attributes: attrs,
@@ -580,13 +611,13 @@ mod test {
         assert_eq!(
             hasher_a.finish(),
             hasher_b.finish(),
-            "Identical Address hashes must route to the same HashMap memory bucket!"
+            "Identical EndpointAddress hashes must route to the same HashMap memory bucket!"
         );
 
         let hash_a = hasher_a.finish();
 
         // Verify that changing network_type changes the hash
-        let addr_diff_net = Address {
+        let addr_diff_net = EndpointAddress {
             network_type: "uds",
             address: ByteStr::from(addr_base.to_string()),
             attributes: Attributes::new(),
@@ -600,7 +631,7 @@ mod test {
         );
 
         // Verify that changing address changes the hash
-        let addr_diff_addr = Address {
+        let addr_diff_addr = EndpointAddress {
             network_type: "tcp",
             address: ByteStr::from("127.0.0.1:8081".to_string()),
             attributes: Attributes::new(),

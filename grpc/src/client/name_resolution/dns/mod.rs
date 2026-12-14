@@ -39,6 +39,7 @@ use url::Host;
 use crate::byte_str::ByteStr;
 use crate::client::name_resolution::ChannelController;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverBuilder;
@@ -50,7 +51,6 @@ use crate::client::name_resolution::backoff::BackoffConfig;
 use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
 use crate::client::name_resolution::backoff::ExponentialBackoff;
 use crate::client::name_resolution::registry::ResolverRegistry;
-use crate::core::Address;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::{self};
 
@@ -274,7 +274,7 @@ impl Resolver for DnsResolver {
                 let endpoints: Vec<_> = addrs
                     .iter()
                     .map(|a| Endpoint {
-                        addresses: vec![Address {
+                        addresses: vec![EndpointAddress {
                             network_type: TCP_IP_NETWORK_TYPE,
                             address: ByteStr::from(a.to_string()),
                             ..Default::default()
@@ -376,7 +376,7 @@ fn parse_host_port(host_and_port: &str, default_port: u16) -> Result<Option<Host
 }
 
 fn nop_resolver_for_ip(ip: IpAddr, port: u16, options: ResolverOptions) -> Box<dyn Resolver> {
-    let addr = Address {
+    let addr = EndpointAddress {
         network_type: TCP_IP_NETWORK_TYPE,
         address: ByteStr::from(SocketAddr::new(ip, port).to_string()),
         ..Default::default()

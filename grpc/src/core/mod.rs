@@ -56,12 +56,12 @@ pub trait SendMessage: Send + Sync {
     /// Encodes the message (`self`) as binary data.
     fn encode(&self) -> Result<Box<dyn Buf + Send + Sync>, String>;
 
-    /// Not intended to be called directly; call `downcast_ref` on a `&dyn
+    /// Not intended to be called directly; call `downcast` on a `&dyn
     /// SendMessage` instead.  Codecs implement this to make their messages
     /// downcastable.
     ///
     /// Implementations call [`slot.fill::<T>(view)`](DowncastSlot::fill) with
-    /// the [`MessageType`] `T` they support, where `view` is borrowed from
+    /// the [`ViewKind`] `T` they support, where `view` is borrowed from
     /// `self`.  The default implementation does nothing, meaning the message
     /// cannot be downcast.
     fn downcast_into<'b>(&'b self, slot: DowncastSlot<'_, 'b>) {
@@ -74,12 +74,12 @@ pub trait RecvMessage: Send + Sync {
     /// Decodes `data` into `self`.
     fn decode(&mut self, data: &mut dyn Buf) -> Result<(), String>;
 
-    /// Not intended to be called directly; call `downcast_mut` on a `&mut dyn
+    /// Not intended to be called directly; call `downcast` on a `&mut dyn
     /// RecvMessage` instead.  Codecs implement this to make their messages
     /// downcastable.
     ///
     /// Implementations call [`slot.fill::<T>(view)`](DowncastSlot::fill) with
-    /// the [`MessageType`] `T` they support, where `view` is mutably borrowed
+    /// the [`ViewKind`] `T` they support, where `view` is mutably borrowed
     /// from `self`.  The default implementation does nothing, meaning the
     /// message cannot be downcast.
     fn downcast_into<'b>(&'b mut self, slot: DowncastSlot<'_, 'b>) {
@@ -126,32 +126,32 @@ impl std::error::Error for StreamError {}
 /// be downcast to, e.g. by interceptors.
 ///
 /// The implementing type is a `'static` marker that is never instantiated; it
-/// only identifies the view type.  The view itself, [`Target`](Self::Target),
+/// only identifies the view type.  The view itself, [`View`](Self::View),
 /// may borrow from the message, so it is parameterized by a lifetime.  For
 /// example, a marker for protobuf message `M` might use `M::View<'a>` as its
-/// `Target<'a>`.
+/// `View<'a>`.
 ///
 /// Markers are compared by their own [`TypeId`], so only the crate that
 /// defines a marker can decide what it downcasts to.
-pub trait MessageType: 'static {
+pub trait ViewKind: 'static {
     /// The view type produced by downcasting, borrowed for `'a`.
-    type Target<'a>;
+    type View<'a>;
 }
 
 /// A destination for a downcast view, passed to [`SendMessage::downcast_into`]
 /// and [`RecvMessage::downcast_into`].
 ///
-/// The slot was created for exactly one [`MessageType`] chosen by the caller.
+/// The slot was created for exactly one [`ViewKind`] chosen by the caller.
 /// Implementations provide views via [`fill`](Self::fill); non-matching
-/// `MessageType`s are ignored.
+/// `ViewKind`s are ignored.
 ///
 /// `'b` is the lifetime of the borrow of the message being downcast; views
 /// passed to `fill` must be valid for at least that long.  `'s` is the lifetime
 /// of the slot itself.
-pub struct DowncastSlot<'s, 'b>(&'s mut (dyn ErasedSlot<'b> + 's));
+pub struct DowncastSlot<'s, 'b>(&'s mut dyn ErasedSlot<'b>);
 
 /// The storage behind a [`DowncastSlot`] for marker type `T`.
-struct TaggedSlot<'b, T: MessageType>(Option<T::Target<'b>>);
+struct TaggedSlot<'b, T: ViewKind>(Option<T::View<'b>>);
 
 /// Erases `T` from a [`TaggedSlot`] so that [`DowncastSlot`] (and therefore
 /// `downcast_into`) need not be generic.  Trait objects are invariant in their
@@ -164,27 +164,27 @@ trait ErasedSlot<'b> {
     fn marker_type_id(&self) -> TypeId;
 }
 
-impl<'b, T: MessageType> ErasedSlot<'b> for TaggedSlot<'b, T> {
+impl<'b, T: ViewKind> ErasedSlot<'b> for TaggedSlot<'b, T> {
     fn marker_type_id(&self) -> TypeId {
         TypeId::of::<T>()
     }
 }
 
-impl<'s, 'b> DowncastSlot<'s, 'b> {
+impl<'b> DowncastSlot<'_, 'b> {
     /// Returns true if this slot is requesting a view of type `T`.
     //
     // Not public for now; it would only be needed to allow multiple view types
     // from one message, since a mutable view borrows `self` for `'b` and so
     // only one can be constructed.  Making it public later is non-breaking.
-    fn is<T: MessageType>(&self) -> bool {
+    fn is<T: ViewKind>(&self) -> bool {
         self.0.marker_type_id() == TypeId::of::<T>()
     }
 
     /// Provides `view` as the result of the downcast if this slot is
     /// requesting a view of type `T`; otherwise does nothing.
-    pub fn fill<T: MessageType>(self, view: T::Target<'b>) {
+    pub fn fill<T: ViewKind>(self, view: T::View<'b>) {
         if self.is::<T>() {
-            let erased: *mut (dyn ErasedSlot<'b> + 's) = self.0;
+            let erased: *mut dyn ErasedSlot<'b> = self.0;
             // SAFETY: `ErasedSlot` is private and only implemented by
             // `TaggedSlot<'b, U>`, whose `marker_type_id` is
             // `TypeId::of::<U>()`.  `is::<T>()` passed, so `U == T`, and
@@ -203,8 +203,8 @@ impl std::fmt::Debug for DowncastSlot<'_, '_> {
 }
 
 impl dyn SendMessage + '_ {
-    /// Returns a view of this message as `T::Target`, if it supports `T`.
-    pub fn downcast_ref<T: MessageType>(&self) -> Option<T::Target<'_>> {
+    /// Returns a view of this message as `T::View`, if it supports `T`.
+    pub fn downcast<T: ViewKind>(&self) -> Option<T::View<'_>> {
         let mut slot = TaggedSlot::<T>(None);
         self.downcast_into(DowncastSlot(&mut slot));
         slot.0
@@ -212,9 +212,11 @@ impl dyn SendMessage + '_ {
 }
 
 impl dyn RecvMessage + '_ {
-    /// Returns a mutable view of this message as `T::Target`, if it supports
-    /// `T`.
-    pub fn downcast_mut<T: MessageType>(&mut self) -> Option<T::Target<'_>> {
+    /// Returns a view of this message as `T::View`, if it supports `T`.
+    ///
+    /// The message is mutably borrowed for as long as the view lives, so `T`
+    /// may provide a mutable view (for example, a protobuf `Mut`).
+    pub fn downcast<T: ViewKind>(&mut self) -> Option<T::View<'_>> {
         let mut slot = TaggedSlot::<T>(None);
         self.downcast_into(DowncastSlot(&mut slot));
         slot.0

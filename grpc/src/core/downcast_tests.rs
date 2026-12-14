@@ -22,17 +22,16 @@
  *
  */
 
-//! Tests for `downcast_ref` on `dyn SendMessage` and `downcast_mut` on
-//! `dyn RecvMessage`.  See also `downcast_compile_fail.rs` for misuses that
-//! must not compile.
+//! Tests for `downcast` on `dyn SendMessage` and `dyn RecvMessage`.  See also
+//! `downcast_compile_fail.rs` for misuses that must not compile.
 
 use bytes::Buf;
 use bytes::Bytes;
 
 use super::DowncastSlot;
-use super::MessageType;
 use super::RecvMessage;
 use super::SendMessage;
+use super::ViewKind;
 
 /// A view of a `String`, standing in for e.g. a protobuf message view.
 struct StrView<'a>(&'a str);
@@ -47,27 +46,27 @@ impl StringMut<'_> {
 
 /// Marker for downcasting to `StrView`.
 struct StrViewType;
-impl MessageType for StrViewType {
-    type Target<'a> = StrView<'a>;
+impl ViewKind for StrViewType {
+    type View<'a> = StrView<'a>;
 }
 
 /// Marker for downcasting to `StringMut`.
 struct StringMutType;
-impl MessageType for StringMutType {
-    type Target<'a> = StringMut<'a>;
+impl ViewKind for StringMutType {
+    type View<'a> = StringMut<'a>;
 }
 
-/// A marker with the same `Target` as `StrViewType`, but which no message
+/// A marker with the same `View` as `StrViewType`, but which no message
 /// supports.
 struct OtherStrViewType;
-impl MessageType for OtherStrViewType {
-    type Target<'a> = StrView<'a>;
+impl ViewKind for OtherStrViewType {
+    type View<'a> = StrView<'a>;
 }
 
 /// A marker that tries to extend the view's lifetime to `'static`.
 struct StaticStrViewType;
-impl MessageType for StaticStrViewType {
-    type Target<'a> = StrView<'static>;
+impl ViewKind for StaticStrViewType {
+    type View<'a> = StrView<'static>;
 }
 
 /// A message that borrows its contents, like the protobuf send message.
@@ -128,95 +127,93 @@ impl<M: RecvMessage> RecvMessage for Wrapper<M> {
 }
 
 #[test]
-fn downcast_ref_matching_type() {
+fn send_downcast_matching_type() {
     let s = String::from("hello");
     let msg = SendMsg(&s);
     let msg: &dyn SendMessage = &msg;
-    let view = msg.downcast_ref::<StrViewType>().unwrap();
+    let view = msg.downcast::<StrViewType>().unwrap();
     assert_eq!(view.0, "hello");
 }
 
 #[test]
-fn downcast_ref_other_type_with_same_target_is_none() {
+fn send_downcast_other_type_with_same_target_is_none() {
     let s = String::from("hello");
     let msg = SendMsg(&s);
     let msg: &dyn SendMessage = &msg;
-    assert!(msg.downcast_ref::<OtherStrViewType>().is_none());
-    assert!(msg.downcast_ref::<StringMutType>().is_none());
+    assert!(msg.downcast::<OtherStrViewType>().is_none());
+    assert!(msg.downcast::<StringMutType>().is_none());
 }
 
 // Markers are matched by their own `TypeId`, so a marker with
-// `Target<'a> = StrView<'static>` cannot forge a `'static` borrow.
+// `View<'a> = StrView<'static>` cannot forge a `'static` borrow.
 #[test]
-fn downcast_ref_cannot_extend_lifetime() {
+fn send_downcast_cannot_extend_lifetime() {
     let s = String::from("hello");
     let msg = SendMsg(&s);
     let msg: &dyn SendMessage = &msg;
-    assert!(msg.downcast_ref::<StaticStrViewType>().is_none());
+    assert!(msg.downcast::<StaticStrViewType>().is_none());
 }
 
 #[test]
-fn downcast_ref_default_impl_is_none() {
+fn send_downcast_default_impl_is_none() {
     let msg: &dyn SendMessage = &OpaqueMsg;
-    assert!(msg.downcast_ref::<StrViewType>().is_none());
+    assert!(msg.downcast::<StrViewType>().is_none());
 }
 
 #[test]
-fn downcast_mut_modifies_message() {
+fn recv_downcast_modifies_message() {
     let mut s = String::from("hello");
     let mut msg = RecvMsg(&mut s);
     {
         let msg: &mut dyn RecvMessage = &mut msg;
-        msg.downcast_mut::<StringMutType>().unwrap().push(", world");
-        msg.downcast_mut::<StringMutType>().unwrap().push("!");
+        msg.downcast::<StringMutType>().unwrap().push(", world");
+        msg.downcast::<StringMutType>().unwrap().push("!");
     }
     assert_eq!(*msg.0, "hello, world!");
     assert_eq!(s, "hello, world!");
 }
 
 #[test]
-fn downcast_mut_after_decode() {
+fn recv_downcast_after_decode() {
     let mut s = String::new();
     let mut msg = RecvMsg(&mut s);
     let msg: &mut dyn RecvMessage = &mut msg;
     msg.decode(&mut Bytes::from_static(b"decoded")).unwrap();
-    msg.downcast_mut::<StringMutType>()
-        .unwrap()
-        .push("+modified");
+    msg.downcast::<StringMutType>().unwrap().push("+modified");
     msg.decode(&mut Bytes::from_static(b"again")).unwrap();
-    assert_eq!(msg.downcast_mut::<StringMutType>().unwrap().0, "again");
+    assert_eq!(msg.downcast::<StringMutType>().unwrap().0, "again");
 }
 
 #[test]
-fn downcast_mut_other_type_is_none() {
+fn recv_downcast_other_type_is_none() {
     let mut s = String::new();
     let mut msg = RecvMsg(&mut s);
     let msg: &mut dyn RecvMessage = &mut msg;
-    assert!(msg.downcast_mut::<StrViewType>().is_none());
+    assert!(msg.downcast::<StrViewType>().is_none());
 }
 
 #[test]
-fn downcast_mut_default_impl_is_none() {
+fn recv_downcast_default_impl_is_none() {
     let msg: &mut dyn RecvMessage = &mut OpaqueMsg;
-    assert!(msg.downcast_mut::<StringMutType>().is_none());
+    assert!(msg.downcast::<StringMutType>().is_none());
 }
 
 #[test]
-fn downcast_mut_forwards_through_wrapper() {
+fn recv_downcast_forwards_through_wrapper() {
     let mut s = String::from("a");
     {
         let mut msg = Wrapper(RecvMsg(&mut s));
         let msg: &mut dyn RecvMessage = &mut msg;
-        msg.downcast_mut::<StringMutType>().unwrap().push("b");
+        msg.downcast::<StringMutType>().unwrap().push("b");
     }
     assert_eq!(s, "ab");
 }
 
-// `downcast_mut` returns a reborrowed view handle by value rather than a
-// mutable reference to the message's stored handle.  Writes through it modify
-// the message in place (see `downcast_mut_modifies_message`), while reassigning
-// the handle only changes the caller's local variable and cannot repoint the
-// message at a shorter-lived value.
+// `downcast` on `dyn RecvMessage` returns a reborrowed view handle by value
+// rather than a mutable reference to the message's stored handle.  Writes
+// through it modify the message in place (see `recv_downcast_modifies_message`),
+// while reassigning the handle only changes the caller's local variable and
+// cannot repoint the message at a shorter-lived value.
 #[test]
 fn overwriting_returned_view_does_not_repoint_message() {
     let mut long_lived = String::from("long");
@@ -224,7 +221,7 @@ fn overwriting_returned_view_does_not_repoint_message() {
     {
         let dyn_msg: &mut dyn RecvMessage = &mut recv_msg;
         let mut short_lived = String::from("short");
-        if let Some(mut m) = dyn_msg.downcast_mut::<StringMutType>() {
+        if let Some(mut m) = dyn_msg.downcast::<StringMutType>() {
             m.0 = &mut short_lived;
             m.push("-modified");
         }

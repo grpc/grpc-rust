@@ -40,7 +40,7 @@
 //! ```
 //! use std::sync::Mutex;
 //! use bytes::Buf;
-//! use grpc::core::{DowncastSlot, MessageType, RecvMessage, SendMessage};
+//! use grpc::core::{DowncastSlot, ViewKind, RecvMessage, SendMessage};
 //!
 //! // Counterpart of `_covariant_slot` and `_contravariant_slot`: passing a
 //! // `DowncastSlot` through with the same `'b` compiles.
@@ -50,8 +50,8 @@
 //!
 //! struct StringMut<'a>(&'a mut String);
 //! struct StringMutType;
-//! impl MessageType for StringMutType {
-//!     type Target<'a> = StringMut<'a>;
+//! impl ViewKind for StringMutType {
+//!     type View<'a> = StringMut<'a>;
 //! }
 //!
 //! // Counterpart of `_mut_ref_to_stored_view`: a message that stores a view
@@ -69,8 +69,8 @@
 //! // Counterpart of `_invariant_view`: an invariant view is fine when its
 //! // lifetime does not need to be shortened.
 //! struct MutexType;
-//! impl MessageType for MutexType {
-//!     type Target<'a> = &'a Mutex<String>;
+//! impl ViewKind for MutexType {
+//!     type View<'a> = &'a Mutex<String>;
 //! }
 //! struct MutexMsg(Mutex<String>);
 //! impl SendMessage for MutexMsg {
@@ -85,12 +85,12 @@
 //! let mut s = String::from("x");
 //! let mut m = StoredViewMsg(StringMut(&mut s));
 //! let d: &mut dyn RecvMessage = &mut m;
-//! d.downcast_mut::<StringMutType>().unwrap().0.push('y');
+//! d.downcast::<StringMutType>().unwrap().0.push('y');
 //! assert_eq!(s, "xy");
 //!
 //! let m = MutexMsg(Mutex::new(String::from("x")));
 //! let d: &dyn SendMessage = &m;
-//! assert_eq!(*d.downcast_ref::<MutexType>().unwrap().lock().unwrap(), "x");
+//! assert_eq!(*d.downcast::<MutexType>().unwrap().lock().unwrap(), "x");
 //! ```
 
 /// An implementation cannot hand out a mutable reference to its stored view
@@ -100,12 +100,12 @@
 ///
 /// ```compile_fail
 /// use bytes::Buf;
-/// use grpc::core::{DowncastSlot, MessageType, RecvMessage};
+/// use grpc::core::{DowncastSlot, ViewKind, RecvMessage};
 ///
 /// struct StringMut<'a>(&'a mut String);
 /// struct SlotRefType;
-/// impl MessageType for SlotRefType {
-///     type Target<'a> = &'a mut StringMut<'a>;
+/// impl ViewKind for SlotRefType {
+///     type View<'a> = &'a mut StringMut<'a>;
 /// }
 ///
 /// struct StoredViewMsg<'a>(StringMut<'a>);
@@ -127,11 +127,11 @@ fn _mut_ref_to_stored_view() {}
 /// ```compile_fail
 /// use std::sync::Mutex;
 /// use bytes::Buf;
-/// use grpc::core::{DowncastSlot, MessageType, SendMessage};
+/// use grpc::core::{DowncastSlot, ViewKind, SendMessage};
 ///
 /// struct MutexType;
-/// impl MessageType for MutexType {
-///     type Target<'a> = &'a Mutex<&'a str>;
+/// impl ViewKind for MutexType {
+///     type View<'a> = &'a Mutex<&'a str>;
 /// }
 /// struct MutexMsg<'a>(Mutex<&'a str>);
 /// impl SendMessage for MutexMsg<'_> {
@@ -163,8 +163,8 @@ fn _covariant_slot() {}
 
 /// `DowncastSlot<'s, 'b>` must not be contravariant in `'b`: lengthening `'b`
 /// would let `downcast_into` fill a short-lived slot with a contravariant
-/// `Target<'static>` (e.g. `fn(&'static str)`), which the caller would receive
-/// as `Target<'b>` and could call with a non-`'static` borrow.  Compare
+/// `View<'static>` (e.g. `fn(&'static str)`), which the caller would receive
+/// as `View<'b>` and could call with a non-`'static` borrow.  Compare
 /// `same_lifetime` in the baseline.
 ///
 /// ```compile_fail

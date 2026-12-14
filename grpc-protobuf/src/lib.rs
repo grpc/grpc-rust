@@ -38,9 +38,9 @@ use std::marker::PhantomData;
 use bytes::Buf;
 use bytes::Bytes;
 use grpc::core::DowncastSlot;
-use grpc::core::MessageType;
 use grpc::core::RecvMessage;
 use grpc::core::SendMessage;
+use grpc::core::ViewKind;
 use protobuf::AsMut;
 use protobuf::AsView;
 use protobuf::ClearAndParse;
@@ -79,7 +79,7 @@ where
     }
 }
 
-/// A marker [`MessageType`] for downcasting a [`SendMessage`] containing a
+/// A marker [`ViewKind`] for downcasting a [`SendMessage`] containing a
 /// protobuf message of type `M` to a view of that message, `M::View<'_>`.
 ///
 /// This type is only used as a type parameter; it is never constructed.
@@ -97,15 +97,16 @@ where
 /// // E.g. in a client interceptor's `SendStream::send`, given
 /// // `msg: &dyn SendMessage`:
 /// # let msg: &dyn SendMessage = &send_msg;
-/// if let Some(view) = msg.downcast_ref::<ProtoView<Any>>() {
+/// # assert!(msg.downcast::<ProtoView<Any>>().is_some());
+/// if let Some(view) = msg.downcast::<ProtoView<Any>>() {
 ///     assert_eq!(view.type_url().to_string(), "example.com/Foo");
 /// }
 /// ```
 #[derive(Debug)]
 pub struct ProtoView<M>(PhantomData<M>);
 
-impl<M: Proxied> MessageType for ProtoView<M> {
-    type Target<'a> = M::View<'a>;
+impl<M: Proxied> ViewKind for ProtoView<M> {
+    type View<'a> = M::View<'a>;
 }
 
 /// Implements [`RecvMessage`] for protobuf message mutable views.
@@ -144,7 +145,7 @@ where
     }
 }
 
-/// A marker [`MessageType`] for downcasting a [`RecvMessage`] containing a
+/// A marker [`ViewKind`] for downcasting a [`RecvMessage`] containing a
 /// protobuf message of type `M` to a mutable view of that message,
 /// `M::Mut<'_>`.
 ///
@@ -162,7 +163,7 @@ where
 /// // E.g. in a client interceptor's `RecvStream::recv`, after a message is
 /// // received into `msg: &mut dyn RecvMessage`:
 /// # let msg: &mut dyn RecvMessage = &mut recv_msg;
-/// if let Some(mut view) = msg.downcast_mut::<ProtoMut<Any>>() {
+/// if let Some(mut view) = msg.downcast::<ProtoMut<Any>>() {
 ///     view.set_type_url("example.com/Modified");
 /// }
 /// # assert_eq!(any.type_url().to_string(), "example.com/Modified");
@@ -170,8 +171,8 @@ where
 #[derive(Debug)]
 pub struct ProtoMut<M>(PhantomData<M>);
 
-impl<M: MutProxied> MessageType for ProtoMut<M> {
-    type Target<'a> = M::Mut<'a>;
+impl<M: MutProxied> ViewKind for ProtoMut<M> {
+    type View<'a> = M::Mut<'a>;
 }
 
 mod private {
@@ -255,7 +256,7 @@ mod downcast_tests {
         let send_msg = ProtoSendMessage::from_view(&any);
         let msg: &dyn SendMessage = &send_msg;
 
-        let view = msg.downcast_ref::<ProtoView<Any>>().unwrap();
+        let view = msg.downcast::<ProtoView<Any>>().unwrap();
         assert_eq!(view.type_url().to_string(), "example.com/Foo");
         assert_eq!(view.value(), b"payload");
     }
@@ -266,9 +267,9 @@ mod downcast_tests {
         let send_msg = ProtoSendMessage::from_view(&any);
         let msg: &dyn SendMessage = &send_msg;
 
-        assert!(msg.downcast_ref::<ProtoView<Duration>>().is_none());
+        assert!(msg.downcast::<ProtoView<Duration>>().is_none());
         // A mutable view of the right message type is a different marker.
-        assert!(msg.downcast_ref::<ProtoMut<Any>>().is_none());
+        assert!(msg.downcast::<ProtoMut<Any>>().is_none());
     }
 
     #[test]
@@ -286,7 +287,7 @@ mod downcast_tests {
             ))
             .unwrap();
 
-            let mut view = msg.downcast_mut::<ProtoMut<Any>>().unwrap();
+            let mut view = msg.downcast::<ProtoMut<Any>>().unwrap();
             assert_eq!(view.type_url().to_string(), "decoded");
             view.set_type_url("modified");
         }
@@ -299,7 +300,7 @@ mod downcast_tests {
         let mut recv_msg = ProtoRecvMessage::from_mut(&mut any);
         let msg: &mut dyn RecvMessage = &mut recv_msg;
 
-        assert!(msg.downcast_mut::<ProtoMut<Duration>>().is_none());
-        assert!(msg.downcast_mut::<ProtoView<Any>>().is_none());
+        assert!(msg.downcast::<ProtoMut<Duration>>().is_none());
+        assert!(msg.downcast::<ProtoView<Any>>().is_none());
     }
 }

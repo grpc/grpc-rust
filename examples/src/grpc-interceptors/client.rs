@@ -100,7 +100,7 @@ impl<S: SendStream> SendStream for TaggingSendStream<S> {
         // Outgoing messages are borrowed immutably, so to change one we copy
         // it (preserving all of its fields), modify the copy, and send that
         // instead.
-        if let Some(request) = msg.downcast_ref::<ProtoView<HelloRequest>>() {
+        if let Some(request) = msg.downcast::<ProtoView<HelloRequest>>() {
             let mut modified = request.to_owned();
             modified.set_name(format!("{} [client-req]", request.name()));
             return self
@@ -123,7 +123,7 @@ impl<R: RecvStream> RecvStream for TaggingRecvStream<R> {
         if let ResponseStreamItem::Message = item {
             // `msg` now contains the decoded response.  Received messages are
             // decoded in place, so we can edit them via a mutable view.
-            if let Some(mut reply) = msg.downcast_mut::<ProtoMut<HelloReply>>() {
+            if let Some(mut reply) = msg.downcast::<ProtoMut<HelloReply>>() {
                 let message = format!("{} [client-resp]", reply.message());
                 reply.set_message(message);
             }

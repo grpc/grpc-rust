@@ -59,7 +59,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 h2 = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "test-util", "time"] }
 async-stream = { workspace = true }
 criterion = { workspace = true, default-features = true }
 http-body-util = { workspace = true }

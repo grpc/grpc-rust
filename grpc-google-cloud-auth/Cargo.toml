@@ -13,11 +13,11 @@ allowed_external_types = ["grpc::*"]
 [features]
 
 [dependencies]
-google-cloud-auth = { version = "1.9", default-features = false }
-grpc = { version = "0.10.0", path = "../grpc", default-features = false }
-trait-variant = { version = "0.1", default-features = false }
+google-cloud-auth = { workspace = true }
+grpc = { workspace = true }
+trait-variant = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

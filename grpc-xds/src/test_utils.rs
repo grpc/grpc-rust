@@ -76,7 +76,8 @@ impl TestControlPlane {
     ///
     /// * the Listener `listener`, which fetches the RouteConfiguration
     ///   `route_config` via RDS;
-    /// * the EDS clusters `clusters`, each with one endpoint.
+    /// * for each name in `clusters`, a CDS Cluster (configured for EDS) and an
+    ///   EDS ClusterLoadAssignment with one endpoint.
     ///
     /// It serves no RouteConfiguration until [`Self::set_route_clusters`] or
     /// [`Self::set_route_domain`] is called.

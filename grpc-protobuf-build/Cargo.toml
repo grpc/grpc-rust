@@ -16,11 +16,11 @@ edition = "2024"
 allowed_external_types = ["protobuf_codegen::Dependency"]
 
 [dependencies]
-prettyplease = "0.2.35"
-protobuf-codegen = { version = "4.36.2-release" }
-syn = "2.0.104"
-which = "8.0"
-protoc-gen-grpc-rust = { version = "0.10.0", path = "../protoc-gen-grpc-rust", optional = true }
+prettyplease = { workspace = true }
+protobuf-codegen = { workspace = true }
+syn = { workspace = true, features = ["full", "parsing"] }
+which = { workspace = true, default-features = true }
+protoc-gen-grpc-rust = { workspace = true, optional = true }
 
 [features]
 default = ["build-plugin"]

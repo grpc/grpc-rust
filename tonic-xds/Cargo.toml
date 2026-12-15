@@ -21,57 +21,57 @@ exclude = ["proto/test/*"]
 
 [dependencies]
 tonic = "0.14.6"
-http = "1"
-http-body = "1"
-hyper-util = { version = "0.1.11", features = ["client-legacy", "tokio"] }
-pin-project-lite = "0.2"
-tower = { version = "0.5", default-features = false, features = ["discover", "retry"] }
-arc-swap = "1"
-dashmap = "6.1"
-thiserror = "2.0.17"
-url = "2.5.8"
-futures-core = "0.3.31"
-futures-util = "0.3"
-bytes = "1"
-xds-client = { version = "0.1.0-alpha.6", path = "../xds-client" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-envoy-types = "0.7"
-prost = "0.14"
-regex = "1"
-tokio = { version = "1", features = ["sync", "time"] }
+http = { workspace = true, default-features = true }
+http-body = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+pin-project-lite = { workspace = true }
+tower = { workspace = true, features = ["discover", "retry"] }
+arc-swap = { workspace = true }
+dashmap = { workspace = true }
+thiserror = { workspace = true, default-features = true }
+url = { workspace = true, default-features = true }
+futures-core = { workspace = true, default-features = true }
+futures-util = { workspace = true, default-features = true }
+bytes = { workspace = true, default-features = true }
+xds-client = { workspace = true, default-features = true }
+serde = { workspace = true, default-features = true, features = ["derive"] }
+serde_json = { workspace = true, default-features = true }
+envoy-types = { workspace = true }
+prost = { workspace = true, default-features = true }
+regex = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 # Used for weighted cluster selection and fractional route matching — does not need
 # cryptographic security, only statistical uniformity for traffic distribution.
-fastrand = "2"
+fastrand = { workspace = true, default-features = true }
 # gRFC A42 ring-hash: XXH64 (seed 0) for the request hash and ring construction.
-xxhash-rust = { version = "0.8", features = ["xxh64"] }
-indexmap = "2"
-tracing = "0.1"
-tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = "0.7"
-backoff = "0.4"
-shared_http_body = "0.1"
+xxhash-rust = { workspace = true, features = ["xxh64"] }
+indexmap = { workspace = true, default-features = true }
+tracing = { workspace = true, default-features = true }
+tokio-stream = { workspace = true, default-features = true, features = ["sync"] }
+tokio-util = { workspace = true }
+backoff = { workspace = true }
+shared_http_body = { workspace = true }
 tonic-prost = { version = "0.14.6", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
-rustls-pemfile = { version = "2", optional = true }
-x509-parser = { version = "0.17", optional = true }
-opentelemetry = { version = "0.32", optional = true, default-features = false, features = ["metrics"] }
-xds-client-opentelemetry = { version = "0.1.0-alpha.6", path = "../xds-client-opentelemetry", optional = true }
+rustls = { workspace = true, features = ["std", "tls12"], optional = true }
+rustls-pemfile = { workspace = true, default-features = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+opentelemetry = { workspace = true, features = ["metrics"], optional = true }
+xds-client-opentelemetry = { workspace = true, optional = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-xds-client = { version = "0.1.0-alpha.6", path = "../xds-client", features = ["test-util"] }
-xds-test-util = { path = "../xds-test-util", features = ["tls-ring"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "test-util"] }
+xds-client = { workspace = true, default-features = true, features = ["test-util"] }
+xds-test-util = { workspace = true, features = ["tls-ring"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
 tonic = { version = "0.14.6", features = [ "server", "channel", "tls-ring" ] }
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
-async-stream = "0.3"
-tempfile = "3.27.0"
-rcgen = "0.14"
-google-cloud-auth = { version = "1.9", default-features = false }
+async-stream = { workspace = true }
+tempfile = { workspace = true, default-features = true }
+rcgen = { workspace = true, default-features = true }
+google-cloud-auth = { workspace = true }
 
 [features]
 testutil = ["dep:tonic-prost"]

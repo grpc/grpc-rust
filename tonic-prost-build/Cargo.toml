@@ -1,6 +1,6 @@
 [package]
 name = "tonic-prost-build"
-version = "0.14.9"
+version = "0.14.10"
 authors = ["gRPC authors"]
 edition = "2024"
 license = "MIT"
@@ -17,17 +17,17 @@ transport = ["tonic-build/transport"]
 cleanup-markdown = ["prost-build/cleanup-markdown"]
 
 [dependencies]
-tonic-build = { version = "0.14.9", path = "../tonic-build", default-features = false }
-prost-build = { version = "0.14" }
-prost-types = { version = "0.14" }
-prettyplease = { version = "0.2" }
-proc-macro2 = "1.0"
-quote = "1.0"
-syn = "2.0"
-tempfile = "3.0"
+tonic-build = { workspace = true }
+prost-build = { workspace = true, default-features = true }
+prost-types = { workspace = true, default-features = true }
+prettyplease = { workspace = true }
+proc-macro2 = { workspace = true, default-features = true }
+quote = { workspace = true, default-features = true }
+syn = { workspace = true, default-features = true }
+tempfile = { workspace = true, default-features = true }
 
 [dev-dependencies]
-tonic = { version = "0.14.9", path = "../tonic", default-features = false }
+tonic = { workspace = true }
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [

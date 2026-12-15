@@ -409,13 +409,15 @@ where
             .await?
             .ok_or_else(|| Status::internal("Missing request message."))?;
 
-        let mut req = Request::from_http_parts(parts, message);
-
-        if let Some(trailers) = stream.trailers().await? {
-            req.metadata_mut().merge(trailers);
+        // Single-message requests (unary and server-streaming) end with EOS
+        // without gRPC request trailers. Poll once more to reject extra
+        // messages and detect truncated trailing bytes, without reading or
+        // merging any HTTP trailer frames into request metadata.
+        if stream.try_next().await?.is_some() {
+            return Err(Status::internal("More than one request message."));
         }
 
-        Ok(req)
+        Ok(Request::from_http_parts(parts, message))
     }
 
     fn map_request_streaming<B>(
@@ -518,4 +520,149 @@ fn compression_override_from_response<B, E>(
                 .copied()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grpc;
+    use crate::Code;
+    use crate::Status;
+    use crate::codec::Codec;
+    use crate::codec::DecodeBuf;
+    use crate::codec::Decoder;
+    use crate::codec::EncodeBuf;
+    use crate::codec::Encoder;
+    use bytes::Buf;
+    use bytes::BufMut;
+    use bytes::Bytes;
+    use bytes::BytesMut;
+    use http::HeaderMap;
+    use http::HeaderValue;
+    use http::Request as HttpRequest;
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+    use std::vec::IntoIter;
+    use tokio_stream::Iter;
+    use tokio_stream::iter;
+
+    type TestBody = StreamBody<Iter<IntoIter<Result<Frame<Bytes>, Status>>>>;
+
+    struct BytesCodec;
+
+    impl Codec for BytesCodec {
+        type Encode = Bytes;
+        type Decode = Bytes;
+        type Encoder = Self;
+        type Decoder = Self;
+
+        fn encoder(&mut self) -> Self::Encoder {
+            Self
+        }
+
+        fn decoder(&mut self) -> Self::Decoder {
+            Self
+        }
+    }
+
+    impl Encoder for BytesCodec {
+        type Item = Bytes;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            dst.put(item);
+            Ok(())
+        }
+    }
+
+    impl Decoder for BytesCodec {
+        type Item = Bytes;
+        type Error = Status;
+
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+            Ok(Some(src.copy_to_bytes(src.remaining())))
+        }
+    }
+
+    fn framed_message(payload: &[u8]) -> Bytes {
+        let mut buf = BytesMut::with_capacity(5 + payload.len());
+        buf.put_u8(0);
+        buf.put_u32(payload.len() as u32);
+        buf.put_slice(payload);
+        buf.freeze()
+    }
+
+    fn request_with_frames(
+        headers: HeaderMap,
+        frames: impl IntoIterator<Item = Frame<Bytes>>,
+    ) -> HttpRequest<TestBody> {
+        let frames: Vec<_> = frames.into_iter().map(Ok).collect();
+        let mut request = HttpRequest::new(StreamBody::new(iter(frames)));
+        *request.headers_mut() = headers;
+        request
+    }
+
+    #[tokio::test]
+    async fn map_request_unary_ignores_request_trailers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-custom-header", HeaderValue::from_static("initial"));
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-custom-header", HeaderValue::from_static("trailing"));
+        trailers.insert("x-trailing-only", HeaderValue::from_static("value"));
+
+        let req = request_with_frames(
+            headers,
+            [
+                Frame::data(framed_message(b"hello")),
+                Frame::trailers(trailers),
+            ],
+        );
+
+        let mut grpc = Grpc::new(BytesCodec);
+        let received = grpc.map_request_unary(req).await.unwrap();
+
+        let values: Vec<_> = received
+            .metadata()
+            .get_all("x-custom-header")
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], "initial");
+        assert!(received.metadata().get("x-trailing-only").is_none());
+        assert_eq!(received.into_inner(), Bytes::from_static(b"hello"));
+    }
+
+    #[tokio::test]
+    async fn map_request_unary_rejects_multiple_messages() {
+        let req = request_with_frames(
+            HeaderMap::new(),
+            [
+                Frame::data(framed_message(b"first")),
+                Frame::data(framed_message(b"second")),
+            ],
+        );
+
+        let mut grpc = Grpc::new(BytesCodec);
+        let status = grpc.map_request_unary(req).await.unwrap_err();
+
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), "More than one request message.");
+    }
+
+    #[tokio::test]
+    async fn map_request_unary_rejects_truncated_trailing_bytes() {
+        let req = request_with_frames(
+            HeaderMap::new(),
+            [
+                Frame::data(framed_message(b"first")),
+                Frame::data(Bytes::from_static(&[0, 0, 0])),
+            ],
+        );
+
+        let mut grpc = Grpc::new(BytesCodec);
+        let status = grpc.map_request_unary(req).await.unwrap_err();
+
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), "Unexpected EOF decoding stream.");
+    }
 }

@@ -22,14 +22,12 @@
  *
  */
 
-use crate::attributes::Attributes;
-use crate::byte_str::ByteStr;
 use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::Target;
-use crate::client::name_resolution::UNIX_NETWORK_TYPE;
 use crate::client::name_resolution::registry::ResolverRegistry;
+use crate::core::UnixAddress;
 
 pub(super) fn reg(registry: &ResolverRegistry) {
     registry.add_builder(Box::new(Builder {}));
@@ -76,12 +74,9 @@ fn parse_target(target: &Target) -> Result<EndpointAddress, String> {
     if !host_port.is_empty() {
         return Err(format!("invalid (non-empty) authority: {host_port}"));
     }
-    let addr_string = target.path().to_owned();
-    Ok(EndpointAddress {
-        network_type: UNIX_NETWORK_TYPE,
-        address: ByteStr::from(addr_string),
-        attributes: Attributes::new(),
-    })
+    Ok(EndpointAddress::new(UnixAddress::from_pathname(
+        target.path(),
+    )))
 }
 
 #[cfg(test)]
@@ -114,11 +109,7 @@ mod tests {
 
         let update = update_rx.recv().await.unwrap();
         let want_endpoint = Endpoint {
-            addresses: vec![EndpointAddress {
-                network_type: UNIX_NETWORK_TYPE,
-                address: ByteStr::from(want_addr.to_owned()),
-                ..Default::default()
-            }],
+            addresses: vec![EndpointAddress::new(UnixAddress::from_pathname(want_addr))],
             ..Default::default()
         };
 

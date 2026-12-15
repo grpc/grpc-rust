@@ -32,17 +32,16 @@
 //! # Key Concepts
 //!
 //! - **[`Server`]:** The main entry point for server-side gRPC operations.
-//! - **[`Listener`]:** A bound gRPC transport listener that accepts incoming
+//! - **[`Listener`]:** A gRPC transport listener that accepts incoming
 //!   connections for a [`Server`] to serve, e.g. [`Http2Listener`].
 //! - **[`Handle`]:** A trait implemented by services to handle incoming RPCs.
 //!
 //! # Listeners and Runtimes
 //!
-//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections) and is
-//! bound as soon as it is created, so its [`local_addr`](Listener::local_addr)
-//! is available before serving. Some listeners, like [`Http2Listener`], are
-//! built on top of a socket that the application binds and configures (e.g. a
-//! [`std::net::TcpListener`]); others need no socket at all.
+//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections). Some
+//! listeners, like [`Http2Listener`], wrap a socket that the application has
+//! already bound and configured (e.g. a [`std::net::TcpListener`]); others
+//! need no socket at all.
 //!
 //! Each listener is created with a [`GrpcRuntime`], which it uses to accept
 //! and drive its connections. A [`Server`] has no runtime of its own, so a
@@ -140,10 +139,10 @@ mod sealed {
     impl Sealed for crate::server::transport::hyper::Http2Listener {}
 }
 
-/// A bound gRPC transport listener that yields incoming connections.
+/// A gRPC transport listener that yields incoming connections.
 ///
-/// A listener is bound when it is created, and carries the [`GrpcRuntime`]
-/// used to drive the connections it accepts.
+/// A listener carries the [`GrpcRuntime`] used to drive the connections it
+/// accepts.
 ///
 /// # Shutdown and drop semantics
 ///

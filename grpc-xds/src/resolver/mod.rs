@@ -408,27 +408,6 @@ impl Drop for ClusterRef {
     }
 }
 
-#[cfg(test)]
-impl ClusterRef {
-    /// Returns a ref to cluster `name` that no resolver tracks. Its
-    /// subscription is to a dependency manager that watches nothing.
-    fn untracked(name: &str) -> Arc<Self> {
-        /// A work scheduler that ignores requests.
-        struct NopWorkScheduler;
-
-        impl WorkScheduler for NopWorkScheduler {
-            fn schedule_work(&self) {}
-        }
-
-        // The subscription outlives the dependency manager, which is safe.
-        let subscriber = XdsDependencyManager::detached().subscriber();
-        Arc::new(Self {
-            _subscription: subscriber.subscribe_to_cluster(name),
-            work_scheduler: Arc::new(NopWorkScheduler),
-        })
-    }
-}
-
 /// Returns the name of the cluster manager child that the RPC with
 /// `call_options` was routed to, or `None` if the config selector didn't
 /// route it.
@@ -475,6 +454,26 @@ mod tests {
     use crate::test_utils::TIMEOUT;
     use crate::test_utils::TestControlPlane;
     use crate::test_utils::eventually;
+
+    impl ClusterRef {
+        /// Returns a ref to cluster `name` that no resolver tracks. Its
+        /// subscription is to a dependency manager that watches nothing.
+        pub(super) fn untracked(name: &str) -> Arc<Self> {
+            /// A work scheduler that ignores requests.
+            struct NopWorkScheduler;
+
+            impl WorkScheduler for NopWorkScheduler {
+                fn schedule_work(&self) {}
+            }
+
+            // The subscription outlives the dependency manager, which is safe.
+            let subscriber = XdsDependencyManager::detached().subscriber();
+            Arc::new(Self {
+                _subscription: subscriber.subscribe_to_cluster(name),
+                work_scheduler: Arc::new(NopWorkScheduler),
+            })
+        }
+    }
 
     /// Name of the Listener of the channels in these tests.
     const LISTENER: &str = "listener";

@@ -1,0 +1,72 @@
+name: Latest dependencies
+
+# Runs our tests against the latest semver-compatible versions of all our
+# dependencies, instead of the minimal versions used by CI.  This gives early
+# warning of upstream changes that break us.  It runs nightly rather than on
+# every PR, so that such breakages don't block unrelated changes or add extra
+# work to pre-commits.
+#
+# When a scheduled run on the default branch fails, an issue is opened if one
+# does not already exist.  When a later run passes, the issue is closed.
+
+on:
+  schedule:
+    - cron: '0 8 * * *'  # 08:00 UTC daily
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    # Don't run the schedule in forks.
+    if: github.event_name != 'schedule' || github.repository_owner == 'grpc'
+    uses: ./.github/workflows/ci-jobs.yml
+    with:
+      latest-deps: true
+
+  report:
+    needs: ci
+    # Only report the results of runs on the default branch of the main repo.
+    if: >-
+      !cancelled()
+      && github.repository_owner == 'grpc'
+      && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+    - name: Open, update, or close the tracking issue
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RESULT: ${{ needs.ci.result }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        TITLE: Tests with the latest dependency versions are failing
+      run: |
+        set -euo pipefail
+        # Find the open issue previously filed by this workflow, if any.
+        issue=$(
+          gh issue list --state open --author app/github-actions \
+            --search "in:title \"$TITLE\"" --json number,title |
+          jq -r --arg title "$TITLE" \
+            'map(select(.title == $title)) | .[0].number // empty'
+        )
+        if [ "$RESULT" = failure ]; then
+          if [ -z "$issue" ]; then
+            gh issue create --title "$TITLE" --body "$(cat <<EOF
+        The nightly run of the [Latest dependencies](https://github.com/$GH_REPO/actions/workflows/latest-deps.yml) workflow, which tests against the latest semver-compatible versions of all dependencies, failed: $RUN_URL
+
+        This usually means a new release of a dependency broke us.  The fix may be to adapt our code, to raise or cap a version requirement, or to report the problem upstream.
+
+        This issue will be closed automatically when the workflow passes again.
+        EOF
+            )"
+          fi
+        elif [ "$RESULT" = success ] && [ -n "$issue" ]; then
+          gh issue close "$issue" --comment "Passing again: $RUN_URL"
+        fi

@@ -40,7 +40,6 @@ use crate::client::name_resolution::dns::ParseResult;
 use crate::client::name_resolution::dns::get_min_resolution_interval;
 use crate::client::name_resolution::dns::get_resolving_timeout;
 use crate::client::name_resolution::dns::parse_endpoint_and_authority;
-use crate::client::name_resolution::dns::reg;
 use crate::client::name_resolution::global_registry;
 use crate::client::name_resolution::test_utils::TestChannelController;
 use crate::client::name_resolution::test_utils::TestWorkScheduler;
@@ -175,7 +174,6 @@ pub(crate) fn target_parsing() {
 
 #[tokio::test]
 pub(crate) async fn dns_basic() {
-    reg();
     let builder = global_registry().get("dns").unwrap();
     let target = &"dns:///localhost:1234".parse().unwrap();
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
@@ -197,7 +195,6 @@ pub(crate) async fn dns_basic() {
 
 #[tokio::test]
 pub(crate) async fn invalid_target() {
-    reg();
     let builder = global_registry().get("dns").unwrap();
     let target = &"dns:///:1234".parse().unwrap();
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
@@ -275,25 +272,24 @@ impl Runtime for FakeRuntime {
         self.inner.tcp_stream(target, opts)
     }
 
-    fn tcp_listener(
+    fn tcp_listener_from_std(
         &self,
-        addr: std::net::SocketAddr,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn rt::EndpointListener>, String>> + Send>> {
-        self.inner.tcp_listener(addr)
+        listener: std::net::TcpListener,
+    ) -> Result<Box<dyn rt::EndpointListener>, String> {
+        self.inner.tcp_listener_from_std(listener)
     }
 
-    fn unix_listener(
+    #[cfg(unix)]
+    fn unix_listener_from_std(
         &self,
-        path: std::path::PathBuf,
-        opts: rt::UnixSocketOptions,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn rt::EndpointListener>, String>> + Send>> {
-        self.inner.unix_listener(path, opts)
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Box<dyn rt::EndpointListener>, String> {
+        self.inner.unix_listener_from_std(listener)
     }
 }
 
 #[tokio::test]
 pub(crate) async fn dns_lookup_error() {
-    reg();
     let builder = global_registry().get("dns").unwrap();
     let target = &"dns:///grpc.io:1234".parse().unwrap();
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();

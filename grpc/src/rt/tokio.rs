@@ -33,6 +33,7 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -55,6 +56,7 @@ use crate::rt::Sleep;
 use crate::rt::StreamEndpoint;
 use crate::rt::TaskHandle;
 use crate::rt::TcpOptions;
+#[cfg(unix)]
 use crate::rt::UnixSocketOptions;
 use crate::server::ListenerAddress;
 use crate::server::TcpAddress;
@@ -146,40 +148,35 @@ impl Runtime for TokioRuntime {
         Box::pin(unix::connect(path))
     }
 
-    fn tcp_listener(
+    fn tcp_listener_from_std(
         &self,
-        addr: SocketAddr,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        Box::pin(async move {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(|e| e.to_string())?;
-            let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
-            Ok(Box::new(TokioTcpListener {
-                listener,
-                local_addr,
-            }) as Box<dyn EndpointListener>)
-        })
+        listener: std::net::TcpListener,
+    ) -> Result<Box<dyn EndpointListener>, String> {
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
+        Ok(Box::new(TokioTcpListener {
+            listener,
+            local_addr,
+        }))
     }
 
     #[cfg(unix)]
-    fn unix_listener(
+    fn unix_listener_from_std(
         &self,
-        path: PathBuf,
-        _opts: UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        Box::pin(async move { unix::bind(path) })
-    }
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Box<dyn EndpointListener>, String> {
+        use crate::private::UnstableToken;
+        use crate::server::UnixListenerAddress;
 
-    #[cfg(not(unix))]
-    fn unix_listener(
-        &self,
-        _path: PathBuf,
-        _opts: UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        Box::pin(
-            async move { Err("Unix listeners are not supported on this platform".to_string()) },
-        )
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let local_addr = UnixListenerAddress::new(unix::address_string(&local_addr), UnstableToken);
+        Ok(Box::new(unix::TokioUnixListener {
+            listener,
+            local_addr,
+        }))
     }
 }
 

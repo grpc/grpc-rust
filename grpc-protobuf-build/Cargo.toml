@@ -18,7 +18,7 @@ allowed_external_types = ["protobuf_codegen::Dependency"]
 [dependencies]
 prettyplease = { workspace = true }
 protobuf-codegen = { workspace = true }
-syn = { workspace = true, default-features = true }
+syn = { workspace = true, features = ["full", "parsing"] }
 which = { workspace = true, default-features = true }
 protoc-gen-grpc-rust = { workspace = true, optional = true }
 

@@ -1,6 +1,6 @@
 [package]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 authors = ["gRPC authors"]
 edition = "2024"
 license = "MIT"

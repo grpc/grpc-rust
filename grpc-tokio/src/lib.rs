@@ -51,12 +51,12 @@
 //! To use a specific Tokio runtime instead of the current one, use
 //! [`runtime_with_handle()`].
 //!
-//! A channel or server is bound to the Tokio runtime it was created with: all
-//! of its background tasks, timers, and I/O run on that runtime, regardless of
-//! which thread or executor calls into it. That runtime must have the IO and
-//! time drivers enabled, and must outlive the channel or server. Using a
-//! channel or server after its Tokio runtime has shut down is a programming
-//! error: it may panic, cause RPCs to fail, or cause them to hang.
+//! A channel or server listener is bound to the Tokio runtime it was created
+//! with: all of its background tasks, timers, and I/O run on that runtime,
+//! regardless of which thread or executor calls into it. That runtime must have
+//! the IO and time drivers enabled, and must outlive the channel or listener.
+//! Using a channel or listener after its Tokio runtime has shut down is a
+//! programming error: it may panic, cause RPCs to fail, or cause them to hang.
 //!
 //! # Feature Flags
 //!
@@ -90,7 +90,7 @@ use runtime::TokioRuntime;
 /// Panics if called outside the context of a Tokio runtime. Use
 /// [`runtime_with_handle`] to choose the runtime explicitly.
 ///
-/// Using the returned runtime (or any channel or server created with it) after
+/// Using the returned runtime (or any channel or listener created with it) after
 /// the Tokio runtime has shut down may also panic, cause RPCs to fail, or cause
 /// them to hang.
 pub fn runtime() -> GrpcRuntime {
@@ -105,7 +105,7 @@ pub fn runtime() -> GrpcRuntime {
 ///
 /// # Panics
 ///
-/// Using the returned runtime (or any channel or server created with it) after
+/// Using the returned runtime (or any channel or listener created with it) after
 /// that Tokio runtime has shut down may panic, cause RPCs to fail, or cause
 /// them to hang.
 pub fn runtime_with_handle(handle: Handle) -> GrpcRuntime {

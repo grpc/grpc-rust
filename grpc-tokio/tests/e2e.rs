@@ -54,7 +54,7 @@ use grpc::rt::GrpcRuntime;
 use grpc::server::CallOptions as ServerCallOptions;
 use grpc::server::DynHandle;
 use grpc::server::Handle;
-use grpc::server::Http2Config;
+use grpc::server::Http2Listener;
 use grpc::server::Listener as _;
 use grpc::server::RecvStream as ServerRecvStream;
 use grpc::server::RequestHeaders as ServerRequestHeaders;
@@ -159,15 +159,11 @@ impl Service for EchoService {
 /// Binds a server running [`EchoService`] to a localhost port using `rt`.
 /// Returns the port and a future that serves until it fails or is dropped.
 async fn bind_server(rt: GrpcRuntime) -> (u16, impl Future<Output = ()> + Send) {
-    let server = Server::builder(rt.clone()).add_service(EchoService).build();
-    let listener = Server::tcp_listener(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::new(LocalServerCredentials::new()),
-        Http2Config::default(),
-        rt,
-    )
-    .await
-    .unwrap();
+    let server = Server::builder().add_service(EchoService).build();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = Http2Listener::tcp(socket, Arc::new(LocalServerCredentials::new()), rt)
+        .unwrap()
+        .build();
     let port = (listener.local_addr() as &dyn Any)
         .downcast_ref::<TcpAddress>()
         .expect("expected a TcpAddress")

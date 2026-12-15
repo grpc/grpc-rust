@@ -37,7 +37,8 @@
 //!
 //! This crate is runtime-agnostic: all I/O, timers, and task spawning are
 //! performed through a pluggable runtime that must be provided when creating
-//! a channel or server. Tokio support is provided by the `grpc-tokio` crate.
+//! a channel or server listener. Tokio support is provided by the `grpc-tokio`
+//! crate.
 //!
 //! # Feature Flags
 //!

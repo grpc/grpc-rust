@@ -29,10 +29,10 @@ use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::Target;
 use crate::client::name_resolution::UNIX_NETWORK_TYPE;
-use crate::client::name_resolution::global_registry;
+use crate::client::name_resolution::registry::ResolverRegistry;
 
-pub(crate) fn reg() {
-    global_registry().add_builder(Box::new(Builder {}));
+pub(super) fn reg(registry: &ResolverRegistry) {
+    registry.add_builder(Box::new(Builder {}));
 }
 
 #[derive(Debug)]
@@ -89,13 +89,12 @@ mod tests {
     use super::*;
     use crate::client::name_resolution::Endpoint;
     use crate::client::name_resolution::ResolverOptions;
+    use crate::client::name_resolution::global_registry;
     use crate::client::name_resolution::test_utils::TestChannelController;
     use crate::client::name_resolution::test_utils::TestWorkScheduler;
     use crate::rt;
 
     async fn run_success(input: &str, want_addr: &str) {
-        reg();
-
         let target: Target = input.parse().unwrap();
         let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
         let opts = ResolverOptions {
@@ -147,8 +146,6 @@ mod tests {
 
     #[tokio::test]
     async fn unix_resolver_error_with_authority() {
-        reg();
-
         let target: Target = "unix://authority/path".parse().unwrap();
         let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
         let opts = ResolverOptions {

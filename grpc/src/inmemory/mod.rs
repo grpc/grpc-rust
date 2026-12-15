@@ -124,6 +124,7 @@ pub struct InMemoryListener {
 
 struct InMemoryListenerInner {
     id: String,
+    runtime: GrpcRuntime,
     addr: InMemoryListenerAddress,
     r: TokioMutex<mpsc::Receiver<InMemoryServerCall>>,
     close_notify: Arc<Notify>,
@@ -137,14 +138,9 @@ impl Drop for InMemoryListenerInner {
     }
 }
 
-impl Default for InMemoryListener {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl InMemoryListener {
-    pub fn new() -> Self {
+    /// Creates a new in-memory listener whose RPCs are driven by `runtime`.
+    pub fn new(runtime: GrpcRuntime) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
         let (s, r) = mpsc::channel(1);
         let mut listeners = LISTENERS.lock().unwrap();
@@ -153,6 +149,7 @@ impl InMemoryListener {
             inner: Arc::new(InMemoryListenerInner {
                 addr: InMemoryListenerAddress { id: id.clone() },
                 id,
+                runtime,
                 r: TokioMutex::new(r),
                 close_notify: Arc::new(Notify::new()),
                 drop_notify: Arc::new(Notify::new()),
@@ -198,6 +195,10 @@ impl Listener for InMemoryListener {
         }
     }
 
+    fn runtime(&self, _token: crate::private::SealedToken) -> &GrpcRuntime {
+        &self.inner.runtime
+    }
+
     fn local_addr(&self) -> &dyn crate::server::ListenerAddress {
         &self.inner.addr
     }
@@ -228,7 +229,6 @@ impl ServerTransport for InMemoryServerCall {
     fn serve(
         self,
         handler: Arc<dyn DynHandle>,
-        _runtime: GrpcRuntime,
         _token: crate::private::SealedToken,
     ) -> InMemoryServingConnection {
         let mut send = InMemoryServerSendStream { tx: self.resp_tx };
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn in_memory_listener_local_addr() {
         use crate::server::Listener;
-        let listener = InMemoryListener::new();
+        let listener = InMemoryListener::new(test_runtime());
         let addr = listener.local_addr();
         assert_eq!(addr.network(), "inmemory");
         let debug = format!("{addr:?}");
@@ -593,8 +593,8 @@ mod tests {
 
     #[test]
     fn in_memory_listener_id_is_unique() {
-        let a = InMemoryListener::new();
-        let b = InMemoryListener::new();
+        let a = InMemoryListener::new(test_runtime());
+        let b = InMemoryListener::new(test_runtime());
         assert_ne!(a.id(), b.id());
     }
 
@@ -646,7 +646,6 @@ mod tests {
 
         let mut serving_conn = transport.serve(
             Arc::new(HangingHandler(hs, hf)),
-            crate::rt::test_runtime(),
             crate::private::SealedToken,
         );
 

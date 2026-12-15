@@ -22,7 +22,6 @@
  *
  */
 
-use crate::rt::GrpcRuntime;
 use crate::server::Server;
 use crate::server::interceptor::Identity;
 use crate::server::interceptor::Intercept;
@@ -37,7 +36,6 @@ use crate::server::service::Service;
 /// finish with [`build()`](ServerBuilder::build).
 pub struct ServerBuilder<I = Identity> {
     router: RouterBuilder<I>,
-    runtime: GrpcRuntime,
 }
 
 // ---------------------------------------------------------------------------
@@ -45,12 +43,10 @@ pub struct ServerBuilder<I = Identity> {
 // ---------------------------------------------------------------------------
 
 impl ServerBuilder<Identity> {
-    /// Creates a new `ServerBuilder` with no interceptors that uses the given
-    /// runtime.
-    pub(crate) fn new(runtime: GrpcRuntime) -> Self {
+    /// Creates a new `ServerBuilder` with no interceptors.
+    pub(crate) fn new() -> Self {
         ServerBuilder {
             router: RouterBuilder::new(),
-            runtime,
         }
     }
 }
@@ -69,7 +65,6 @@ impl<I: Intercept + Clone + Send + Sync + 'static> ServerBuilder<I> {
     {
         ServerBuilder {
             router: self.router.chain_interceptor(next),
-            runtime: self.runtime,
         }
     }
 
@@ -81,7 +76,7 @@ impl<I: Intercept + Clone + Send + Sync + 'static> ServerBuilder<I> {
 
     /// Builds the [`Server`].
     pub fn build(self) -> Server {
-        Server::new(self.router.build(), self.runtime)
+        Server::new(self.router.build())
     }
 }
 
@@ -94,7 +89,6 @@ mod tests {
     use crate::core::RecvMessage;
     use crate::core::StreamEnded;
     use crate::core::StreamError;
-    use crate::rt::test_runtime;
     use crate::server::CallOptions;
     use crate::server::DynHandle;
     use crate::server::Handle;
@@ -186,7 +180,7 @@ mod tests {
     #[test]
     fn server_builder_builds_without_services() {
         // Should not panic — creates a server with empty router.
-        let _server = Server::builder(test_runtime()).build();
+        let _server = Server::builder().build();
     }
 
     #[tokio::test]
@@ -206,7 +200,7 @@ mod tests {
             order: order.clone(),
         };
 
-        let _server = Server::builder(test_runtime())
+        let _server = Server::builder()
             .interceptor(chain)
             .add_service(svc)
             .build();
@@ -230,7 +224,7 @@ mod tests {
         };
 
         // Test the new .interceptor() API.
-        let _server = Server::builder(test_runtime())
+        let _server = Server::builder()
             .interceptor(chain)
             .add_service(svc)
             .build();
@@ -258,15 +252,9 @@ mod tests {
             }
         }
 
-        let _server = Server::builder(test_runtime())
+        let _server = Server::builder()
             .add_service(SvcA)
             .add_service(SvcB)
             .build();
-    }
-
-    #[test]
-    fn server_builder_with_explicit_runtime() {
-        let rt = test_runtime();
-        let _server = Server::builder(rt).build();
     }
 }

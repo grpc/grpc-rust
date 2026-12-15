@@ -68,6 +68,7 @@ pub use channel::ChannelRecvStream;
 pub use channel::ChannelSendStream;
 
 mod deadline;
+mod idle;
 mod subchannel;
 
 pub mod interceptor;

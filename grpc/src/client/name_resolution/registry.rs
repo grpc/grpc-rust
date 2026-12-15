@@ -24,12 +24,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 
 use crate::client::name_resolution::ResolverBuilder;
 
-static GLOBAL_RESOLVER_REGISTRY: OnceLock<ResolverRegistry> = OnceLock::new();
+static GLOBAL_RESOLVER_REGISTRY: LazyLock<ResolverRegistry> = LazyLock::new(|| {
+    let registry = ResolverRegistry::new();
+    super::dns::reg(&registry);
+    #[cfg(unix)]
+    super::unix::reg(&registry);
+    #[cfg(target_os = "linux")]
+    super::unix_abstract::reg(&registry);
+    registry
+});
 
 /// A registry to store and retrieve name resolvers.  Resolvers are indexed by
 /// the URI scheme they are intended to handle.
@@ -91,5 +99,5 @@ impl ResolverRegistry {
 
 /// Global registry for resolver builders.
 pub fn global_registry() -> &'static ResolverRegistry {
-    GLOBAL_RESOLVER_REGISTRY.get_or_init(ResolverRegistry::new)
+    &GLOBAL_RESOLVER_REGISTRY
 }

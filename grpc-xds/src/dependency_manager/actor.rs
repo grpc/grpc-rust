@@ -35,7 +35,6 @@ use xds_client::ProcessingDone;
 use xds_client::Resource;
 use xds_client::ResourceEvent;
 use xds_client::ResourceWatcher;
-use xds_client::XdsClient;
 
 use super::DependencyManagerOptions;
 use super::XdsConfigError;
@@ -46,6 +45,7 @@ use super::state::WatchState;
 use super::subscriptions::SubscriptionWatch;
 use super::watches::ClusterGraphEvent;
 use super::watches::Watches;
+use crate::client_pool::SharedXdsClient;
 use crate::resource::ListenerResource;
 use crate::resource::RouteConfigResource;
 use crate::resource::RouteSource;
@@ -66,7 +66,7 @@ struct Watched<T: Resource> {
 }
 
 impl<T: Resource> Watched<T> {
-    fn start(client: &XdsClient, name: String) -> Self {
+    fn start(client: &SharedXdsClient, name: String) -> Self {
         Self {
             watcher: client.watch(name.clone()),
             name,
@@ -106,7 +106,7 @@ impl<T: Resource> Watched<T> {
 }
 
 struct Actor {
-    client: XdsClient,
+    client: SharedXdsClient,
     authority: String,
     node_id: Option<Arc<str>>,
     publisher: Publisher,
@@ -448,6 +448,7 @@ mod tests {
     use crate::dependency_manager::subscriptions;
     use crate::resource::ClusterDiscovery;
     use crate::resource::ClusterResource;
+    use crate::resource::DEFAULT_MAX_CONCURRENT_REQUESTS;
     use crate::resource::DomainMatcher;
     use crate::resource::EndpointsResource;
     use crate::resource::PathSpecifier;
@@ -549,7 +550,7 @@ mod tests {
     fn options() -> (DependencyManagerOptions, mpsc::Receiver<XdsConfigUpdate>) {
         let (tx, rx) = mpsc::channel();
         let options = DependencyManagerOptions {
-            xds_client: XdsClient::disconnected(),
+            xds_client: SharedXdsClient::disconnected(),
             listener_name: LISTENER.to_owned(),
             data_plane_authority: AUTHORITY.to_owned(),
             node_id: Some("node-1".into()),
@@ -635,6 +636,7 @@ mod tests {
         let cluster = ClusterResource {
             name: name.to_owned(),
             discovery,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
         };
         WatchEvent::ClusterGraph(ClusterGraphEvent::Cluster(
             name.to_owned(),
@@ -645,13 +647,20 @@ mod tests {
     /// An EDS cluster, whose EDS service is the cluster's name plus "-eds".
     fn cds_eds(name: &str) -> WatchEvent {
         let eds_service_name = format!("{name}-eds");
-        cds(name, ClusterDiscovery::Eds { eds_service_name })
+        cds(
+            name,
+            ClusterDiscovery::Eds {
+                raw_eds_service_name: eds_service_name.clone(),
+                eds_service_name,
+            },
+        )
     }
 
     fn eds(service: &str) -> WatchEvent {
         let endpoints = EndpointsResource {
             cluster_name: service.to_owned(),
             localities: Vec::new(),
+            drop_overloads: Vec::new(),
         };
         WatchEvent::ClusterGraph(ClusterGraphEvent::Endpoints(
             service.to_owned(),

@@ -59,21 +59,6 @@ fn endpoint(stream: UnixStream) -> Result<Box<dyn GrpcEndpoint>, String> {
     )))
 }
 
-/// Creates an endpoint for a stream returned by `accept`, which also returned
-/// `peer_addr`. If the local address can't be read, it is left empty.
-fn accepted_endpoint(stream: UnixStream, peer_addr: SocketAddr) -> Box<dyn GrpcEndpoint> {
-    let local_addr = stream
-        .local_addr()
-        .map(|addr| address_string(&addr))
-        .unwrap_or_default();
-    Box::new(StreamEndpoint::new(
-        stream,
-        local_addr.into_boxed_str(),
-        address_string(&peer_addr).into_boxed_str(),
-        UNIX_NETWORK_TYPE,
-    ))
-}
-
 /// Formats a Unix socket address like gRPC C-core and name resolution do: the
 /// path for pathname sockets, `\0` followed by the name for abstract sockets,
 /// and an empty string for unnamed sockets.
@@ -107,7 +92,13 @@ impl EndpointListener for TokioUnixListener {
             accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || self.listener.accept()),
         )
         .await;
-        Ok(accepted_endpoint(stream, peer_addr))
+        // An accepted Unix socket's local address is always the listener's.
+        Ok(Box::new(StreamEndpoint::new(
+            stream,
+            self.local_addr.path().into(),
+            address_string(&peer_addr).into_boxed_str(),
+            UNIX_NETWORK_TYPE,
+        )))
     }
 
     fn local_addr(&self) -> &dyn ListenerAddress {

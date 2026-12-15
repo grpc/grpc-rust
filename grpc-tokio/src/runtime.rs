@@ -325,24 +325,6 @@ fn tcp_endpoint(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, String> 
     ))
 }
 
-/// Creates an endpoint for a stream returned by `accept`, which also returned
-/// `peer_addr`. Looking the peer address up again could fail if the client has
-/// already reset the connection. If the local address can't be read, it is left
-/// empty.
-fn accepted_tcp_endpoint(stream: TcpStream, peer_addr: SocketAddr) -> StreamEndpoint<TcpStream> {
-    let local_addr = stream
-        .local_addr()
-        .map(|addr| addr.to_string())
-        .unwrap_or_default()
-        .into_boxed_str();
-    StreamEndpoint::new(
-        stream,
-        local_addr,
-        peer_addr.to_string().into_boxed_str(),
-        TCP_IP_NETWORK_TYPE,
-    )
-}
-
 /// Returns an error unless `socket` is a `SOCK_STREAM` socket.
 ///
 /// `accept` on any other socket type fails persistently with `EOPNOTSUPP`,
@@ -477,9 +459,28 @@ struct TokioTcpListener {
 #[grpc::async_trait]
 impl EndpointListener for TokioTcpListener {
     async fn accept(&self) -> Result<Box<dyn GrpcEndpoint>, String> {
-        let accept = accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || self.listener.accept());
-        let (stream, peer_addr) = InRuntime::new(self.handle.clone(), accept).await;
-        Ok(Box::new(accepted_tcp_endpoint(stream, peer_addr)))
+        // `accept` returns `peer_addr` because looking it up again could fail
+        // if the client has already reset the connection.
+        let accept = accept_with_retry(&TOKIO_ACCEPT_RETRY_POLICY, || async {
+            loop {
+                let (stream, peer_addr) = self.listener.accept().await?;
+                // Failing to read the local address only concerns this
+                // connection (e.g. the peer already reset it), so drop it and
+                // accept the next one immediately.  Its error must not reach
+                // `accept_with_retry`, which could back off and stall the
+                // listener for everyone.
+                if let Ok(local_addr) = stream.local_addr() {
+                    return Ok((stream, local_addr, peer_addr));
+                }
+            }
+        });
+        let (stream, local_addr, peer_addr) = InRuntime::new(self.handle.clone(), accept).await;
+        Ok(Box::new(StreamEndpoint::new(
+            stream,
+            local_addr.to_string().into_boxed_str(),
+            peer_addr.to_string().into_boxed_str(),
+            TCP_IP_NETWORK_TYPE,
+        )))
     }
 
     fn local_addr(&self) -> &dyn ListenerAddress {

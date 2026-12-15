@@ -11,6 +11,7 @@ members = [
   "examples",
   "codegen",
   "grpc",
+  "grpc-alts",
   "grpc-benchmark",
   "grpc-google-cloud-auth",
   "grpc-protobuf",

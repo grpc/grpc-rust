@@ -24,15 +24,7 @@
 
 //! Generated protobuf code for the ALTS handshaker service.
 
-#[allow(
-    dead_code,
-    unused_imports,
-    missing_docs,
-    missing_debug_implementations,
-    unreachable_pub,
-    rust_2018_idioms,
-    clippy::all
-)]
+#[allow(dead_code, unreachable_pub, clippy::all)]
 pub(crate) mod grpc_gcp {
     grpc::include_generated_proto!("generated/grpc/gcp", "handshaker");
 }

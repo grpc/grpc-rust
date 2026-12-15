@@ -64,6 +64,7 @@ use crate::core::ConnectionInfo;
 use crate::credentials::call::CallCredentials;
 use crate::credentials::call::CallDetails;
 use crate::credentials::call::ClientConnectionSecurityInfo as CallClientConnectionSecurityInfo;
+use crate::credentials::client::ClientHandshakeInfo;
 use crate::credentials::common::Authority;
 use crate::private;
 use crate::rt::GrpcRuntime;
@@ -356,6 +357,10 @@ impl InternalSubchannel {
                 proxy_opts,
             ));
         }
+        // Make the address's attributes available to the credentials during
+        // the handshake, e.g. so they can decide how to secure the connection
+        // based on data attached by the resolver or LB policies.
+        security_opts.handshake_info = ClientHandshakeInfo::new(address.attributes.clone());
         let this = Arc::new_cyclic(|weak_self| Self {
             address: address.clone(),
             on_drop: on_drop.clone(),

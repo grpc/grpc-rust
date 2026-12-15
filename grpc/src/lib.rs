@@ -128,6 +128,7 @@ pub mod __internal {
 
     pub mod client {
         pub mod name_resolution {
+            // TODO: Move `backoff` outside of `name_resolution`.
             pub mod backoff {
                 pub use crate::client::name_resolution::backoff::*;
             }

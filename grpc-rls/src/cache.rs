@@ -107,7 +107,7 @@ struct Failure {
     /// The entry isn't removed as expired before this time.
     backoff_expiration: Instant,
     /// Fires at `backoff_until` to re-run queued picks. Dropping it cancels it.
-    timer: BackoffTimer,
+    _timer: BackoffTimer,
     /// Exponential backoff carried across consecutive failures. Taken by a new
     /// RLS request for this entry, and returned with its failure.
     backoff_state: Option<ExponentialBackoff>,
@@ -236,7 +236,7 @@ impl<T> DataCache<T> {
             status,
             backoff_until: now + delay,
             backoff_expiration: now + delay * 2,
-            timer: (self.start_timer)(delay),
+            _timer: (self.start_timer)(delay),
             backoff_state: Some(backoff_state),
         };
         // Replacing the previous failure cancels its timer.

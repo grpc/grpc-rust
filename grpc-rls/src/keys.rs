@@ -235,8 +235,8 @@ impl CacheKey {
 /// converts to one.
 ///
 /// A lookup only finds the entry if the `dyn CacheKeyRef` hashes and compares
-/// exactly like the `CacheKey` with the same contents. Both therefore use
-/// [`hash_key_values`] and [`key_values_eq`].
+/// exactly like the `CacheKey` with the same contents. Both therefore delegate
+/// to [`KeyValues`]'s `Hash` and `Eq` implementations.
 pub(crate) trait CacheKeyRef {
     /// Returns the key/value pairs, sorted by key.
     ///
@@ -293,33 +293,38 @@ impl<'a> Iterator for KeyValuesIter<'a> {
     }
 }
 
-/// Hashes key/value pairs. Both [`CacheKey`] and `dyn CacheKeyRef` hash
-/// through this, so a `CacheKey` and an equal `KeyMap` have equal hashes.
-fn hash_key_values<H: Hasher>(key_values: KeyValues<'_>, state: &mut H) {
-    state.write_usize(key_values.len());
-    for (key, value) in key_values.iter() {
-        key.hash(state);
-        value.hash(state);
+// Implemented manually rather than derived so `Borrowed` and `Owned` with the
+// same pairs hash and compare identically (derived impls include the enum
+// discriminant). Both `CacheKey` and `dyn CacheKeyRef` delegate to these.
+impl Hash for KeyValues<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        for (key, value) in self.iter() {
+            key.hash(state);
+            value.hash(state);
+        }
     }
 }
 
-/// Compares key/value pairs. Both [`CacheKey`] and `dyn CacheKeyRef` compare
-/// through this, for the same reason as [`hash_key_values`].
-fn key_values_eq(a: KeyValues<'_>, b: KeyValues<'_>) -> bool {
-    a.len() == b.len() && a.iter().eq(b.iter())
+impl PartialEq for KeyValues<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
 }
+
+impl Eq for KeyValues<'_> {}
 
 // Hashing and equality for the borrowed form: what a map applies to the lookup
 // key.
 impl Hash for dyn CacheKeyRef + '_ {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_key_values(self.key_values(), state);
+        self.key_values().hash(state);
     }
 }
 
 impl PartialEq for dyn CacheKeyRef + '_ {
     fn eq(&self, other: &Self) -> bool {
-        key_values_eq(self.key_values(), other.key_values())
+        self.key_values() == other.key_values()
     }
 }
 
@@ -339,8 +344,8 @@ impl CacheKeyRef for CacheKey {
 
 // Lets a map keyed by `CacheKey` take a `&dyn CacheKeyRef` as the lookup key.
 // `Borrow` requires the owned and borrowed forms to hash and compare
-// identically, so `Hash` and `Eq` for `CacheKey` are written with the shared
-// helpers below rather than derived.
+// identically, so `Hash` and `Eq` for `CacheKey` delegate to `KeyValues`
+// rather than being derived.
 impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
     fn borrow(&self) -> &(dyn CacheKeyRef + 'a) {
         self
@@ -349,13 +354,13 @@ impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
 
 impl Hash for CacheKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_key_values(self.key_values(), state);
+        self.key_values().hash(state);
     }
 }
 
 impl PartialEq for CacheKey {
     fn eq(&self, other: &Self) -> bool {
-        key_values_eq(self.key_values(), other.key_values())
+        self.key_values() == other.key_values()
     }
 }
 

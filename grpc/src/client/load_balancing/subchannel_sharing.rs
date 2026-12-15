@@ -403,8 +403,15 @@ mod tests {
     use crate::client::load_balancing::test_utils::run_pending_work;
     use crate::client::name_resolution::EndpointAddress;
     use crate::client::name_resolution::ResolverUpdate;
+    use crate::core::HttpProxyAddress;
+    use crate::core::ProxyOptions;
+    use crate::core::TcpAddress;
     use crate::metadata::MetadataMap;
     use crate::rt::test_runtime;
+
+    fn tcp_addr(s: &str) -> EndpointAddress {
+        EndpointAddress::new(TcpAddress(s.parse().unwrap()))
+    }
 
     // Constructs the test environment for SubchannelSharing tests, wrapping a
     // StubPolicy with the given funcs.
@@ -432,10 +439,7 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr = EndpointAddress {
-                    address: "127.0.0.1:80".to_string().into(),
-                    ..Default::default()
-                };
+                let addr = tcp_addr("127.0.0.1:80");
                 let sc = cc
                     .new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone())
                     .0;
@@ -464,10 +468,7 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr = EndpointAddress {
-                    address: "127.0.0.1:80".to_string().into(),
-                    ..Default::default()
-                };
+                let addr = tcp_addr("127.0.0.1:80");
                 *sc_out1_clone.lock().unwrap() = Some(
                     cc.new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone())
                         .0,
@@ -512,14 +513,8 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr1 = EndpointAddress {
-                    address: "127.0.0.1:80".to_string().into(),
-                    ..Default::default()
-                };
-                let addr2 = EndpointAddress {
-                    address: "127.0.0.2:80".to_string().into(),
-                    ..Default::default()
-                };
+                let addr1 = tcp_addr("127.0.0.1:80");
+                let addr2 = tcp_addr("127.0.0.2:80");
                 *sc_out1_clone.lock().unwrap() = Some(
                     cc.new_subchannel(&addr1, data.lb_policy_options.work_scheduler.clone())
                         .0,
@@ -572,10 +567,7 @@ mod tests {
                     *update_calls_clone.lock().unwrap() += 1;
                     return;
                 }
-                let addr = EndpointAddress {
-                    address: "127.0.0.1:80".to_string().into(),
-                    ..Default::default()
-                };
+                let addr = tcp_addr("127.0.0.1:80");
                 let mut num_calls = work_calls_clone.lock().unwrap();
                 if *num_calls == 0 {
                     *sc_out1_clone.lock().unwrap() = Some(
@@ -677,10 +669,7 @@ mod tests {
                     *update_calls_clone.lock().unwrap() += 1;
                     return;
                 }
-                let addr = EndpointAddress {
-                    address: "127.0.0.1:80".to_string().into(),
-                    ..Default::default()
-                };
+                let addr = tcp_addr("127.0.0.1:80");
                 *sc_out1_clone.lock().unwrap() = Some(
                     cc.new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone())
                         .0,
@@ -728,10 +717,7 @@ mod tests {
 
         let mut env = new_env(StubPolicyFuncs {
             work: Some(Arc::new(move |data, _workitem, cc| {
-                let addr = EndpointAddress {
-                    address: "127.0.0.1:80".to_string().into(),
-                    ..Default::default()
-                };
+                let addr = tcp_addr("127.0.0.1:80");
                 let sc = cc
                     .new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone())
                     .0;
@@ -843,10 +829,7 @@ mod tests {
             ..Default::default()
         });
 
-        let addr = EndpointAddress {
-            address: "127.0.0.2:80".to_string().into(),
-            ..Default::default()
-        };
+        let addr = tcp_addr("127.0.0.2:80");
 
         let sc1 = Arc::new(Mutex::new(None));
 
@@ -966,10 +949,7 @@ mod tests {
                             .push(update.state.connectivity_state);
                         return;
                     }
-                    let addr = EndpointAddress {
-                        address: "127.0.0.1:80".to_string().into(),
-                        ..Default::default()
-                    };
+                    let addr = tcp_addr("127.0.0.1:80");
                     // The returned subchannel must be kept alive: the fan-out
                     // only delivers to external subchannels that still exist.
                     *sc_out_clone.lock().unwrap() = Some(
@@ -1001,5 +981,60 @@ mod tests {
             rx_events.try_recv(),
             Ok(TestEvent::NewSubchannel(_))
         ));
+    }
+
+    // Tests that two HttpProxyAddresses pointing at the same proxy IP but with
+    // different ProxyOptions are not shared, while identical ones are shared.
+    #[test]
+    fn test_http_proxy_addresses_sharing() {
+        let sc_out1 = Arc::new(Mutex::new(None));
+        let sc_out1_clone = sc_out1.clone();
+        let sc_out2 = Arc::new(Mutex::new(None));
+        let sc_out2_clone = sc_out2.clone();
+        let sc_out3 = Arc::new(Mutex::new(None));
+        let sc_out3_clone = sc_out3.clone();
+
+        let mut env = new_env(StubPolicyFuncs {
+            work: Some(Arc::new(move |data, _workitem, cc| {
+                let proxy_ip = tcp_addr("127.0.0.1:8080").address;
+                let opts_a = Arc::new(ProxyOptions::new("svc-a.example.com:443".to_string(), None));
+                let opts_b = Arc::new(ProxyOptions::new("svc-b.example.com:443".to_string(), None));
+                let addr_a1 =
+                    EndpointAddress::new(HttpProxyAddress::new(proxy_ip.clone(), opts_a.clone()));
+                let addr_a2 = EndpointAddress::new(HttpProxyAddress::new(proxy_ip.clone(), opts_a));
+                let addr_b = EndpointAddress::new(HttpProxyAddress::new(proxy_ip, opts_b));
+
+                *sc_out1_clone.lock().unwrap() = Some(
+                    cc.new_subchannel(&addr_a1, data.lb_policy_options.work_scheduler.clone())
+                        .0,
+                );
+                *sc_out2_clone.lock().unwrap() = Some(
+                    cc.new_subchannel(&addr_a2, data.lb_policy_options.work_scheduler.clone())
+                        .0,
+                );
+                *sc_out3_clone.lock().unwrap() = Some(
+                    cc.new_subchannel(&addr_b, data.lb_policy_options.work_scheduler.clone())
+                        .0,
+                );
+            })),
+            ..Default::default()
+        });
+
+        env.policy.work(None, &mut env.tcc);
+        let int_a = env.expect_new_subchannel();
+        let int_b = env.expect_new_subchannel();
+        env.expect_no_events();
+
+        let ext1 = sc_out1.lock().unwrap().take().unwrap();
+        let ext2 = sc_out2.lock().unwrap().take().unwrap();
+        let ext3 = sc_out3.lock().unwrap().take().unwrap();
+        let s1 = ext1.downcast_ref::<SharedSubchannel>().unwrap();
+        let s2 = ext2.downcast_ref::<SharedSubchannel>().unwrap();
+        let s3 = ext3.downcast_ref::<SharedSubchannel>().unwrap();
+
+        assert!(Arc::ptr_eq(&s1.delegate, &int_a));
+        assert!(Arc::ptr_eq(&s2.delegate, &int_a));
+        assert!(Arc::ptr_eq(&s3.delegate, &int_b));
+        assert!(!Arc::ptr_eq(&int_a, &int_b));
     }
 }

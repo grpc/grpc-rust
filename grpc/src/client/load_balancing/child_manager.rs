@@ -608,10 +608,11 @@ mod test {
         for i in 0..n {
             let mut addresses: Vec<EndpointAddress> = Vec::with_capacity(k);
             for j in 0..k {
-                addresses.push(EndpointAddress {
-                    address: format!("{}.{}.{}.{}:{}", i + 1, i + 1, i + 1, i + 1, j).into(),
-                    ..Default::default()
-                });
+                addresses.push(EndpointAddress::new(crate::core::TcpAddress(
+                    format!("{}.{}.{}.{}:{}", i + 1, i + 1, i + 1, i + 1, j)
+                        .parse()
+                        .unwrap(),
+                )));
             }
             endpoints.push(Endpoint {
                 addresses,

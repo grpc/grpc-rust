@@ -54,10 +54,37 @@ use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdate;
+use crate::core::Address;
 use crate::status::StatusCodeError;
 
 pub fn new_request_headers() -> RequestHeaders {
     RequestHeaders::default()
+}
+
+/// A simple string-backed [`Address`] for unit tests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TestAddress {
+    addr: String,
+}
+
+impl TestAddress {
+    /// Creates a new `TestAddress`.
+    pub fn new(addr: impl Into<String>) -> Self {
+        Self { addr: addr.into() }
+    }
+}
+
+impl std::fmt::Display for TestAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.addr)
+    }
+}
+
+impl Address for TestAddress {}
+
+/// Convenience helper constructing an `EndpointAddress` from a string.
+pub fn test_address(addr: impl Into<String>) -> EndpointAddress {
+    EndpointAddress::new(TestAddress::new(addr))
 }
 
 // A test subchannel that forwards connect calls to a channel.
@@ -279,7 +306,7 @@ impl<P> TestEnv<P> {
     /// subchannel's address equals `addr`, and returns the subchannel.
     pub fn expect_new_subchannel_for(&mut self, addr: &str) -> Arc<dyn Subchannel> {
         let sc = self.expect_new_subchannel();
-        assert_eq!(&*sc.address().address, addr);
+        assert_eq!(sc.address().to_string(), addr);
         sc
     }
 
@@ -305,7 +332,7 @@ impl<P> TestEnv<P> {
     /// equals `addr`.
     pub fn expect_connect_to(&mut self, addr: &str) {
         let got = self.expect_connect();
-        assert_eq!(&*got.address, addr);
+        assert_eq!(got.to_string(), addr);
     }
 
     /// Verifies that the policy produced a new picker, and returns the

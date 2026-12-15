@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -56,7 +55,9 @@ use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
+use crate::core::ArcAddress;
+use crate::core::HttpProxyAddress;
+use crate::core::TcpAddress;
 use crate::metadata::MetadataMap;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::GrpcRuntime;
@@ -185,8 +186,7 @@ impl SubchannelEntry {
 enum AddressFamily {
     Ipv4,
     Ipv6,
-    /// Not an IP address and port of the TCP network type, e.g. a hostname or
-    /// a Unix socket path.
+    /// Not a `TcpAddress`, e.g. a hostname or a Unix socket path.
     // Neither gRFC A61 nor RFC 8305 specifies how to handle non-IP addresses;
     // grouping them into a third family that participates in interleaving is
     // intentional and matches Go.
@@ -195,14 +195,15 @@ enum AddressFamily {
 
 impl From<&EndpointAddress> for AddressFamily {
     fn from(addr: &EndpointAddress) -> Self {
-        if addr.network_type != TCP_IP_NETWORK_TYPE {
-            return Self::Unknown;
-        }
+        let target: &ArcAddress = match addr.address.downcast_ref::<HttpProxyAddress>() {
+            Some(proxy) => proxy.proxy_address(),
+            None => &addr.address,
+        };
         // An IPv4-mapped IPv6 address counts as IPv4, as in Go and Java.
-        match addr.address.parse::<SocketAddr>() {
-            Ok(sa) if sa.ip().to_canonical().is_ipv4() => Self::Ipv4,
-            Ok(_) => Self::Ipv6,
-            Err(_) => Self::Unknown,
+        match target.downcast_ref::<TcpAddress>() {
+            Some(tcp) if tcp.0.ip().to_canonical().is_ipv4() => Self::Ipv4,
+            Some(_) => Self::Ipv6,
+            None => Self::Unknown,
         }
     }
 }
@@ -938,7 +939,7 @@ mod test {
             let (sc, state) = self.tcc.new_subchannel(address, work_scheduler);
             let state = self
                 .initial_states
-                .get(&*address.address)
+                .get(address.to_string().as_str())
                 .cloned()
                 .unwrap_or(state);
             (sc, state)
@@ -953,17 +954,17 @@ mod test {
         }
     }
 
+    fn parse_test_addr(addr: &str) -> EndpointAddress {
+        match addr.parse::<std::net::SocketAddr>() {
+            Ok(sa) => EndpointAddress::new(TcpAddress(sa)),
+            Err(_) => crate::client::load_balancing::test_utils::test_address(addr),
+        }
+    }
+
     // Creates an endpoint containing `addrs`, in order.
     fn endpoint(addrs: &[&str]) -> Endpoint {
         Endpoint {
-            addresses: addrs
-                .iter()
-                .map(|addr| EndpointAddress {
-                    address: crate::byte_str::ByteStr::from(addr.to_string()),
-                    network_type: crate::client::name_resolution::TCP_IP_NETWORK_TYPE,
-                    ..Default::default()
-                })
-                .collect(),
+            addresses: addrs.iter().map(|addr| parse_test_addr(addr)).collect(),
             ..Default::default()
         }
     }
@@ -997,8 +998,12 @@ mod test {
     fn check_address_order(addrs: &[&str], want: &[&str]) {
         let mut env = new_env();
         env.send_resolver_update(create_endpoints(addrs)).unwrap();
-        env.expect_new_subchannels(want);
-        env.expect_connect_to(want[0]);
+        let expected: Vec<EndpointAddress> = want.iter().map(|a| parse_test_addr(a)).collect();
+        for want_addr in &expected {
+            let sc = env.expect_new_subchannel();
+            assert_eq!(&sc.address(), want_addr);
+        }
+        assert_eq!(env.expect_connect(), expected[0]);
         env.expect_queuing_picker();
         env.expect_no_events();
     }
@@ -1296,13 +1301,15 @@ mod test {
         );
     }
 
-    // An address of a network type other than TCP is not treated as an IP
-    // address for interleaving, even if it parses as one.
+    // An address whose type is not `TcpAddress` is not treated as an IP
+    // address for interleaving, even if it formats like one.
     #[tokio::test(start_paused = true)]
     async fn test_pick_first_interleaving_non_tcp_network_type() {
         let mut env = new_env();
         let mut endpoints = create_endpoints(&["1.1.1.1:1", "2.2.2.2:2", "3.3.3.3:3"]);
-        endpoints[2].addresses[0].network_type = "custom";
+        endpoints[2].addresses[0] = EndpointAddress::new(
+            crate::client::load_balancing::test_utils::TestAddress::new("3.3.3.3:3"),
+        );
         env.send_resolver_update(endpoints).unwrap();
         // 3.3.3.3:3 is not in the IPv4 family, so it is interleaved with the
         // IPv4 addresses instead of following them.
@@ -1322,7 +1329,9 @@ mod test {
         // also checks that every non-TCP address survives the interleaving.
         let mut endpoints = vec![endpoint(&["addr1", "addr1"]), endpoint(&["addr2", "addr1"])];
         for addr in endpoints.iter_mut().flat_map(|ep| ep.addresses.iter_mut()) {
-            addr.network_type = crate::client::name_resolution::UNIX_NETWORK_TYPE;
+            addr.address = ArcAddress::new(crate::core::UnixAddress::from_pathname(
+                addr.address.to_string(),
+            ));
         }
 
         env.send_resolver_update(endpoints).unwrap();

@@ -462,10 +462,11 @@ mod test {
     fn create_endpoints(num_endpoints: usize) -> Vec<Endpoint> {
         (0..num_endpoints)
             .map(|i| Endpoint {
-                addresses: vec![EndpointAddress {
-                    address: format!("{}.{}.{}.{}:1", i + 1, i + 1, i + 1, i + 1).into(),
-                    ..Default::default()
-                }],
+                addresses: vec![EndpointAddress::new(crate::core::TcpAddress(
+                    format!("{}.{}.{}.{}:1", i + 1, i + 1, i + 1, i + 1)
+                        .parse()
+                        .unwrap(),
+                ))],
                 ..Default::default()
             })
             .collect()

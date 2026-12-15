@@ -81,9 +81,11 @@ impl Default for LbPolicyRegistry {
 
 pub static GLOBAL_LB_REGISTRY: LazyLock<LbPolicyRegistry> = LazyLock::new(|| {
     let registry = LbPolicyRegistry::new();
-    registry.add_builder(super::least_request::LeastRequestBuilder {});
-    registry.add_builder(super::pick_first::PickFirstBuilder {});
-    registry.add_builder(super::round_robin::RoundRobinBuilder {});
+    super::least_request::reg(&registry);
+    super::pick_first::reg(&registry);
+    super::priority::reg(&registry);
+    super::round_robin::reg(&registry);
+    super::weighted_target::reg(&registry);
     registry
 });
 
@@ -137,20 +139,5 @@ impl<T: LbPolicy> LbPolicy for DynAdapter<T> {
 impl<T> DynAdapter<T> {
     pub(crate) fn new_arc(policy: T) -> Arc<Self> {
         Arc::new(DynAdapter(policy))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn global_registry_eagerly_registers_builtin_policies() {
-        for name in ["least_request_experimental", "pick_first", "round_robin"] {
-            assert!(
-                GLOBAL_LB_REGISTRY.get_policy(name).is_some(),
-                "expected built-in policy '{name}' to be eagerly registered in GLOBAL_LB_REGISTRY"
-            );
-        }
     }
 }

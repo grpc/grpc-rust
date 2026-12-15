@@ -331,19 +331,19 @@ mod tests {
             self.inner.tcp_stream(target, opts)
         }
 
-        fn tcp_listener(
+        fn tcp_listener_from_std(
             &self,
-            addr: std::net::SocketAddr,
-        ) -> rt::BoxFuture<Result<Box<dyn rt::EndpointListener>, String>> {
-            self.inner.tcp_listener(addr)
+            listener: std::net::TcpListener,
+        ) -> Result<Box<dyn rt::EndpointListener>, String> {
+            self.inner.tcp_listener_from_std(listener)
         }
 
-        fn unix_listener(
+        #[cfg(unix)]
+        fn unix_listener_from_std(
             &self,
-            path: std::path::PathBuf,
-            opts: rt::UnixSocketOptions,
-        ) -> rt::BoxFuture<Result<Box<dyn rt::EndpointListener>, String>> {
-            self.inner.unix_listener(path, opts)
+            listener: std::os::unix::net::UnixListener,
+        ) -> Result<Box<dyn rt::EndpointListener>, String> {
+            self.inner.unix_listener_from_std(listener)
         }
     }
 
@@ -527,7 +527,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_path_bypass() {
-        crate::client::name_resolution::unix::reg();
         let unix_builder = crate::client::name_resolution::global_registry()
             .get("unix")
             .expect("unix resolver not registered");

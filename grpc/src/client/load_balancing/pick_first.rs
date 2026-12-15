@@ -49,6 +49,7 @@ use crate::client::load_balancing::Picker;
 use crate::client::load_balancing::QueuingPicker;
 use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::WorkScheduler;
+use crate::client::load_balancing::registry::LbPolicyRegistry;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
@@ -108,8 +109,8 @@ impl LbPolicyBuilder for PickFirstBuilder {
     }
 }
 
-pub(crate) fn reg() {
-    super::GLOBAL_LB_REGISTRY.add_builder(PickFirstBuilder {});
+pub(super) fn reg(registry: &LbPolicyRegistry) {
+    registry.add_builder(PickFirstBuilder {});
 }
 
 pub(crate) struct PickFirstPolicy {

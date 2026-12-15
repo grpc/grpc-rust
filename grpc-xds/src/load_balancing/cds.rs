@@ -782,7 +782,6 @@ mod tests {
 
     use grpc::__unstable::client::load_balancing::endpoint_filtering::group_by_path;
     use grpc::__unstable::client::load_balancing::subchannel::SubchannelState;
-    use grpc::__unstable::client::load_balancing::test_utils;
     use grpc::__unstable::client::load_balancing::test_utils::TestEnv;
     use grpc::__unstable::client::name_resolution::ResolverUpdateAttributes;
     use grpc::client::CallOptions;
@@ -1473,7 +1472,6 @@ mod tests {
 
     /// Creates a policy using the real child policy tree.
     fn new_real_env() -> TestEnv<CdsPolicy> {
-        test_utils::register_default_policies();
         crate::load_balancing::register();
         TestEnv::new(|work_scheduler| {
             CdsBuilder.build(LbPolicyOptions {

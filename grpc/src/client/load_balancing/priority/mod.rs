@@ -57,7 +57,6 @@ use std::time::Duration;
 use crate::client::ConnectivityState;
 use crate::client::load_balancing::ChannelController;
 use crate::client::load_balancing::FailingPicker;
-use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
 use crate::client::load_balancing::LbConfigJson;
 use crate::client::load_balancing::LbPolicy;
 use crate::client::load_balancing::LbPolicyBuilder;
@@ -70,6 +69,7 @@ use crate::client::load_balancing::child_manager::Child;
 use crate::client::load_balancing::endpoint_filtering;
 use crate::client::load_balancing::graceful_switch::GracefulSwitchLbConfig;
 use crate::client::load_balancing::graceful_switch::GracefulSwitchPolicy;
+use crate::client::load_balancing::registry::LbPolicyRegistry;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::GrpcRuntime;
@@ -83,10 +83,9 @@ const CONNECTING_TIMEOUT: Duration = Duration::from_secs(10);
 /// Retention timeout for deactivated lower-priority children (15 minutes).
 const DEACTIVATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Registers the `priority_experimental` LB policy builder in the global LB
-/// registry.
-pub fn reg() {
-    GLOBAL_LB_REGISTRY.add_builder(Builder {});
+/// Registers the `priority_experimental` LB policy builder in `registry`.
+pub(super) fn reg(registry: &LbPolicyRegistry) {
+    registry.add_builder(Builder {});
 }
 
 /// Parsed configuration for the `priority_experimental` load balancing policy.

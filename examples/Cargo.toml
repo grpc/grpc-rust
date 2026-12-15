@@ -176,6 +176,10 @@ path = "src/mock/mock.rs"
 required-features = ["mock"]
 
 [[bin]]
+name = "mock-direct"
+path = "src/mock/direct.rs"
+
+[[bin]]
 name = "grpc-web-server"
 path = "src/grpc-web/server.rs"
 required-features = ["grpc-web"]

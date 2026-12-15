@@ -43,6 +43,7 @@ use grpc::__unstable::rt::ResolverOptions;
 use grpc::__unstable::rt::Runtime;
 use grpc::__unstable::rt::StreamEndpoint;
 use grpc::__unstable::rt::TcpOptions;
+#[cfg(unix)]
 use grpc::__unstable::rt::UnixSocketOptions;
 use grpc::rt::BoxedTaskHandle;
 use grpc::rt::Sleep;
@@ -260,45 +261,45 @@ impl Runtime for TokioRuntime {
         Box::pin(InRuntime::new(self.handle.clone(), unix::connect(path)))
     }
 
-    fn tcp_listener(
+    fn tcp_listener_from_std(
         &self,
-        addr: SocketAddr,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        let handle = self.handle.clone();
-        Box::pin(InRuntime::new(self.handle.clone(), async move {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(|e| e.to_string())?;
-            let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
-            Ok(Box::new(TokioTcpListener {
-                listener,
-                local_addr,
-                handle,
-            }) as Box<dyn EndpointListener>)
+        listener: std::net::TcpListener,
+    ) -> Result<Box<dyn EndpointListener>, String> {
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        // Registering with the reactor requires the runtime's context.
+        let listener = {
+            let _guard = self.handle.enter();
+            tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?
+        };
+        let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
+        Ok(Box::new(TokioTcpListener {
+            listener,
+            local_addr,
+            handle: self.handle.clone(),
         }))
     }
 
     #[cfg(unix)]
-    fn unix_listener(
+    fn unix_listener_from_std(
         &self,
-        path: std::path::PathBuf,
-        _opts: UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        let handle = self.handle.clone();
-        Box::pin(InRuntime::new(self.handle.clone(), async move {
-            unix::bind(path, handle)
-        }))
-    }
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Box<dyn EndpointListener>, String> {
+        use grpc::__unstable::UnstableToken;
+        use grpc::server::UnixListenerAddress;
 
-    #[cfg(not(unix))]
-    fn unix_listener(
-        &self,
-        _path: std::path::PathBuf,
-        _opts: UnixSocketOptions,
-    ) -> BoxFuture<Result<Box<dyn EndpointListener>, String>> {
-        Box::pin(
-            async move { Err("Unix listeners are not supported on this platform".to_string()) },
-        )
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        // Registering with the reactor requires the runtime's context.
+        let listener = {
+            let _guard = self.handle.enter();
+            tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?
+        };
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let local_addr = UnixListenerAddress::new(unix::address_string(&local_addr), UnstableToken);
+        Ok(Box::new(unix::TokioUnixListener {
+            listener,
+            local_addr,
+            handle: self.handle.clone(),
+        }))
     }
 }
 
@@ -401,9 +402,9 @@ where
 /// Wraps `tokio::net::TcpListener` as an [`EndpointListener`](EndpointListener).
 struct TokioTcpListener {
     listener: tokio::net::TcpListener,
-    /// Determined when binding, so that binding fails if it can't be read.
+    /// Determined when adopting the listener, so that fails if it can't be read.
     local_addr: TcpAddress,
-    /// The runtime the listener was bound in, which `accept` runs within.
+    /// The runtime that `accept` runs within.
     handle: Handle,
 }
 
@@ -612,6 +613,57 @@ mod tests {
         let endpoint =
             futures_executor::block_on(runtime.tcp_stream(addr, TcpOptions::default())).unwrap();
         assert_eq!(endpoint.get_peer_address(), addr.to_string());
+    }
+
+    /// Verifies that a std TCP listener can be adopted and accepted on from a
+    /// thread outside any Tokio runtime context, e.g. when an application
+    /// creates its listeners before entering Tokio. Tokio would otherwise
+    /// panic:
+    /// - `TcpListener::from_std` panics when not called within a runtime
+    ///   context, so `tcp_listener_from_std` must enter the runtime's handle;
+    /// - `from_std` debug-asserts that the socket is non-blocking, so
+    ///   `tcp_listener_from_std` must switch the (blocking) socket returned by
+    ///   `std::net::TcpListener::bind` to non-blocking mode;
+    /// - accepting panics when polled outside a runtime context, so `accept`
+    ///   must run within the runtime's handle.
+    #[test]
+    fn tcp_listener_from_std_outside_runtime() {
+        let rt = multi_thread_runtime();
+        let runtime = TokioRuntime::new(rt.handle().clone());
+        // A blocking socket, as returned by `bind`.
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        let listener = runtime.tcp_listener_from_std(socket).unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let endpoint = futures_executor::block_on(listener.accept()).unwrap();
+        assert_eq!(
+            endpoint.get_peer_address(),
+            client.local_addr().unwrap().to_string()
+        );
+    }
+
+    /// Like [`tcp_listener_from_std_outside_runtime`], for Unix listeners:
+    /// verifies that adopting a blocking std Unix listener and accepting on it
+    /// outside any Tokio runtime context doesn't panic.
+    #[cfg(unix)]
+    #[test]
+    fn unix_listener_from_std_outside_runtime() {
+        let rt = multi_thread_runtime();
+        let runtime = TokioRuntime::new(rt.handle().clone());
+        let path = std::env::temp_dir().join(format!(
+            "grpc-tokio-from-std-{}-{:?}.sock",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+        let listener = runtime.unix_listener_from_std(socket).unwrap();
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let endpoint = futures_executor::block_on(listener.accept()).unwrap();
+        assert_eq!(endpoint.get_local_address(), path.to_string_lossy());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

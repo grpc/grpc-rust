@@ -49,7 +49,7 @@ use crate::client::name_resolution::Target;
 use crate::client::name_resolution::backoff::BackoffConfig;
 use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
 use crate::client::name_resolution::backoff::ExponentialBackoff;
-use crate::client::name_resolution::global_registry;
+use crate::client::name_resolution::registry::ResolverRegistry;
 use crate::core::Address;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::{self};
@@ -105,8 +105,8 @@ pub(crate) fn set_min_resolution_interval(duration: Duration) {
     MIN_RESOLUTION_INTERVAL_MS.store(duration.as_millis() as u64, Ordering::Relaxed);
 }
 
-pub(crate) fn reg() {
-    global_registry().add_builder(Box::new(Builder {}));
+pub(super) fn reg(registry: &ResolverRegistry) {
+    registry.add_builder(Box::new(Builder {}));
 }
 
 pub(crate) struct Builder {}

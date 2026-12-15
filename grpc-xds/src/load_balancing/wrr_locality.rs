@@ -667,7 +667,6 @@ mod tests {
     type RecordedUpdate = (ResolverUpdate, BTreeMap<String, u32>);
 
     fn new_env() -> TestEnv<WrrLocalityPolicy> {
-        test_utils::register_default_policies();
         new_env_with_child(CHILD_POLICY_NAME)
     }
 

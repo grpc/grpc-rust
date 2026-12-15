@@ -79,5 +79,8 @@ impl TransportRegistry {
 
 /// The registry used if a local registry is not provided to a channel or if it
 /// does not exist in the local registry.
-pub(crate) static GLOBAL_TRANSPORT_REGISTRY: LazyLock<TransportRegistry> =
-    LazyLock::new(TransportRegistry::new);
+pub(crate) static GLOBAL_TRANSPORT_REGISTRY: LazyLock<TransportRegistry> = LazyLock::new(|| {
+    let registry = TransportRegistry::new();
+    super::tonic::reg(&registry);
+    registry
+});

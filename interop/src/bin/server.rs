@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use grpc::credentials::LocalServerCredentials;
 use grpc::credentials::ServerCredentials;
-use grpc::server::Http2Config;
+use grpc::server::Http2Listener;
 use grpc::server::Server as GrpcServer;
 use grpc_rustls::Identity as GrpcIdentity;
 use grpc_rustls::StaticProvider;
@@ -127,8 +127,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 server_protobuf::InteropTestService::default(),
             );
 
-            let rt = grpc_tokio::runtime();
-            let server = GrpcServer::builder(rt.clone())
+            let server = GrpcServer::builder()
                 .interceptor(server_protobuf::EchoHeaders::new())
                 .add_service(test_service)
                 .build();
@@ -145,8 +144,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 Arc::new(LocalServerCredentials::new())
             };
 
-            let listener =
-                GrpcServer::tcp_listener(addr, creds, Http2Config::default(), rt).await?;
+            let socket = std::net::TcpListener::bind(addr)?;
+            let listener = Http2Listener::tcp(socket, creds, grpc_tokio::runtime())?.build();
             server.serve(listener).await?;
         }
     };

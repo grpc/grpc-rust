@@ -47,7 +47,6 @@ use crate::StatusError;
 use crate::client::ConnectivityState;
 use crate::client::load_balancing::ChannelController;
 use crate::client::load_balancing::FailingPicker;
-use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
 use crate::client::load_balancing::LbConfigJson;
 use crate::client::load_balancing::LbPolicy;
 use crate::client::load_balancing::LbPolicyBuilder;
@@ -61,6 +60,7 @@ use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::child_manager::ChildManager;
 use crate::client::load_balancing::child_manager::ChildUpdate;
 use crate::client::load_balancing::endpoint_filtering;
+use crate::client::load_balancing::registry::LbPolicyRegistry;
 use crate::client::load_balancing::sampling::WeightedSampler;
 use crate::client::load_balancing::sampling::WeightedSamplerBuilder;
 use crate::client::name_resolution::ResolverUpdate;
@@ -81,12 +81,12 @@ struct TargetConfig {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WeightedTargetConfig {
+struct WeightedTargetConfig {
     targets: BTreeMap<String, TargetConfig>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct WeightedTargetBuilder {
+struct WeightedTargetBuilder {
     sampler: WeightedSamplerBuilder,
 }
 
@@ -123,7 +123,7 @@ impl LbPolicyBuilder for WeightedTargetBuilder {
 }
 
 #[derive(Debug)]
-pub(super) struct WeightedTargetPolicy {
+struct WeightedTargetPolicy {
     child_manager: ChildManager<String>,
     weights: HashMap<String, u32>,
     sampler: WeightedSamplerBuilder,
@@ -260,9 +260,8 @@ impl Picker for WeightedPicker {
     }
 }
 
-/// Register weighted target as an LbPolicy.
-pub(crate) fn reg() {
-    GLOBAL_LB_REGISTRY.add_builder(WeightedTargetBuilder::default());
+pub(super) fn reg(registry: &LbPolicyRegistry) {
+    registry.add_builder(WeightedTargetBuilder::default());
 }
 
 #[cfg(test)]
@@ -273,6 +272,7 @@ mod tests {
 
     use super::*;
     use crate::client::CallOptions;
+    use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
     use crate::client::load_balancing::Pick;
     use crate::client::load_balancing::QueuingPicker;
     use crate::client::load_balancing::endpoint_filtering::set_path_in_endpoint;

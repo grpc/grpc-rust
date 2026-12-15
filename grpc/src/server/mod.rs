@@ -32,8 +32,21 @@
 //! # Key Concepts
 //!
 //! - **[`Server`]:** The main entry point for server-side gRPC operations.
-//! - **[`Listener`]:** A trait for accepting incoming RPCs.
+//! - **[`Listener`]:** A bound gRPC transport listener that accepts incoming
+//!   connections for a [`Server`] to serve, e.g. [`Http2Listener`].
 //! - **[`Handle`]:** A trait implemented by services to handle incoming RPCs.
+//!
+//! # Listeners and Runtimes
+//!
+//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections) and is
+//! bound as soon as it is created, so its [`local_addr`](Listener::local_addr)
+//! is available before serving. Some listeners, like [`Http2Listener`], are
+//! built on top of a socket that the application binds and configures (e.g. a
+//! [`std::net::TcpListener`]); others need no socket at all.
+//!
+//! Each listener is created with a [`GrpcRuntime`], which it uses to accept
+//! and drive its connections. A [`Server`] has no runtime of its own, so a
+//! single server may serve listeners that use different runtimes.
 //!
 //! # Additional Types
 //!
@@ -78,6 +91,8 @@ use interceptor::Identity;
 pub use listener_address::ListenerAddress;
 pub use listener_address::TcpAddress;
 pub use listener_address::UnixListenerAddress;
+pub use transport::hyper::Http2Listener;
+pub use transport::hyper::Http2ListenerBuilder;
 
 /// Settings to configure RPCs sent using the [`Handle`] trait.
 ///
@@ -114,18 +129,24 @@ pub trait GracefulConnection: Future<Output = Result<(), String>> + Send + 'stat
     fn graceful_shutdown(self: Pin<&mut Self>, token: SealedToken);
 }
 
+/// A gRPC server.
+///
+/// Create one with [`Server::builder`], then call [`Server::serve`] with one
+/// or more [`Listener`]s.
 pub struct Server {
     handler: Option<Arc<dyn DynHandle>>,
-    runtime: GrpcRuntime,
 }
 
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::inmemory::InMemoryListener {}
-    impl Sealed for crate::server::transport::hyper::HyperListener {}
+    impl Sealed for crate::server::transport::hyper::Http2Listener {}
 }
 
-/// A bound listening socket that yields incoming connections.
+/// A bound gRPC transport listener that yields incoming connections.
+///
+/// A listener is bound when it is created, and carries the [`GrpcRuntime`]
+/// used to drive the connections it accepts.
 ///
 /// # Shutdown and drop semantics
 ///
@@ -137,8 +158,9 @@ mod sealed {
 ///
 /// **Sealed** — external crates cannot implement this trait.
 #[trait_variant::make(Send)]
-pub trait Listener: sealed::Sealed {
+pub trait Listener: sealed::Sealed + Send + Sync + 'static {
     /// The concrete transport type yielded by this listener.
+    #[doc(hidden)]
     type Transport: Transport + 'static;
 
     /// Accepts the next incoming connection.
@@ -148,6 +170,11 @@ pub trait Listener: sealed::Sealed {
     /// accepting and returns that error.
     #[doc(hidden)]
     async fn accept(&self, token: SealedToken) -> Result<Self::Transport, String>;
+
+    /// Returns the runtime used to drive connections accepted by this
+    /// listener.
+    #[doc(hidden)]
+    fn runtime(&self, token: SealedToken) -> &GrpcRuntime;
 
     /// Returns the address this listener is bound to.
     fn local_addr(&self) -> &dyn ListenerAddress;
@@ -161,12 +188,10 @@ pub trait Transport: Send + 'static {
 
     /// Bind the handler and start serving.
     /// Returns a [`GracefulConnection`] that drives the connection when polled.
-    fn serve(
-        self,
-        handler: Arc<dyn DynHandle>,
-        runtime: GrpcRuntime,
-        token: SealedToken,
-    ) -> Self::Connection;
+    ///
+    /// The transport uses the runtime provided by the [`Listener`] that
+    /// created it.
+    fn serve(self, handler: Arc<dyn DynHandle>, token: SealedToken) -> Self::Connection;
 }
 
 /// Coordinates graceful shutdown across all spawned connections.
@@ -216,48 +241,26 @@ impl GracefulCoordinator {
 }
 
 impl Server {
-    /// Creates a new [`ServerBuilder`] with a no-op interceptor that uses the
-    /// given runtime.
+    /// Creates a new [`ServerBuilder`] with a no-op interceptor.
     ///
-    /// The runtime is used for all I/O, timers, and background tasks. Runtime
-    /// implementations are provided by separate crates, e.g. `grpc-tokio`,
-    /// whose `grpc_tokio::runtime()` returns a runtime backed by Tokio.
-    pub fn builder(runtime: GrpcRuntime) -> ServerBuilder<Identity> {
-        ServerBuilder::new(runtime)
+    /// A server has no runtime of its own: each [`Listener`] passed to
+    /// [`Server::serve`] provides the runtime used to drive its connections.
+    pub fn builder() -> ServerBuilder<Identity> {
+        ServerBuilder::new()
     }
 
-    /// Binds a TCP listener to `addr` using the given runtime, server
-    /// credentials, and HTTP/2 configuration.
-    ///
-    /// The runtime should generally be the same one passed to
-    /// [`Server::builder`].
-    // TODO: Consider making this a builder to allow adding additional listener
-    // configuration without breaking changes.
-    pub async fn tcp_listener(
-        addr: std::net::SocketAddr,
-        creds: Arc<dyn crate::credentials::ServerCredentials>,
-        config: Http2Config,
-        runtime: GrpcRuntime,
-    ) -> Result<impl Listener, String> {
-        let listener =
-            transport::hyper::HyperListener::new_tcp_listener(addr, creds, &runtime).await?;
-        Ok(listener.with_config(config))
-    }
-
-    /// Creates a new server with the given handler and runtime.
-    pub(crate) fn new(handler: impl Handle + 'static, runtime: GrpcRuntime) -> Self {
+    /// Creates a new server with the given handler.
+    pub(crate) fn new(handler: impl Handle + 'static) -> Self {
         Self {
             handler: Some(Arc::new(handler)),
-            runtime,
         }
     }
 
-    /// Returns the runtime used by this server.
-    pub fn runtime(&self) -> &GrpcRuntime {
-        &self.runtime
-    }
-
     /// Serves on the given listener until accepting fails.
+    ///
+    /// Connections are driven by the listener's runtime. A server may serve
+    /// multiple listeners concurrently by calling this method once per
+    /// listener.
     ///
     /// After the accept loop ends, the listener is dropped, all open HTTP/2
     /// connections receive a GOAWAY frame, and the server waits for in-flight
@@ -313,13 +316,9 @@ impl Server {
                         Some(h) => h.clone(),
                         None => continue,
                     };
-                    let serving = connection.serve(
-                        handler,
-                        self.runtime.clone(),
-                        SealedToken,
-                    );
+                    let serving = connection.serve(handler, SealedToken);
                     let fut = graceful.watch(serving);
-                    self.runtime.spawn(Box::pin(async move {
+                    listener.runtime(SealedToken).spawn(Box::pin(async move {
                         if let Err(_err) = fut.await {
                             // TODO: Perform logging or some sort of connection error signal for connection errors.
                         }
@@ -841,8 +840,8 @@ mod tests {
 
     #[tokio::test]
     async fn server_stops_on_shutdown_signal() {
-        let listener = crate::inmemory::InMemoryListener::new();
-        let server = Server::builder(test_runtime()).build();
+        let listener = crate::inmemory::InMemoryListener::new(test_runtime());
+        let server = Server::builder().build();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -894,8 +893,8 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_serve_future_force_closes_connection() {
-        let listener = crate::inmemory::InMemoryListener::new();
-        let server = Server::builder(test_runtime()).build();
+        let listener = crate::inmemory::InMemoryListener::new(test_runtime());
+        let server = Server::builder().build();
 
         // A never-resolving signal future (we won't signal gracefully, we will drop the serve future directly).
         let (_signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
@@ -963,6 +962,7 @@ mod tests {
     /// and yields [`MockTransport`]s from a channel.
     struct MockListener {
         dropped: Arc<AtomicBool>,
+        runtime: GrpcRuntime,
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<MockTransport>>,
     }
 
@@ -977,6 +977,7 @@ mod tests {
             (
                 Self {
                     dropped: dropped.clone(),
+                    runtime: test_runtime(),
                     rx: tokio::sync::Mutex::new(rx),
                 },
                 dropped,
@@ -1003,6 +1004,10 @@ mod tests {
                 .recv()
                 .await
                 .ok_or_else(|| "mock listener closed".to_string())
+        }
+
+        fn runtime(&self, _token: SealedToken) -> &GrpcRuntime {
+            &self.runtime
         }
 
         fn local_addr(&self) -> &dyn ListenerAddress {
@@ -1053,12 +1058,7 @@ mod tests {
     impl Transport for MockTransport {
         type Connection = MockServingConnection;
 
-        fn serve(
-            self,
-            handler: Arc<dyn DynHandle>,
-            _runtime: GrpcRuntime,
-            _token: SealedToken,
-        ) -> Self::Connection {
+        fn serve(self, handler: Arc<dyn DynHandle>, _token: SealedToken) -> Self::Connection {
             let inner = Box::pin(async move {
                 let mut tx = NopSendStream;
                 let rx = Box::new(NopRecvStream);
@@ -1083,7 +1083,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server_handle = tokio::spawn(async move {
-            Server::builder(test_runtime())
+            Server::builder()
                 .build()
                 .serve_with_shutdown(listener, async {
                     let _ = shutdown_rx.await;
@@ -1172,7 +1172,7 @@ mod tests {
             }
         }
 
-        let server = Server::builder(test_runtime())
+        let server = Server::builder()
             .add_service(DrainingService {
                 started: handler_started.clone(),
                 unblock: unblock_rx,
@@ -1251,7 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_serve_propagates_accept_error() {
-        struct FailingListener;
+        struct FailingListener(GrpcRuntime);
 
         impl sealed::Sealed for FailingListener {}
 
@@ -1262,13 +1262,17 @@ mod tests {
                 Err("simulated listener accept error".to_string())
             }
 
+            fn runtime(&self, _token: SealedToken) -> &GrpcRuntime {
+                &self.0
+            }
+
             fn local_addr(&self) -> &dyn ListenerAddress {
                 &MockListenerAddress
             }
         }
 
-        let server = Server::builder(test_runtime()).build();
-        let result = server.serve(FailingListener).await;
+        let server = Server::builder().build();
+        let result = server.serve(FailingListener(test_runtime())).await;
         assert_eq!(
             result,
             Err("simulated listener accept error".to_string()),
@@ -1277,18 +1281,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_listener_binds_and_returns_local_tcp_address() {
+    async fn http2_listener_tcp_returns_local_tcp_address() {
         let creds: Arc<dyn ServerCredentials> = Arc::new(LocalServerCredentials::new());
         let config = Http2Config::new().with_max_recv_message_size(1024);
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 
-        let listener = Server::tcp_listener(
-            "127.0.0.1:0".parse().unwrap(),
-            creds,
-            config,
-            test_runtime(),
-        )
-        .await
-        .unwrap();
+        let listener = Http2Listener::tcp(socket, creds, test_runtime())
+            .unwrap()
+            .with_config(config)
+            .build();
 
         let local_addr = listener.local_addr();
         let tcp_addr = (local_addr as &dyn Any)

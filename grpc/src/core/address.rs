@@ -72,6 +72,9 @@ mod sealed {
 /// Addresses are passed around type-erased as [`ArcAddress`]; use
 /// [`ArcAddress::downcast_ref`] to access the concrete type.
 ///
+/// On the client, the concrete type of an address selects the transport used
+/// to connect to it.
+///
 /// This is analogous to Go's `net.Addr` interface.
 pub trait Address: sealed::DynEqHash + fmt::Debug + fmt::Display + Send + Sync + 'static {}
 
@@ -363,11 +366,6 @@ impl Address for UnixAddress {}
 // ---------------------------------------------------------------------------
 
 /// Configuration options for establishing an HTTP `CONNECT` proxy tunnel.
-///
-/// This may be added as an
-/// [`EndpointAddress`](crate::client::name_resolution::EndpointAddress) attribute by a
-/// [`crate::client::name_resolution::Resolver`]. If present, the subchannel
-/// will automatically handle the HTTP `CONNECT` handshake.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub(crate) struct ProxyOptions {
     proxy_authorization_header: Option<HeaderValue>,

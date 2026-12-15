@@ -101,13 +101,8 @@ async fn do_connect_handshake<I: GrpcEndpoint>(
                     None
                 };
 
-                let local_addr = io
-                    .get_ref()
-                    .get_local_address()
-                    .to_string()
-                    .into_boxed_str();
-                let peer_addr = io.get_ref().get_peer_address().to_string().into_boxed_str();
-                let network_type = io.get_ref().get_network_type();
+                let local_addr = io.get_ref().local_address().clone();
+                let peer_addr = io.get_ref().peer_address().clone();
                 // Check for buffered data. In most cases, the buffer should be
                 // empty as the server waits for the client to send the first
                 // message, e.g. in TLS.
@@ -116,12 +111,7 @@ async fn do_connect_handshake<I: GrpcEndpoint>(
                 } else {
                     Rewind::new_unbuffered(io)
                 };
-                return Ok(StreamEndpoint::new(
-                    endpoint,
-                    local_addr,
-                    peer_addr,
-                    network_type,
-                ));
+                return Ok(StreamEndpoint::new(endpoint, local_addr, peer_addr));
             }
             Ok(httparse::Status::Partial) => {
                 if read >= READ_BUF_SIZE {

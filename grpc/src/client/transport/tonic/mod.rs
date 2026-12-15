@@ -24,10 +24,9 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::marker::PhantomData;
 use std::pin::Pin;
-use std::str::FromStr;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -55,8 +54,6 @@ use tonic::metadata::MetadataMap as TonicMeta;
 
 use crate::StatusCodeError;
 use crate::StatusError;
-use crate::attributes::Attributes;
-use crate::byte_str::ByteStr;
 use crate::client::CallOptions;
 use crate::client::Invoke;
 use crate::client::RecvStream;
@@ -66,20 +63,24 @@ use crate::client::ResponseStreamItem;
 use crate::client::SendOptions;
 use crate::client::SendStream;
 use crate::client::Trailers;
-use crate::client::name_resolution::EndpointAddress;
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
-use crate::client::name_resolution::UNIX_NETWORK_TYPE;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport;
 use crate::client::transport::TransportOptions;
 use crate::client::transport::TransportRegistry;
+use crate::client::transport::http_connect::HttpConnectHandshaker;
 use crate::codec::BufCodec;
+use crate::core::Address;
 use crate::core::ConnectionInfo;
+use crate::core::HttpProxyAddress;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
 use crate::core::StreamEnded;
+use crate::core::TcpAddress;
+use crate::core::UnixAddress;
+use crate::credentials::ChannelCredentials;
 use crate::private;
 use crate::rt::BoxedTaskHandle;
+use crate::rt::GrpcEndpoint;
 use crate::rt::GrpcRuntime;
 use crate::rt::TcpOptions;
 use crate::rt::UnixSocketOptions;
@@ -96,28 +97,98 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, TonicStatus>> + Send>>;
 type BoxBuf = Box<dyn Buf + Send + Sync>;
 
 pub(super) fn reg(registry: &TransportRegistry) {
-    registry.add_transport(
-        TCP_IP_NETWORK_TYPE,
-        TransportBuilder {
-            network_type: NetworkType::Tcp,
-        },
-    );
-    registry.add_transport(
-        UNIX_NETWORK_TYPE,
-        TransportBuilder {
-            network_type: NetworkType::Unix,
-        },
-    );
+    registry.add_transport(TransportBuilder::<TcpAddress>::new());
+    registry.add_transport(TransportBuilder::<UnixAddress>::new());
+    registry.add_transport(TransportBuilder::<HttpProxyAddress>::new());
 }
 
-#[derive(Debug, Copy, Clone)]
-enum NetworkType {
-    Tcp,
-    Unix,
+type ConnectFuture = BoxFuture<'static, Result<Box<dyn GrpcEndpoint>, String>>;
+
+/// An address type that the tonic transport can open a byte stream to.
+trait StreamAddress: Address {
+    /// Opens a byte stream for connecting to this address.
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String>;
+
+    /// Returns the credentials used to perform the handshake on the stream
+    /// returned by [`connect_stream`](Self::connect_stream).
+    fn handshake_credentials(
+        &self,
+        credentials: &Arc<dyn ChannelCredentials>,
+    ) -> Arc<dyn ChannelCredentials> {
+        credentials.clone()
+    }
 }
 
-struct TransportBuilder {
-    network_type: NetworkType,
+impl StreamAddress for TcpAddress {
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String> {
+        Ok(runtime.tcp_stream(
+            self.0,
+            TcpOptions {
+                enable_nodelay: opts.tcp_nodelay,
+                keepalive: opts.tcp_keepalive,
+            },
+        ))
+    }
+}
+
+impl StreamAddress for UnixAddress {
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        _opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String> {
+        Ok(runtime.unix_stream(self.to_path_buf()?, UnixSocketOptions::default()))
+    }
+}
+
+/// Proxied addresses are dialed at the proxy, and the tunnel through the proxy
+/// is established with HTTP CONNECT as part of the credentials handshake.
+impl StreamAddress for HttpProxyAddress {
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String> {
+        let proxy = self.proxy_address();
+        if let Some(tcp) = proxy.downcast_ref::<TcpAddress>() {
+            return tcp.connect_stream(runtime, opts);
+        }
+        if let Some(unix) = proxy.downcast_ref::<UnixAddress>() {
+            return unix.connect_stream(runtime, opts);
+        }
+        Err(format!("unsupported proxy address type: {proxy:?}"))
+    }
+
+    fn handshake_credentials(
+        &self,
+        credentials: &Arc<dyn ChannelCredentials>,
+    ) -> Arc<dyn ChannelCredentials> {
+        Arc::new(HttpConnectHandshaker::new(
+            credentials.clone(),
+            self.options(),
+        ))
+    }
+}
+
+/// The tonic-based HTTP/2 transport for addresses of type `A`.
+struct TransportBuilder<A> {
+    _address: PhantomData<fn(&A)>,
+}
+
+impl<A> TransportBuilder<A> {
+    fn new() -> Self {
+        Self {
+            _address: PhantomData,
+        }
+    }
 }
 
 struct TonicTransport {
@@ -396,12 +467,13 @@ impl Drop for TonicRecvStream {
     }
 }
 
-impl Transport for TransportBuilder {
+impl<A: StreamAddress> Transport for TransportBuilder<A> {
+    type Address = A;
     type Service = TonicTransport;
 
     async fn connect(
         &self,
-        address: &EndpointAddress,
+        address: &A,
         runtime: GrpcRuntime,
         security_info: &SecurityOpts,
         opts: &TransportOptions,
@@ -438,25 +510,9 @@ impl Transport for TransportBuilder {
             settings.max_header_list_size(val);
         }
 
-        let transport_fut = match self.network_type {
-            NetworkType::Tcp => {
-                let addr: SocketAddr =
-                    SocketAddr::from_str(&address.address).map_err(|err| err.to_string())?;
-                runtime.tcp_stream(
-                    addr,
-                    TcpOptions {
-                        enable_nodelay: opts.tcp_nodelay,
-                        keepalive: opts.tcp_keepalive,
-                    },
-                )
-            }
-            NetworkType::Unix => runtime.unix_stream(
-                PathBuf::from(&*address.address),
-                UnixSocketOptions::default(),
-            ),
-        };
+        let transport_fut = address.connect_stream(&runtime, opts)?;
         let transport = transport_fut.await?;
-        let credentials = &security_info.credentials;
+        let credentials = address.handshake_credentials(&security_info.credentials);
         let handshake_output = credentials
             .connect(
                 &security_info.authority,
@@ -467,16 +523,8 @@ impl Transport for TransportBuilder {
             )
             .await?;
 
-        let local_address = EndpointAddress {
-            network_type: handshake_output.endpoint.get_network_type(),
-            address: ByteStr::from(handshake_output.endpoint.get_local_address().to_string()),
-            attributes: Attributes::new(),
-        };
-        let remote_address = EndpointAddress {
-            network_type: handshake_output.endpoint.get_network_type(),
-            address: ByteStr::from(handshake_output.endpoint.get_peer_address().to_string()),
-            attributes: Attributes::new(),
-        };
+        let local_address = handshake_output.endpoint.local_address().clone();
+        let remote_address = handshake_output.endpoint.peer_address().clone();
 
         let transport = HyperStream::new(handshake_output.endpoint);
 

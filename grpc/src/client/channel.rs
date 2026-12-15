@@ -87,6 +87,7 @@ use crate::client::stream_util::CompletionRecvStream;
 use crate::client::stream_util::FailingRecvStream;
 use crate::client::subchannel::InternalSubchannel;
 use crate::client::subchannel::NopBackoff;
+use crate::client::transport::ArcTransport;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::TransportRegistry;
@@ -691,8 +692,8 @@ impl load_balancing::ChannelController for LbChannelController {
     ) -> (Arc<dyn Subchannel>, SubchannelState) {
         let transport = self
             .transport_registry
-            .get_transport(address.network_type)
-            .unwrap();
+            .get_transport(&address.address)
+            .unwrap_or_else(ArcTransport::failing);
         (
             InternalSubchannel::new_arc(
                 address.clone(),
@@ -1278,11 +1279,9 @@ mod tests {
         resolver
             .update(ResolverUpdate {
                 endpoints: Ok(vec![Endpoint {
-                    addresses: vec![EndpointAddress {
-                        network_type: name_resolution::TCP_IP_NETWORK_TYPE,
-                        address: "127.0.0.1:1".to_string().into(),
-                        ..Default::default()
-                    }],
+                    addresses: vec![EndpointAddress::new(crate::core::TcpAddress(
+                        "127.0.0.1:1".parse().unwrap(),
+                    ))],
                     ..Default::default()
                 }]),
                 service_config: Ok(Some(
@@ -1296,6 +1295,64 @@ mod tests {
             .await
             .unwrap();
         channel
+    }
+
+    // A subchannel for an address of a type with no registered transport
+    // reports TRANSIENT_FAILURE, failing RPCs, instead of panicking the
+    // channel.
+    #[tokio::test]
+    async fn address_without_transport_fails_rpcs() {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct UnknownAddress;
+        impl std::fmt::Display for UnknownAddress {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("unknown")
+            }
+        }
+        impl crate::core::Address for UnknownAddress {}
+
+        let runtime = test_runtime();
+        let (scheme, mut resolver_rx) = FakeResolverBuilder::register();
+        let mut channel = Channel::builder(
+            format!("{scheme}:///unused"),
+            Arc::new(LocalChannelCredentials::new()),
+            runtime.clone(),
+        )
+        .build();
+        channel.get_state(true);
+        let resolver = runtime
+            .timeout(Duration::from_secs(5), resolver_rx.recv())
+            .await
+            .expect("timed out waiting for the channel to build its resolver")
+            .unwrap();
+        resolver
+            .update(ResolverUpdate {
+                endpoints: Ok(vec![Endpoint {
+                    addresses: vec![EndpointAddress::new(UnknownAddress)],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let (_tx, mut rx) = runtime
+            .timeout(
+                Duration::from_secs(5),
+                channel.invoke(RequestHeaders::new(), CallOptions::default()),
+            )
+            .await
+            .expect("the RPC should fail");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        let err = trailers.status().as_ref().unwrap_err();
+        assert_eq!(err.code(), StatusCodeError::Unavailable);
+        assert!(
+            err.message().contains("no transport found"),
+            "unexpected error: {}",
+            err.message()
+        );
     }
 
     // A pick of a subchannel that is no longer READY (the LB policy hasn't

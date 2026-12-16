@@ -262,9 +262,9 @@ impl Server {
     /// multiple listeners concurrently by calling this method once per
     /// listener.
     ///
-    /// After the accept loop ends, the listener is dropped, all open HTTP/2
-    /// connections receive a GOAWAY frame, and the server waits for in-flight
-    /// RPCs to finish before returning.
+    /// After the accept loop ends, the server drains as described in
+    /// [`Server::serve_with_shutdown`] before returning. To also stop serving
+    /// gracefully on demand, use [`Server::serve_with_shutdown`].
     ///
     /// # Errors
     ///
@@ -282,17 +282,47 @@ impl Server {
     /// When `signal` completes:
     /// 1. The server stops accepting new connections and drops the listener,
     ///    immediately closing the listening socket.
-    /// 2. All open HTTP/2 connections receive a GOAWAY frame.
+    /// 2. Every open connection is drained (e.g. for HTTP/2, by sending a
+    ///    GOAWAY frame).
     /// 3. In-flight RPCs continue to completion.
-    /// 4. This method returns once all connections are closed.
+    /// 4. This method returns `Ok(())` once all connections are closed.
     ///
-    /// If the listener fails to accept, the server drains the same way and
-    /// then returns the listener's error.
+    /// If the listener fails to accept, the server drains the same way and then
+    /// returns the listener's error.
     ///
     /// Draining has no time limit. To bound it, drop the returned future, for
     /// example by racing it against a timer; dropping it closes all remaining
     /// connections.
-    pub(crate) async fn serve_with_shutdown(
+    ///
+    /// To stop multiple listeners with one signal, give each call its own clone
+    /// of a shared signal, e.g. `token.clone().cancelled_owned()` from a
+    /// `tokio_util::sync::CancellationToken`.
+    ///
+    /// # Examples
+    ///
+    /// Serve until Ctrl-C:
+    ///
+    /// ```ignore
+    /// server
+    ///     .serve_with_shutdown(listener, async {
+    ///         let _ = tokio::signal::ctrl_c().await;
+    ///     })
+    ///     .await?;
+    /// ```
+    ///
+    /// Serve until `token` is cancelled, then drain for at most 30 seconds:
+    ///
+    /// ```ignore
+    /// let serving = server.serve_with_shutdown(listener, token.clone().cancelled_owned());
+    /// tokio::select! {
+    ///     res = serving => res?,
+    ///     _ = async {
+    ///         token.cancelled().await;
+    ///         tokio::time::sleep(Duration::from_secs(30)).await;
+    ///     } => {} // Drain timed out; dropping `serving` closes all connections.
+    /// }
+    /// ```
+    pub async fn serve_with_shutdown(
         &self,
         listener: impl Listener,
         signal: impl Future<Output = ()>,

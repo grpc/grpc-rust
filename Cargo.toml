@@ -106,6 +106,7 @@ indexmap = { version = "2.7.0", default-features = false }
 itoa = { version = "1.0.5", default-features = false }
 libc = { version = "0.2.186", default-features = false }
 listenfd = { version = "1.0", default-features = false }
+lru = { version = "0.16.3", default-features = false }
 nix = { version = "0.31.3", default-features = false }
 opentelemetry = { version = "0.32", default-features = false }
 opentelemetry_sdk = { version = "0.32", default-features = false }

@@ -36,6 +36,7 @@ use crate::transport::{
     Certificate, Identity,
     service::tls::{
         ALPN_H2, TlsError, convert_certificate_to_pki_types, convert_identity_to_pki_types,
+        crypto_provider,
     },
 };
 
@@ -54,17 +55,33 @@ impl TlsAcceptor {
         use_key_log: bool,
         timeout: Option<Duration>,
     ) -> Result<Self, crate::BoxError> {
-        let builder = ServerConfig::builder();
+        let builder = match crypto_provider() {
+            Some(provider) => ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap(),
+            // Neither `tls-ring` nor `tls-aws-lc` is enabled and no process-default
+            // provider is installed. Let rustls pick one from its own crate
+            // features, or panic. rustls 0.23.49 deprecated this implicit
+            // selection, but there is no public replacement for it.
+            #[allow(deprecated)]
+            None => ServerConfig::builder(),
+        };
 
         let builder = match client_ca_root {
             None => builder.with_no_client_auth(),
             Some(cert) => {
                 let mut roots = RootCertStore::empty();
                 roots.add_parsable_certificates(convert_certificate_to_pki_types(cert)?);
+                // Verify client certificates with the same provider as the
+                // server config.
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    roots.into(),
+                    builder.crypto_provider().clone(),
+                );
                 let verifier = if client_auth_optional {
-                    WebPkiClientVerifier::builder(roots.into()).allow_unauthenticated()
+                    verifier.allow_unauthenticated()
                 } else {
-                    WebPkiClientVerifier::builder(roots.into())
+                    verifier
                 }
                 .build()?;
                 builder.with_client_cert_verifier(verifier)

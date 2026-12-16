@@ -107,11 +107,11 @@ pub mod handshaker_service_server {
     )
     }
 
-    fn register_methods(self) -> std::vec::Vec<(std::string::String, std::sync::Arc<dyn grpc::server::DynHandle>)> {
+    fn register_methods(self) -> std::vec::Vec<(std::string::String, grpc::server::boxed::ArcHandler)> {
     vec![
     (
         "/grpc.gcp.HandshakerService/DoHandshake".to_string(),
-        std::sync::Arc::new(grpc_protobuf::server::BidiStreamingAdapter::new(method_wrappers::DoHandshake {
+        grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::BidiStreamingAdapter::new(method_wrappers::DoHandshake {
             service: self.inner.clone(),
         })),
     ),

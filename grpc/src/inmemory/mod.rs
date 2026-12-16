@@ -73,8 +73,8 @@ use crate::core::StreamError;
 use crate::credentials::SecurityInfo;
 use crate::credentials::SecurityLevel;
 use crate::rt::GrpcRuntime;
-use crate::server::DynHandle;
 use crate::server::GracefulConnection;
+use crate::server::Handle as _;
 use crate::server::Listener;
 use crate::server::RecvStream as ServerRecvStream;
 use crate::server::RequestHeaders as ServerRequestHeaders;
@@ -84,6 +84,7 @@ use crate::server::SendOptions as ServerSendOptions;
 use crate::server::SendStream as ServerSendStream;
 use crate::server::Trailers as ServerTrailers;
 use crate::server::Transport as ServerTransport;
+use crate::server::boxed::ArcHandler;
 
 static LISTENERS: LazyLock<Mutex<HashMap<String, mpsc::Sender<InMemoryServerCall>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -228,18 +229,16 @@ impl ServerTransport for InMemoryServerCall {
 
     fn serve(
         self,
-        handler: Arc<dyn DynHandle>,
+        handler: ArcHandler,
         _token: crate::private::SealedToken,
     ) -> InMemoryServingConnection {
         let mut send = InMemoryServerSendStream { tx: self.resp_tx };
-        let recv = Box::new(InMemoryServerRecvStream { rx: self.req_rx });
+        let recv = InMemoryServerRecvStream { rx: self.req_rx };
         let options = crate::server::CallOptions::default();
         let trailers_tx = self.trailer_tx;
 
         let inner = Box::pin(async move {
-            let trailers = handler
-                .dyn_handle(self.headers, options, &mut send, recv)
-                .await;
+            let trailers = handler.handle(self.headers, options, &mut send, recv).await;
             trailers_tx
                 .send(trailers)
                 .map_err(|_| "failed to send trailers: client receiver dropped".to_string())
@@ -645,7 +644,7 @@ mod tests {
         };
 
         let mut serving_conn = transport.serve(
-            Arc::new(HangingHandler(hs, hf)),
+            ArcHandler::new(HangingHandler(hs, hf)),
             crate::private::SealedToken,
         );
 

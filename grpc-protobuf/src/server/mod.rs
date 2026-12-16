@@ -37,7 +37,7 @@
 //!
 //! The generated service code implements the appropriate method trait. The
 //! corresponding adapter wraps the method implementation and implements
-//! [`grpc::server::DynHandle`] to handle incoming RPC requests.
+//! [`grpc::server::Handle`] to handle incoming RPC requests.
 //!
 //! # Streaming
 //!
@@ -52,10 +52,12 @@ use std::marker::PhantomData;
 
 use grpc::core::StreamEnded;
 use grpc::core::StreamError;
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::server::RecvStream;
 use grpc::server::ResponseStreamItem;
 use grpc::server::SendOptions;
+use grpc::server::SendStream;
+use grpc::server::boxed::BoxRecvStream;
+use grpc::server::boxed::RefSendStream;
 use protobuf::AsMut;
 use protobuf::AsView;
 use protobuf::Message;
@@ -75,20 +77,18 @@ pub use unary::*;
 
 /// Allows receiving streaming RPC protobuf request messages on the server.
 pub struct GrpcStreamingRequest<M> {
-    rx: BoxedRecvStream,
+    rx: BoxRecvStream,
     _phantom: PhantomData<M>,
 }
-
-type BoxedRecvStream = Box<dyn DynRecvStream>;
 
 impl<M> GrpcStreamingRequest<M>
 where
     M: Message,
 {
-    /// Creates a new [`GrpcStreamingRequest`].
-    pub(crate) fn new(rx: BoxedRecvStream) -> Self {
+    /// Creates a new [`GrpcStreamingRequest`] receiving from `rx`.
+    pub(crate) fn new(rx: impl RecvStream + 'static) -> Self {
         Self {
-            rx,
+            rx: BoxRecvStream::new(rx),
             _phantom: PhantomData,
         }
     }
@@ -102,7 +102,7 @@ where
         req: &mut impl AsMut<MutProxied = M>,
     ) -> Option<Result<(), StreamError>> {
         let mut req_view = ProtoRecvMessage::from_mut(req);
-        self.rx.dyn_recv(&mut req_view).await
+        self.rx.recv(&mut req_view).await
     }
 
     /// Receives the next request message from the stream.
@@ -121,7 +121,7 @@ where
 
 /// Allows sending streaming RPC protobuf response messages from the server.
 pub struct GrpcStreamingResponse<'a, M> {
-    tx: &'a mut dyn DynSendStream,
+    tx: RefSendStream<'a>,
     _phantom: PhantomData<M>,
 }
 
@@ -129,9 +129,9 @@ impl<'a, M> GrpcStreamingResponse<'a, M>
 where
     M: Message,
 {
-    pub(crate) fn new(tx: &'a mut dyn DynSendStream) -> Self {
+    pub(crate) fn new(tx: &'a mut impl SendStream) -> Self {
         Self {
-            tx,
+            tx: RefSendStream::new(tx),
             _phantom: PhantomData,
         }
     }
@@ -145,7 +145,7 @@ where
     /// the client; it only indicates that the stream has not yet terminated.
     pub async fn send(&mut self, resp: impl AsView<Proxied = M>) -> Result<(), StreamEnded> {
         self.tx
-            .dyn_send(
+            .send(
                 ResponseStreamItem::Message(&ProtoSendMessage::from_view(&resp)),
                 SendOptions::default(),
             )

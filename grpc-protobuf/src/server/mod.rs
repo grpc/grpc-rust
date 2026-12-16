@@ -102,7 +102,7 @@ where
         req: &mut impl AsMut<MutProxied = M>,
     ) -> Option<Result<(), StreamError>> {
         let mut req_view = ProtoRecvMessage::from_mut(req);
-        self.rx.dyn_next(&mut req_view).await
+        self.rx.dyn_recv(&mut req_view).await
     }
 
     /// Receives the next request message from the stream.

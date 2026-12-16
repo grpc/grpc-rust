@@ -117,7 +117,7 @@ impl Handle for EchoHandler {
         mut rx: impl ServerRecvStream + 'static,
     ) -> ServerTrailers {
         let mut request = BytesMessage::default();
-        if !matches!(rx.next(&mut request).await, Some(Ok(()))) {
+        if !matches!(rx.recv(&mut request).await, Some(Ok(()))) {
             return ServerTrailers::new(Err(StatusError::new(
                 StatusCodeError::InvalidArgument,
                 "expected a request message",

@@ -501,25 +501,25 @@ pub trait RecvStream {
     /// This method is not intended to be cancellation safe.  If the returned
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the RecvStream are undefined and data may be lost.
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
 }
 
 #[doc(hidden)]
 #[async_trait]
 pub trait DynRecvStream: Send {
-    async fn dyn_next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
+    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
 }
 
 #[async_trait]
 impl<T: RecvStream> DynRecvStream for T {
-    async fn dyn_next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        self.next(msg).await
+    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        self.recv(msg).await
     }
 }
 
 impl RecvStream for Box<dyn DynRecvStream + '_> {
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        (**self).dyn_next(msg).await
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        (**self).dyn_recv(msg).await
     }
 }
 
@@ -1030,7 +1030,7 @@ mod tests {
     struct NopRecvStream;
 
     impl RecvStream for NopRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }

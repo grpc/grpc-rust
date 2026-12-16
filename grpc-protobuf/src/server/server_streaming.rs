@@ -91,7 +91,7 @@ where
     ) -> Trailers {
         let mut req = <M::Request as Default>::default();
 
-        match rx.dyn_next(&mut ProtoRecvMessage::from_mut(&mut req)).await {
+        match rx.dyn_recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
             None => {
                 return trailers_from_status(Err(ServerStatusError::new(
                     StatusCodeError::Internal,
@@ -107,7 +107,7 @@ where
             Some(Ok(_)) => {}
         }
 
-        match rx.dyn_next(&mut ProtoRecvMessage::from_mut(&mut req)).await {
+        match rx.dyn_recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
             None => {}
             Some(Err(_)) => {
                 return trailers_from_status(Err(ServerStatusError::new(
@@ -192,7 +192,7 @@ mod tests {
     }
 
     impl RecvStream for MockRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             self.items.pop_front().unwrap_or(None)
         }
     }

@@ -76,6 +76,7 @@ use crate::private::SealedToken;
 use crate::rt::GrpcRuntime;
 use crate::send_future::SendFuture;
 
+pub mod boxed;
 pub mod builder;
 pub mod descriptor;
 pub(crate) mod http2_config;

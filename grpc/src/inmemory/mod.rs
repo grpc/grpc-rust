@@ -275,7 +275,7 @@ pub struct InMemoryServerRecvStream {
 }
 
 impl ServerRecvStream for InMemoryServerRecvStream {
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
         match self.rx.recv().await {
             Some(InMemoryRequestStreamItem::Message(mut buf)) => {
                 if msg.decode(&mut buf).is_err() {

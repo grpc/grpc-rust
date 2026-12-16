@@ -211,7 +211,7 @@ mod test {
 
     struct MockRecvStream;
     impl RecvStream for MockRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }

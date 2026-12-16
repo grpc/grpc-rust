@@ -86,7 +86,7 @@ impl RecvStream for HyperServerRecvStream {
     /// This implementation does not fuse the stream after returning `None` or
     /// `Some(Err(StreamError))`; callers must uphold the [`RecvStream`] contract
     /// and not call `next` again after reaching a terminal state.
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
         match self.inner.message().await {
             Ok(Some(mut bytes)) => Some(msg.decode(&mut bytes).map_err(|_| StreamError)),
             Ok(None) => None, // Body exhausted.
@@ -422,17 +422,17 @@ mod tests {
         let mut recv = HyperServerRecvStream::new(body, None);
 
         let mut msg1 = BytesCapture::new();
-        let result1 = recv.next(&mut msg1).await;
+        let result1 = recv.recv(&mut msg1).await;
         assert!(matches!(result1, Some(Ok(()))));
         assert_eq!(msg1.data(), Some(b"one".as_slice()));
 
         let mut msg2 = BytesCapture::new();
-        let result2 = recv.next(&mut msg2).await;
+        let result2 = recv.recv(&mut msg2).await;
         assert!(matches!(result2, Some(Ok(()))));
         assert_eq!(msg2.data(), Some(b"two".as_slice()));
 
         let mut msg3 = BytesCapture::new();
-        let result3 = recv.next(&mut msg3).await;
+        let result3 = recv.recv(&mut msg3).await;
         assert!(result3.is_none());
     }
 
@@ -442,7 +442,7 @@ mod tests {
         let mut recv = HyperServerRecvStream::new(body, None);
         let mut msg = BytesCapture::new();
 
-        let result = recv.next(&mut msg).await;
+        let result = recv.recv(&mut msg).await;
         assert!(result.is_none());
     }
 
@@ -454,7 +454,7 @@ mod tests {
         let mut recv = HyperServerRecvStream::new(body, Some(5));
         let mut msg = BytesCapture::new();
 
-        let result = recv.next(&mut msg).await;
+        let result = recv.recv(&mut msg).await;
         assert!(matches!(result, Some(Err(StreamError))));
     }
 
@@ -465,7 +465,7 @@ mod tests {
         let mut recv = HyperServerRecvStream::new(body, None);
         let mut msg = FailingRecvMessage;
 
-        let result = recv.next(&mut msg).await;
+        let result = recv.recv(&mut msg).await;
         assert!(matches!(result, Some(Err(StreamError))));
     }
 

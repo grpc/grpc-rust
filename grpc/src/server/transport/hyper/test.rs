@@ -500,7 +500,7 @@ async fn oversize_request_message_surfaces_recv_error_to_handler() {
             mut rx: BoxedRecvStream,
         ) -> Trailers {
             let mut msg = BytesCapture::new();
-            match rx.dyn_next(&mut msg).await {
+            match rx.dyn_recv(&mut msg).await {
                 Some(Ok(())) => Trailers::new(Ok(())),
                 Some(Err(StreamError)) => Trailers::new(Err(StatusError::new(
                     StatusCodeError::Internal,

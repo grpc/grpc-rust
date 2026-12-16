@@ -62,12 +62,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::watch;
 
-use crate::async_trait;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -77,7 +75,6 @@ use crate::metadata::AsciiMetadataValue;
 use crate::metadata::MetadataMap;
 use crate::private::SealedToken;
 use crate::rt::GrpcRuntime;
-use crate::send_future::SendFuture;
 
 pub mod boxed;
 pub mod builder;
@@ -362,33 +359,6 @@ pub trait Handle: Send + Sync {
     ) -> Trailers;
 }
 
-#[doc(hidden)]
-#[async_trait]
-pub trait DynHandle: Send + Sync {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers;
-}
-
-#[async_trait]
-impl<T: Handle> DynHandle for T {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        mut tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers {
-        self.handle(headers, options, &mut tx, rx).make_send().await
-    }
-}
-
-pub(crate) type BoxedRecvStream = Box<dyn DynRecvStream>;
-
 /// An item in a response stream from the server's view.
 ///
 /// These items are sent to the client via a [`SendStream`], using references to
@@ -421,47 +391,6 @@ pub trait SendStream {
     ) -> Result<(), StreamEnded>;
 }
 
-#[doc(hidden)]
-#[async_trait]
-pub trait DynSendStream: Send {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded>;
-}
-
-#[async_trait]
-impl<T: SendStream> DynSendStream for T {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        self.send(item, options).await
-    }
-}
-
-impl SendStream for &mut (dyn DynSendStream + '_) {
-    async fn send(
-        &mut self,
-        item: ResponseStreamItem<'_>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        (**self).dyn_send(item, options).await
-    }
-}
-
-impl SendStream for Box<dyn DynSendStream + '_> {
-    async fn send(
-        &mut self,
-        item: ResponseStreamItem<'_>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        (**self).dyn_send(item, options).await
-    }
-}
-
 /// Contains settings to configure a send operation on a SendStream.
 #[derive(Default)]
 #[non_exhaustive]
@@ -492,25 +421,6 @@ pub trait RecvStream {
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the RecvStream are undefined and data may be lost.
     async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynRecvStream: Send {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
-}
-
-#[async_trait]
-impl<T: RecvStream> DynRecvStream for T {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        self.recv(msg).await
-    }
-}
-
-impl RecvStream for Box<dyn DynRecvStream + '_> {
-    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        (**self).dyn_recv(msg).await
-    }
 }
 
 /// Contains all information transmitted in the response headers of an RPC.

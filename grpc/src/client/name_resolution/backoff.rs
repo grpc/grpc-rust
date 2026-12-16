@@ -53,10 +53,7 @@ pub struct ExponentialBackoff {
 
 /// This is a backoff configuration with the default values specified
 /// at https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md.
-///
-/// This should be useful for callers who want to configure backoff with
-/// non-default values only for a subset of the options.
-pub const DEFAULT_EXPONENTIAL_CONFIG: BackoffConfig = BackoffConfig {
+const DEFAULT_EXPONENTIAL_CONFIG: BackoffConfig = BackoffConfig {
     base_delay: Duration::from_secs(1),
     multiplier: 1.6,
     jitter: 0.2,
@@ -112,6 +109,12 @@ impl ExponentialBackoff {
     }
 }
 
+impl Default for ExponentialBackoff {
+    fn default() -> Self {
+        Self::new(DEFAULT_EXPONENTIAL_CONFIG).expect("DEFAULT_EXPONENTIAL_CONFIG is valid")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -128,6 +131,7 @@ mod tests {
     fn default_config_is_valid() {
         let result = ExponentialBackoff::new(DEFAULT_EXPONENTIAL_CONFIG.clone());
         assert!(result.is_ok());
+        let _ = ExponentialBackoff::default();
     }
 
     #[test]

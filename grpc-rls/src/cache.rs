@@ -33,18 +33,12 @@ use std::fmt;
 use std::time::Duration;
 use std::time::Instant;
 
-use grpc::__internal::client::name_resolution::backoff::BackoffConfig;
-use grpc::__internal::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
 use grpc::__internal::client::name_resolution::backoff::ExponentialBackoff;
 use grpc::StatusError;
 use lru::LruCache;
 
 use crate::keys::CacheKey;
 use crate::keys::CacheKeyRef;
-
-/// Backoff for retrying a failed RLS request for one data cache entry. These
-/// are gRPC's default connection backoff values.
-const CACHE_ENTRY_BACKOFF: BackoffConfig = DEFAULT_EXPONENTIAL_CONFIG;
 
 /// LRU eviction skips an entry until this long after it was added, so queued
 /// picks can use its response before a too-small cache evicts it.
@@ -228,9 +222,7 @@ impl<T> DataCache<T> {
         status: StatusError,
         backoff_state: Option<ExponentialBackoff>,
     ) -> Evicted<T> {
-        let mut backoff_state = backoff_state.unwrap_or_else(|| {
-            ExponentialBackoff::new(CACHE_ENTRY_BACKOFF).expect("CACHE_ENTRY_BACKOFF is valid")
-        });
+        let mut backoff_state = backoff_state.unwrap_or_default();
         let delay = backoff_state.backoff_duration();
         let failure = Failure {
             status,
@@ -476,6 +468,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
+    use grpc::__internal::client::name_resolution::backoff::BackoffConfig;
     use grpc::StatusCodeError;
     use grpc::metadata::MetadataMap;
     use serde_json::json;
@@ -649,11 +642,11 @@ mod tests {
         }
     }
 
+    /// Checks that `delay` falls within gRPC's default initial backoff range
+    /// (1s ± 20% jitter).
     fn assert_cache_backoff_delay(delay: Duration) {
-        let base = CACHE_ENTRY_BACKOFF.base_delay.as_secs_f64();
-        let jitter = CACHE_ENTRY_BACKOFF.jitter;
-        let range = base * (1.0 - jitter)..=base * (1.0 + jitter);
-        assert!(range.contains(&delay.as_secs_f64()), "{delay:?}");
+        let range = Duration::from_millis(800)..=Duration::from_millis(1200);
+        assert!(range.contains(&delay), "{delay:?}");
     }
 
     fn assert_size_is_sum_of_entries(cache: &DataCache<String>) {

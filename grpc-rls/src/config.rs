@@ -299,8 +299,6 @@ fn validate_lookup_service(lookup_service: &str) -> Result<(), String> {
     if lookup_service.is_empty() {
         return Err("must be non-empty".to_string());
     }
-    // TODO: Support targets without a scheme using the channel's default scheme
-    // once default-scheme resolution is supported in `Channel`.
     let target: Target = lookup_service
         .parse()
         .map_err(|err| format!("must be a valid target URI: {err}"))?;

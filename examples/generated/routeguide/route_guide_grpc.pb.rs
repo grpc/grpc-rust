@@ -251,20 +251,20 @@ pub mod route_guide_server {
         fn register_methods(
             self,
         ) -> std::vec::Vec<
-            (std::string::String, std::sync::Arc<dyn grpc::server::DynHandle>),
+            (std::string::String, grpc::server::boxed::ArcHandler),
         > {
             vec![
                 ("/routeguide.RouteGuide/GetFeature".to_string(),
-                std::sync::Arc::new(grpc_protobuf::server::UnaryAdapter::new(method_wrappers::GetFeature
+                grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::UnaryAdapter::new(method_wrappers::GetFeature
                 { service : self.inner.clone(), })),),
                 ("/routeguide.RouteGuide/ListFeatures".to_string(),
-                std::sync::Arc::new(grpc_protobuf::server::ServerStreamingAdapter::new(method_wrappers::ListFeatures
+                grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::ServerStreamingAdapter::new(method_wrappers::ListFeatures
                 { service : self.inner.clone(), })),),
                 ("/routeguide.RouteGuide/RecordRoute".to_string(),
-                std::sync::Arc::new(grpc_protobuf::server::ClientStreamingAdapter::new(method_wrappers::RecordRoute
+                grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::ClientStreamingAdapter::new(method_wrappers::RecordRoute
                 { service : self.inner.clone(), })),),
                 ("/routeguide.RouteGuide/RouteChat".to_string(),
-                std::sync::Arc::new(grpc_protobuf::server::BidiStreamingAdapter::new(method_wrappers::RouteChat
+                grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::BidiStreamingAdapter::new(method_wrappers::RouteChat
                 { service : self.inner.clone(), })),),
             ]
         }

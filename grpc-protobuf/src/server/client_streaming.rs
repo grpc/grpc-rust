@@ -22,14 +22,13 @@
  *
  */
 
-use grpc::async_trait;
 use grpc::server::CallOptions;
-use grpc::server::DynHandle;
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::server::Handle;
+use grpc::server::RecvStream;
 use grpc::server::RequestHeaders;
 use grpc::server::ResponseStreamItem;
 use grpc::server::SendOptions;
+use grpc::server::SendStream;
 use grpc::server::Trailers;
 use protobuf::AsMut;
 use protobuf::Message;
@@ -77,17 +76,16 @@ impl<M> ClientStreamingAdapter<M> {
     }
 }
 
-#[async_trait]
-impl<M> DynHandle for ClientStreamingAdapter<M>
+impl<M> Handle for ClientStreamingAdapter<M>
 where
     M: ClientStreamingMethod,
 {
-    async fn dyn_handle(
+    async fn handle(
         &self,
         _headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: Box<dyn DynRecvStream>,
+        tx: &mut impl SendStream,
+        rx: impl RecvStream + 'static,
     ) -> Trailers {
         let requests = GrpcStreamingRequest::new(rx);
         let mut resp = <M::Response as Default>::default();
@@ -97,9 +95,7 @@ where
             let send = ProtoSendMessage::from_view(&resp);
             let mut options = SendOptions::default();
             options.final_msg = true;
-            let _ = tx
-                .dyn_send(ResponseStreamItem::Message(&send), options)
-                .await;
+            let _ = tx.send(ResponseStreamItem::Message(&send), options).await;
         }
 
         trailers_from_status(status)
@@ -177,10 +173,10 @@ mod tests {
         let headers = RequestHeaders::new("/test.TestService/TestMethod", connection_info);
 
         let mut tx = MockSendStream;
-        let rx: Box<dyn DynRecvStream> = Box::new(EmptyRecvStream);
+        let rx = EmptyRecvStream;
 
         let trailers = adapter
-            .dyn_handle(headers, CallOptions::default(), &mut tx, rx)
+            .handle(headers, CallOptions::default(), &mut tx, rx)
             .await;
 
         assert!(trailers.status().is_ok());

@@ -89,11 +89,11 @@ pub mod greeter_server {
         fn register_methods(
             self,
         ) -> std::vec::Vec<
-            (std::string::String, std::sync::Arc<dyn grpc::server::DynHandle>),
+            (std::string::String, grpc::server::boxed::ArcHandler),
         > {
             vec![
                 ("/helloworld.Greeter/SayHello".to_string(),
-                std::sync::Arc::new(grpc_protobuf::server::UnaryAdapter::new(method_wrappers::SayHello
+                grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::UnaryAdapter::new(method_wrappers::SayHello
                 { service : self.inner.clone(), })),),
             ]
         }

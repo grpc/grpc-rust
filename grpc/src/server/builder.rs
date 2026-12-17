@@ -94,7 +94,6 @@ mod tests {
     use crate::core::StreamError;
     use crate::core::test_connection_info;
     use crate::server::CallOptions;
-    use crate::server::DynHandle;
     use crate::server::Handle;
     use crate::server::RecvStream;
     use crate::server::RequestHeaders;
@@ -103,6 +102,7 @@ mod tests {
     use crate::server::SendStream;
     use crate::server::Server;
     use crate::server::Trailers;
+    use crate::server::boxed::ArcHandler;
     use crate::server::descriptor::MethodDescriptor;
     use crate::server::descriptor::ServiceDescriptor;
     use crate::server::interceptor::Intercept;
@@ -173,10 +173,10 @@ mod tests {
             ServiceDescriptor::new("test.Svc", vec![MethodDescriptor::new("/test.Svc/Method")])
         }
 
-        fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+        fn register_methods(self) -> Vec<(String, ArcHandler)> {
             vec![(
                 "/test.Svc/Method".to_string(),
-                Arc::new(TrackingHandler { order: self.order }),
+                ArcHandler::new(TrackingHandler { order: self.order }),
             )]
         }
     }
@@ -193,11 +193,11 @@ mod tests {
             .handler
             .as_ref()
             .unwrap()
-            .dyn_handle(
+            .handle(
                 RequestHeaders::new("/test.Svc/Method", test_connection_info()),
                 CallOptions::new(),
                 &mut MockSendStream,
-                Box::new(MockRecvStream),
+                MockRecvStream,
             )
             .await
     }
@@ -238,7 +238,7 @@ mod tests {
             fn descriptor(&self) -> ServiceDescriptor {
                 ServiceDescriptor::new("test.A", vec![])
             }
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![]
             }
         }
@@ -248,7 +248,7 @@ mod tests {
             fn descriptor(&self) -> ServiceDescriptor {
                 ServiceDescriptor::new("test.B", vec![])
             }
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![]
             }
         }

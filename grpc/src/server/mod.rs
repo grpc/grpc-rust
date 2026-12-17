@@ -56,15 +56,16 @@
 //!   initiate a request.
 //! - **[`ResponseHeaders`] / [`Trailers`]:** Represent gRPC headers and
 //!   trailers sent to the client during the server's response.
+//! - **[`ArcHandler`]:** A type-erased [`Handle`], used by
+//!   [`Service`](service::Service) implementations to register their methods.
+//!   See the [`boxed`] module for this and other type-erased wrappers.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::watch;
 
-use crate::async_trait;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -74,8 +75,8 @@ use crate::metadata::AsciiMetadataValue;
 use crate::metadata::MetadataMap;
 use crate::private::SealedToken;
 use crate::rt::GrpcRuntime;
-use crate::send_future::SendFuture;
 
+pub mod boxed;
 pub mod builder;
 pub mod descriptor;
 pub(crate) mod http2_config;
@@ -85,6 +86,7 @@ pub(crate) mod router;
 pub mod service;
 pub(crate) mod transport;
 
+use boxed::ArcHandler;
 use builder::ServerBuilder;
 pub use http2_config::Http2Config;
 use interceptor::Identity;
@@ -134,7 +136,7 @@ pub trait GracefulConnection: Future<Output = Result<(), String>> + Send + 'stat
 /// Create one with [`Server::builder`], then call [`Server::serve`] with one
 /// or more [`Listener`]s.
 pub struct Server {
-    handler: Option<Arc<dyn DynHandle>>,
+    handler: Option<ArcHandler>,
 }
 
 mod sealed {
@@ -191,7 +193,7 @@ pub trait Transport: Send + 'static {
     ///
     /// The transport uses the runtime provided by the [`Listener`] that
     /// created it.
-    fn serve(self, handler: Arc<dyn DynHandle>, token: SealedToken) -> Self::Connection;
+    fn serve(self, handler: ArcHandler, token: SealedToken) -> Self::Connection;
 }
 
 /// Coordinates graceful shutdown across all spawned connections.
@@ -252,7 +254,7 @@ impl Server {
     /// Creates a new server with the given handler.
     pub(crate) fn new(handler: impl Handle + 'static) -> Self {
         Self {
-            handler: Some(Arc::new(handler)),
+            handler: Some(ArcHandler::new(handler)),
         }
     }
 
@@ -362,33 +364,6 @@ pub trait Handle: Send + Sync {
     ) -> Trailers;
 }
 
-#[doc(hidden)]
-#[async_trait]
-pub trait DynHandle: Send + Sync {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers;
-}
-
-#[async_trait]
-impl<T: Handle> DynHandle for T {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        mut tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers {
-        self.handle(headers, options, &mut tx, rx).make_send().await
-    }
-}
-
-pub(crate) type BoxedRecvStream = Box<dyn DynRecvStream>;
-
 /// An item in a response stream from the server's view.
 ///
 /// These items are sent to the client via a [`SendStream`], using references to
@@ -400,21 +375,6 @@ pub enum ResponseStreamItem<'a> {
     Message(&'a dyn SendMessage),
 }
 
-/// Bridges [`DynHandle`] (object-safe) back to [`Handle`] (generic),
-/// enabling interceptor composition on top of a dynamic handler.
-pub(crate) struct DynHandleWrapper(pub Arc<dyn DynHandle>);
-
-impl Handle for DynHandleWrapper {
-    async fn handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut impl SendStream,
-        rx: impl RecvStream + 'static,
-    ) -> Trailers {
-        self.0.dyn_handle(headers, options, tx, Box::new(rx)).await
-    }
-}
 /// Represents the sending side of a server stream.  See `ResponseStream`
 /// documentation for information about the different types of items and the
 /// order in which they must be sent.
@@ -434,47 +394,6 @@ pub trait SendStream {
         item: ResponseStreamItem<'_>,
         options: SendOptions,
     ) -> Result<(), StreamEnded>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynSendStream: Send {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded>;
-}
-
-#[async_trait]
-impl<T: SendStream> DynSendStream for T {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        self.send(item, options).await
-    }
-}
-
-impl SendStream for &mut (dyn DynSendStream + '_) {
-    async fn send(
-        &mut self,
-        item: ResponseStreamItem<'_>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        (**self).dyn_send(item, options).await
-    }
-}
-
-impl SendStream for Box<dyn DynSendStream + '_> {
-    async fn send(
-        &mut self,
-        item: ResponseStreamItem<'_>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        (**self).dyn_send(item, options).await
-    }
 }
 
 /// Contains settings to configure a send operation on a SendStream.
@@ -507,25 +426,6 @@ pub trait RecvStream {
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the RecvStream are undefined and data may be lost.
     async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynRecvStream: Send {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
-}
-
-#[async_trait]
-impl<T: RecvStream> DynRecvStream for T {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        self.recv(msg).await
-    }
-}
-
-impl RecvStream for Box<dyn DynRecvStream + '_> {
-    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        (**self).dyn_recv(msg).await
-    }
 }
 
 /// Contains all information transmitted in the response headers of an RPC.
@@ -1063,12 +963,12 @@ mod tests {
     impl Transport for MockTransport {
         type Connection = MockServingConnection;
 
-        fn serve(self, handler: Arc<dyn DynHandle>, _token: SealedToken) -> Self::Connection {
+        fn serve(self, handler: ArcHandler, _token: SealedToken) -> Self::Connection {
             let inner = Box::pin(async move {
                 let mut tx = NopSendStream;
-                let rx = Box::new(NopRecvStream);
+                let rx = NopRecvStream;
                 let _ = handler
-                    .dyn_handle(
+                    .handle(
                         RequestHeaders::new("/test.Draining/Method", test_connection_info()),
                         CallOptions::new(),
                         &mut tx,
@@ -1166,10 +1066,10 @@ mod tests {
                 )
             }
 
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![(
                     "/test.Draining/Method".to_string(),
-                    Arc::new(DrainingHandler {
+                    ArcHandler::new(DrainingHandler {
                         started: self.started,
                         unblock: self.unblock,
                     }),

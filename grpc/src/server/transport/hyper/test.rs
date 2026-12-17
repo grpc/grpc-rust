@@ -1715,8 +1715,6 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
     let info = info_rx.await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(info.local_address().is::<UnixAddress>());
-    assert!(info.remote_address().is::<UnixAddress>());
     assert_eq!(
         info.local_address()
             .downcast_ref::<UnixAddress>()

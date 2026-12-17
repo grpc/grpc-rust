@@ -579,7 +579,7 @@ mod tests {
         use crate::server::Listener;
         let listener = InMemoryListener::new(test_runtime());
         let addr = listener.local_address();
-        assert!(addr.is::<InMemoryAddress>());
+        assert!(addr.downcast_ref::<InMemoryAddress>().is_some());
         let debug = format!("{addr:?}");
         assert!(
             debug.contains("id:"),

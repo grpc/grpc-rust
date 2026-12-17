@@ -139,7 +139,7 @@ pub(crate) async fn tonic_transport_rpc() {
     println!("EchoServer listening on: {addr}");
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(&ArcAddress::new(TcpAddress(addr)))
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -147,7 +147,7 @@ pub(crate) async fn tonic_transport_rpc() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = ArcAddress::new(TcpAddress(addr));
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, mut disconnection_listener) = builder
         .connect(
             &address,
@@ -238,19 +238,17 @@ async fn grpc_invoke_tonic_unary() {
     assert_eq!(resp.message, "hello interop");
 
     let connection_info = headers.connection_info();
-    assert!(connection_info.local_address().is::<TcpAddress>());
     let local_addr = connection_info
         .local_address()
         .downcast_ref::<TcpAddress>()
         .unwrap()
-        .0;
+        .socket_addr();
     assert_eq!(local_addr.ip(), addr.ip());
-    assert!(connection_info.remote_address().is::<TcpAddress>());
     assert_eq!(
         connection_info
             .remote_address()
             .downcast_ref::<TcpAddress>(),
-        Some(&TcpAddress(addr))
+        Some(&TcpAddress::new(addr))
     );
     assert_eq!(connection_info.security_info().security_protocol(), "local");
 
@@ -297,7 +295,6 @@ mod unix_tests {
         assert!(trailers.status().is_ok());
 
         let connection_info = headers.connection_info();
-        assert!(connection_info.local_address().is::<UnixAddress>());
         // The client end of a Unix connection is unnamed.
         assert!(
             connection_info
@@ -305,7 +302,6 @@ mod unix_tests {
                 .downcast_ref::<UnixAddress>()
                 .is_some_and(|a| a.is_unnamed())
         );
-        assert!(connection_info.remote_address().is::<UnixAddress>());
         assert_eq!(
             connection_info
                 .remote_address()
@@ -434,12 +430,11 @@ async fn grpc_invoke_failure_cases() {
             .connection_info()
             .as_ref()
             .expect("connection_info should be present in trailers");
-        assert!(connection_info.remote_address().is::<TcpAddress>());
         assert_eq!(
             connection_info
                 .remote_address()
                 .downcast_ref::<TcpAddress>(),
-            Some(&TcpAddress(addr))
+            Some(&TcpAddress::new(addr))
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
     }
@@ -475,12 +470,11 @@ async fn grpc_invoke_failure_cases() {
             .connection_info()
             .as_ref()
             .expect("connection_info should be present in trailers");
-        assert!(connection_info.remote_address().is::<TcpAddress>());
         assert_eq!(
             connection_info
                 .remote_address()
                 .downcast_ref::<TcpAddress>(),
-            Some(&TcpAddress(addr))
+            Some(&TcpAddress::new(addr))
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
     }
@@ -516,12 +510,11 @@ async fn grpc_invoke_failure_cases() {
             .connection_info()
             .as_ref()
             .expect("connection_info should be present in trailers");
-        assert!(connection_info.remote_address().is::<TcpAddress>());
         assert_eq!(
             connection_info
                 .remote_address()
                 .downcast_ref::<TcpAddress>(),
-            Some(&TcpAddress(addr))
+            Some(&TcpAddress::new(addr))
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
     }
@@ -616,7 +609,7 @@ async fn tonic_transport_invalid_base64_headers() {
     let addr = server.addr();
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(&ArcAddress::new(TcpAddress(addr)))
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -624,7 +617,7 @@ async fn tonic_transport_invalid_base64_headers() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = ArcAddress::new(TcpAddress(addr));
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
@@ -675,7 +668,7 @@ async fn tonic_transport_recv_drop_cancels_send() {
     let addr = server.addr();
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(&ArcAddress::new(TcpAddress(addr)))
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -683,7 +676,7 @@ async fn tonic_transport_recv_drop_cancels_send() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = ArcAddress::new(TcpAddress(addr));
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
@@ -872,7 +865,7 @@ async fn address_attributes_passed_to_credentials() {
         .update(ResolverUpdate {
             endpoints: Ok(vec![Endpoint {
                 addresses: vec![EndpointAddress {
-                    address: ArcAddress::new(TcpAddress(addr)),
+                    address: ArcAddress::new(TcpAddress::new(addr)),
                     attributes: Attributes::new().add(TestAddressAttribute(42)),
                 }],
                 ..Default::default()
@@ -944,12 +937,11 @@ async fn trailers_only_metadata() {
         .connection_info()
         .as_ref()
         .expect("trailers should contain connection_info in trailers-only response");
-    assert!(connection_info.remote_address().is::<TcpAddress>());
     assert_eq!(
         connection_info
             .remote_address()
             .downcast_ref::<TcpAddress>(),
-        Some(&TcpAddress(addr))
+        Some(&TcpAddress::new(addr))
     );
 
     server.stop().await;
@@ -1087,7 +1079,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
     });
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(&ArcAddress::new(TcpAddress(addr)))
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -1095,7 +1087,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = ArcAddress::new(TcpAddress(addr));
+    let address = ArcAddress::new(TcpAddress::new(addr));
 
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
@@ -1136,14 +1128,14 @@ async fn connect_transport(
     addr: SocketAddr,
 ) -> (BoxInvoker, oneshot::Receiver<Result<(), String>>) {
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(&ArcAddress::new(TcpAddress(addr)))
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let security_opts = SecurityOpts {
         credentials: LocalChannelCredentials::new_arc(),
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = ArcAddress::new(TcpAddress(addr));
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, disconnection_listener) = builder
         .connect(
             &address,

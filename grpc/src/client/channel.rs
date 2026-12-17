@@ -1279,7 +1279,7 @@ mod tests {
         resolver
             .update(ResolverUpdate {
                 endpoints: Ok(vec![Endpoint {
-                    addresses: vec![EndpointAddress::new(crate::core::TcpAddress(
+                    addresses: vec![EndpointAddress::new(crate::core::TcpAddress::new(
                         "127.0.0.1:1".parse().unwrap(),
                     ))],
                     ..Default::default()

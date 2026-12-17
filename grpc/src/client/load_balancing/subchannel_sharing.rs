@@ -410,7 +410,7 @@ mod tests {
     use crate::rt::test_runtime;
 
     fn tcp_addr(s: &str) -> EndpointAddress {
-        EndpointAddress::new(TcpAddress(s.parse().unwrap()))
+        EndpointAddress::new(TcpAddress::new(s.parse().unwrap()))
     }
 
     // Constructs the test environment for SubchannelSharing tests, wrapping a

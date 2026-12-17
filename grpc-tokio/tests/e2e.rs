@@ -167,7 +167,7 @@ async fn bind_server(rt: GrpcRuntime) -> (u16, impl Future<Output = ()> + Send) 
         .local_address()
         .downcast_ref::<TcpAddress>()
         .expect("expected a TcpAddress")
-        .0
+        .socket_addr()
         .port();
     let serve = async move {
         let _ = server.serve(listener).await;

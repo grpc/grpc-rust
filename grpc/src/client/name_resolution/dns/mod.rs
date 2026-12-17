@@ -273,7 +273,7 @@ impl Resolver for DnsResolver {
                 let endpoints: Vec<_> = addrs
                     .iter()
                     .map(|a| Endpoint {
-                        addresses: vec![EndpointAddress::new(TcpAddress(*a))],
+                        addresses: vec![EndpointAddress::new(TcpAddress::new(*a))],
                         ..Default::default()
                     })
                     .collect();
@@ -371,6 +371,6 @@ fn parse_host_port(host_and_port: &str, default_port: u16) -> Result<Option<Host
 }
 
 fn nop_resolver_for_ip(ip: IpAddr, port: u16, options: ResolverOptions) -> Box<dyn Resolver> {
-    let addr = EndpointAddress::new(TcpAddress(SocketAddr::new(ip, port)));
+    let addr = EndpointAddress::new(TcpAddress::new(SocketAddr::new(ip, port)));
     NopResolver::new_with_addr(addr, options)
 }

@@ -27,6 +27,7 @@ use std::any::TypeId;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -74,8 +75,6 @@ mod sealed {
 ///
 /// On the client, the concrete type of an address selects the transport used
 /// to connect to it.
-///
-/// This is analogous to Go's `net.Addr` interface.
 pub trait Address: sealed::DynEqHash + fmt::Debug + fmt::Display + Send + Sync + 'static {}
 
 impl PartialEq for dyn Address + '_ {
@@ -119,11 +118,6 @@ impl ArcAddress {
     /// `T`.
     pub fn downcast_ref<T: Address>(&self) -> Option<&T> {
         (&*self.0 as &dyn Any).downcast_ref()
-    }
-
-    /// Returns `true` if the concrete type of the underlying address is `T`.
-    pub fn is<T: Address>(&self) -> bool {
-        self.address_type_id() == TypeId::of::<T>()
     }
 
     /// Returns the [`TypeId`] of the underlying address's concrete type.
@@ -188,7 +182,7 @@ impl fmt::Display for ArcAddress {
 /// `Display`-formats as `<ip>:<port>` (e.g. `127.0.0.1:8080` or `[::1]:443`)
 /// and `Debug`-formats as `TcpAddress(<ip>:<port>)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TcpAddress(pub SocketAddr);
+pub struct TcpAddress(SocketAddr);
 
 impl TcpAddress {
     /// Creates a new `TcpAddress` from a [`SocketAddr`].
@@ -250,10 +244,21 @@ enum UnixAddressKind {
 
 impl UnixAddress {
     /// Creates a pathname Unix domain socket address.
-    pub fn from_pathname(path: impl Into<PathBuf>) -> Self {
-        Self {
-            kind: UnixAddressKind::Pathname(path.into()),
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if `path` contains
+    /// a NUL byte.  Use [`from_abstract_name`](Self::from_abstract_name)
+    /// instead for abstract sockets.
+    pub fn from_pathname(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        if path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unix socket paths must not contain NUL bytes",
+            ));
         }
+        Ok(Self {
+            kind: UnixAddressKind::Pathname(path),
+        })
     }
 
     /// Creates an abstract namespace Unix domain socket address (without a
@@ -275,7 +280,10 @@ impl UnixAddress {
     #[cfg(unix)]
     pub fn from_socket_addr(addr: &std::os::unix::net::SocketAddr) -> Self {
         if let Some(path) = addr.as_pathname() {
-            return Self::from_pathname(path);
+            // Paths from the OS never contain NUL bytes.
+            return Self {
+                kind: UnixAddressKind::Pathname(path.to_path_buf()),
+            };
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -471,10 +479,8 @@ mod tests {
     #[test]
     fn tcp_address_downcast() {
         let addr: SocketAddr = "[::1]:443".parse().unwrap();
-        let tcp = TcpAddress(addr);
+        let tcp = TcpAddress::new(addr);
         let arc = ArcAddress::new(tcp);
-        assert!(arc.is::<TcpAddress>());
-        assert!(!arc.is::<UnixAddress>());
         assert_eq!(arc.downcast_ref::<TcpAddress>(), Some(&tcp));
         assert_eq!(arc.downcast_ref::<UnixAddress>(), None);
         assert_eq!(arc.address_type_id(), TypeId::of::<TcpAddress>());
@@ -488,7 +494,7 @@ mod tests {
 
     #[test]
     fn arc_address_delegates_display_and_debug() {
-        let tcp = TcpAddress("127.0.0.1:8080".parse().unwrap());
+        let tcp = TcpAddress::new("127.0.0.1:8080".parse().unwrap());
         let arc = ArcAddress::from(tcp);
         assert_eq!(arc.to_string(), tcp.to_string());
         assert_eq!(format!("{arc:?}"), format!("{tcp:?}"));
@@ -498,7 +504,7 @@ mod tests {
 
     #[test]
     fn unix_address_pathname() {
-        let addr = UnixAddress::from_pathname("/tmp/grpc.sock");
+        let addr = UnixAddress::from_pathname("/tmp/grpc.sock").unwrap();
         assert_eq!(addr.as_pathname(), Some(Path::new("/tmp/grpc.sock")));
         assert_eq!(addr.as_abstract_name(), None);
         assert!(!addr.is_unnamed());
@@ -535,12 +541,22 @@ mod tests {
         assert!(addr.to_path_buf().is_err());
     }
 
+    // A NUL byte would make tokio connect to an abstract socket (if leading) or
+    // is invalid in a path, so such paths are rejected.
+    #[test]
+    fn unix_address_pathname_with_nul_rejected() {
+        for path in ["\0grpc-test", "/tmp/a\0b"] {
+            let err = UnixAddress::from_pathname(path).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_address_from_socket_addr_pathname() {
         let std_addr = std::os::unix::net::SocketAddr::from_pathname("/tmp/grpc.sock").unwrap();
         let addr = UnixAddress::from_socket_addr(&std_addr);
-        assert_eq!(addr, UnixAddress::from_pathname("/tmp/grpc.sock"));
+        assert_eq!(addr, UnixAddress::from_pathname("/tmp/grpc.sock").unwrap());
     }
 
     #[cfg(target_os = "linux")]
@@ -566,10 +582,10 @@ mod tests {
 
     #[test]
     fn arc_address_eq_hash_and_hashmap_lookup() {
-        let a1 = ArcAddress::new(TcpAddress("127.0.0.1:8080".parse().unwrap()));
-        let a2 = ArcAddress::new(TcpAddress("127.0.0.1:8080".parse().unwrap()));
-        let a3 = ArcAddress::new(TcpAddress("127.0.0.1:8081".parse().unwrap()));
-        let unix = ArcAddress::new(UnixAddress::from_pathname("127.0.0.1:8080"));
+        let a1 = ArcAddress::new(TcpAddress::new("127.0.0.1:8080".parse().unwrap()));
+        let a2 = ArcAddress::new(TcpAddress::new("127.0.0.1:8080".parse().unwrap()));
+        let a3 = ArcAddress::new(TcpAddress::new("127.0.0.1:8081".parse().unwrap()));
+        let unix = ArcAddress::new(UnixAddress::from_pathname("127.0.0.1:8080").unwrap());
 
         assert_eq!(a1, a2);
         assert_eq!(hash_of(&a1), hash_of(&a2));

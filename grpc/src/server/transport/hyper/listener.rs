@@ -215,7 +215,7 @@ mod tests {
 
         fn local_address(&self) -> &ArcAddress {
             static ADDR: std::sync::LazyLock<ArcAddress> =
-                std::sync::LazyLock::new(|| ArcAddress::new(TcpAddress(FAKE_LOCAL_ADDR)));
+                std::sync::LazyLock::new(|| ArcAddress::new(TcpAddress::new(FAKE_LOCAL_ADDR)));
             &ADDR
         }
     }
@@ -239,7 +239,7 @@ mod tests {
             .local_address()
             .downcast_ref::<TcpAddress>()
             .expect("expected a TcpAddress")
-            .0
+            .socket_addr()
     }
 
     // `TcpListener::bind` returns a socket in blocking mode, so this
@@ -311,7 +311,7 @@ mod tests {
         let local_addr = listener.local_address();
 
         let addr = local_addr.downcast_ref::<TcpAddress>();
-        assert_eq!(addr, Some(&TcpAddress(FAKE_LOCAL_ADDR)));
+        assert_eq!(addr, Some(&TcpAddress::new(FAKE_LOCAL_ADDR)));
     }
 
     #[tokio::test]

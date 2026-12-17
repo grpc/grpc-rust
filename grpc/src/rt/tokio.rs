@@ -153,7 +153,7 @@ impl Runtime for TokioRuntime {
     ) -> Result<Box<dyn EndpointListener>, String> {
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        let local_addr = ArcAddress::new(TcpAddress(
+        let local_addr = ArcAddress::new(TcpAddress::new(
             listener.local_addr().map_err(|e| e.to_string())?,
         ));
         Ok(Box::new(TokioTcpListener {
@@ -186,8 +186,8 @@ impl StreamEndpoint<TcpStream> {
         let peer_addr = stream.peer_addr().map_err(|err| err.to_string())?;
         Ok(StreamEndpoint::new(
             stream,
-            ArcAddress::new(TcpAddress(local_addr)),
-            ArcAddress::new(TcpAddress(peer_addr)),
+            ArcAddress::new(TcpAddress::new(local_addr)),
+            ArcAddress::new(TcpAddress::new(peer_addr)),
         ))
     }
 }
@@ -209,8 +209,8 @@ impl EndpointListener for TokioTcpListener {
             };
             return Ok(Box::new(StreamEndpoint::new(
                 stream,
-                ArcAddress::new(TcpAddress(local_addr)),
-                ArcAddress::new(TcpAddress(peer_addr)),
+                ArcAddress::new(TcpAddress::new(local_addr)),
+                ArcAddress::new(TcpAddress::new(peer_addr)),
             )));
         }
     }

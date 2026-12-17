@@ -377,7 +377,7 @@ mod tests {
     fn update_for(addr: SocketAddr) -> ResolverUpdate {
         ResolverUpdate {
             endpoints: Ok(vec![Endpoint {
-                addresses: vec![EndpointAddress::new(TcpAddress(addr))],
+                addresses: vec![EndpointAddress::new(TcpAddress::new(addr))],
                 ..Default::default()
             }]),
             ..Default::default()

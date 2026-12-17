@@ -74,9 +74,9 @@ fn parse_target(target: &Target) -> Result<EndpointAddress, String> {
     if !host_port.is_empty() {
         return Err(format!("invalid (non-empty) authority: {host_port}"));
     }
-    Ok(EndpointAddress::new(UnixAddress::from_pathname(
-        target.path(),
-    )))
+    let addr = UnixAddress::from_pathname(target.path())
+        .map_err(|e| format!("invalid path {:?}: {e}", target.path()))?;
+    Ok(EndpointAddress::new(addr))
 }
 
 #[cfg(test)]
@@ -109,7 +109,9 @@ mod tests {
 
         let update = update_rx.recv().await.unwrap();
         let want_endpoint = Endpoint {
-            addresses: vec![EndpointAddress::new(UnixAddress::from_pathname(want_addr))],
+            addresses: vec![EndpointAddress::new(
+                UnixAddress::from_pathname(want_addr).unwrap(),
+            )],
             ..Default::default()
         };
 

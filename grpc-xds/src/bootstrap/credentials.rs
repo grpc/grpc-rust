@@ -119,8 +119,8 @@ mod tests {
         let peer_addr = stream.peer_addr().unwrap();
         Box::new(StreamEndpoint::new(
             stream,
-            ArcAddress::new(TcpAddress(local_addr)),
-            ArcAddress::new(TcpAddress(peer_addr)),
+            ArcAddress::new(TcpAddress::new(local_addr)),
+            ArcAddress::new(TcpAddress::new(peer_addr)),
         ))
     }
 

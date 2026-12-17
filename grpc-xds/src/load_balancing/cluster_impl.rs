@@ -1737,7 +1737,7 @@ mod tests {
             });
             PickResult::Pick(Pick {
                 subchannel: Arc::new(DummySubchannel {
-                    address: EndpointAddress::new(grpc::core::TcpAddress(
+                    address: EndpointAddress::new(grpc::core::TcpAddress::new(
                         "127.0.0.1:1".parse().unwrap(),
                     )),
                 }),

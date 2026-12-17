@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use crate::async_trait;
-
 use crate::core::ArcAddress;
 use crate::core::TcpAddress;
 use crate::core::UnixAddress;
@@ -84,7 +83,7 @@ impl ValidateAuthority for LocalConnectionAuthorityValidator {
 /// Refer to L62: https://github.com/grpc/proposal/blob/master/L62-core-call-credential-security-level.md
 fn security_level_for_endpoint(peer_addr: &ArcAddress) -> Result<SecurityLevel, String> {
     if let Some(tcp) = peer_addr.downcast_ref::<TcpAddress>()
-        && tcp.0.ip().to_canonical().is_loopback()
+        && tcp.socket_addr().ip().to_canonical().is_loopback()
     {
         return Ok(SecurityLevel::NoSecurity);
     }
@@ -197,22 +196,22 @@ mod test {
     #[test]
     fn test_security_level_for_endpoint_success() {
         assert_eq!(
-            level(TcpAddress("127.0.0.1:8080".parse().unwrap())),
+            level(TcpAddress::new("127.0.0.1:8080".parse().unwrap())),
             Ok(SecurityLevel::NoSecurity)
         );
         assert_eq!(
-            level(TcpAddress("[::1]:8080".parse().unwrap())),
+            level(TcpAddress::new("[::1]:8080".parse().unwrap())),
             Ok(SecurityLevel::NoSecurity)
         );
         // Local TCP credentials assign NoSecurity to loopback connections,
         // including IPv4-mapped IPv6 loopback addresses observed on dual-stack
         // (`[::]`) listeners.
         assert_eq!(
-            level(TcpAddress("[::ffff:127.0.0.1]:8080".parse().unwrap())),
+            level(TcpAddress::new("[::ffff:127.0.0.1]:8080".parse().unwrap())),
             Ok(SecurityLevel::NoSecurity)
         );
         assert_eq!(
-            level(UnixAddress::from_pathname("/file/path/name.sock")),
+            level(UnixAddress::from_pathname("/file/path/name.sock").unwrap()),
             Ok(SecurityLevel::PrivacyAndIntegrity)
         );
         assert_eq!(
@@ -227,8 +226,13 @@ mod test {
 
     #[test]
     fn test_security_level_for_endpoint_failure() {
-        assert!(level(TcpAddress("192.168.1.1:8080".parse().unwrap())).is_err());
-        assert!(level(TcpAddress("[::ffff:192.168.1.1]:8080".parse().unwrap())).is_err());
+        assert!(level(TcpAddress::new("192.168.1.1:8080".parse().unwrap())).is_err());
+        assert!(
+            level(TcpAddress::new(
+                "[::ffff:192.168.1.1]:8080".parse().unwrap()
+            ))
+            .is_err()
+        );
 
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct UnknownAddress;
@@ -284,7 +288,7 @@ mod test {
         let (mut server_stream, _) = listener.accept().await.unwrap();
         assert_eq!(
             endpoint.local_address().downcast_ref::<TcpAddress>(),
-            Some(&TcpAddress(server_stream.peer_addr().unwrap()))
+            Some(&TcpAddress::new(server_stream.peer_addr().unwrap()))
         );
         let test_data = b"hello grpc";
         server_stream.write_all(test_data).await.unwrap();

@@ -268,7 +268,7 @@ mod tests {
     use crate::rt::test_runtime;
 
     fn test_connection_info() -> ConnectionInfo {
-        let addr = ArcAddress::new(TcpAddress("127.0.0.1:50051".parse().unwrap()));
+        let addr = ArcAddress::new(TcpAddress::new("127.0.0.1:50051".parse().unwrap()));
         ConnectionInfo::new(
             addr.clone(),
             addr,

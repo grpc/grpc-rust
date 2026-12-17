@@ -250,7 +250,7 @@ mod tests {
     use crate::status::StatusError;
 
     fn test_grpc_service(handler: Arc<dyn DynHandle>) -> HyperGrpcService {
-        let addr = ArcAddress::new(TcpAddress("127.0.0.1:50051".parse().unwrap()));
+        let addr = ArcAddress::new(TcpAddress::new("127.0.0.1:50051".parse().unwrap()));
         let connection_info = ConnectionInfo::new(
             addr.clone(),
             addr,

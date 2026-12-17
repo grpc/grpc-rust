@@ -130,7 +130,7 @@ impl StreamAddress for TcpAddress {
         opts: &TransportOptions,
     ) -> Result<ConnectFuture, String> {
         Ok(runtime.tcp_stream(
-            self.0,
+            self.socket_addr(),
             TcpOptions {
                 enable_nodelay: opts.tcp_nodelay,
                 keepalive: opts.tcp_keepalive,

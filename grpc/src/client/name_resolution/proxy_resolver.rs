@@ -357,7 +357,7 @@ mod tests {
 
     impl ResolverBuilder for MockResolverBuilder {
         fn build(&self, _target: &Target, options: ResolverOptions) -> Box<dyn Resolver> {
-            let addr = EndpointAddress::new(TcpAddress(DIRECT_ADDRESS.parse().unwrap()));
+            let addr = EndpointAddress::new(TcpAddress::new(DIRECT_ADDRESS.parse().unwrap()));
             NopResolver::new_with_addr(addr, options)
         }
 
@@ -676,7 +676,7 @@ mod tests {
 
     impl ResolverBuilder for CustomAuthorityBuilder {
         fn build(&self, _target: &Target, options: ResolverOptions) -> Box<dyn Resolver> {
-            let addr = EndpointAddress::new(TcpAddress(DIRECT_ADDRESS.parse().unwrap()));
+            let addr = EndpointAddress::new(TcpAddress::new(DIRECT_ADDRESS.parse().unwrap()));
             NopResolver::new_with_addr(addr, options)
         }
 

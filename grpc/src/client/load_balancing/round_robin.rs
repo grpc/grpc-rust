@@ -249,7 +249,7 @@ mod test {
     fn create_endpoints(num_endpoints: usize) -> Vec<Endpoint> {
         let mut endpoints = Vec::with_capacity(num_endpoints);
         for i in 0..num_endpoints {
-            let addresses = vec![EndpointAddress::new(TcpAddress(
+            let addresses = vec![EndpointAddress::new(TcpAddress::new(
                 format!("{}.{}.{}.{}:{}", i + 1, i + 1, i + 1, i + 1, 1)
                     .parse()
                     .unwrap(),
@@ -266,7 +266,7 @@ mod test {
     fn create_endpoint(num_addresses: usize) -> Endpoint {
         let mut addresses = Vec::with_capacity(num_addresses);
         for i in 0..num_addresses {
-            addresses.push(EndpointAddress::new(TcpAddress(
+            addresses.push(EndpointAddress::new(TcpAddress::new(
                 format!("{}.{}.{}.{}:{}", i, i, i, i, i).parse().unwrap(),
             )));
         }

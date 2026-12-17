@@ -588,14 +588,14 @@ mod test {
 
         // EndpointAddress A: without metadata attributes
         let addr_a = EndpointAddress {
-            address: ArcAddress::new(TcpAddress(addr_base)),
+            address: ArcAddress::new(TcpAddress::new(addr_base)),
             attributes: Attributes::new(),
         };
 
         // EndpointAddress B: with metadata attributes
         let attrs = Attributes::new().add("metadata_payload".to_string());
         let addr_b = EndpointAddress {
-            address: ArcAddress::new(TcpAddress(addr_base)),
+            address: ArcAddress::new(TcpAddress::new(addr_base)),
             attributes: attrs,
         };
 
@@ -614,7 +614,7 @@ mod test {
 
         // Verify that changing the address type changes the hash
         let addr_diff_net = EndpointAddress {
-            address: ArcAddress::new(UnixAddress::from_pathname("127.0.0.1:8080")),
+            address: ArcAddress::new(UnixAddress::from_pathname("127.0.0.1:8080").unwrap()),
             attributes: Attributes::new(),
         };
         let mut hasher_diff_net = DefaultHasher::new();
@@ -627,7 +627,7 @@ mod test {
 
         // Verify that changing address changes the hash
         let addr_diff_addr = EndpointAddress {
-            address: ArcAddress::new(TcpAddress("127.0.0.1:8081".parse().unwrap())),
+            address: ArcAddress::new(TcpAddress::new("127.0.0.1:8081".parse().unwrap())),
             attributes: Attributes::new(),
         };
         let mut hasher_diff_addr = DefaultHasher::new();

@@ -201,7 +201,7 @@ impl From<&EndpointAddress> for AddressFamily {
         };
         // An IPv4-mapped IPv6 address counts as IPv4, as in Go and Java.
         match target.downcast_ref::<TcpAddress>() {
-            Some(tcp) if tcp.0.ip().to_canonical().is_ipv4() => Self::Ipv4,
+            Some(tcp) if tcp.socket_addr().ip().to_canonical().is_ipv4() => Self::Ipv4,
             Some(_) => Self::Ipv6,
             None => Self::Unknown,
         }
@@ -956,7 +956,7 @@ mod test {
 
     fn parse_test_addr(addr: &str) -> EndpointAddress {
         match addr.parse::<std::net::SocketAddr>() {
-            Ok(sa) => EndpointAddress::new(TcpAddress(sa)),
+            Ok(sa) => EndpointAddress::new(TcpAddress::new(sa)),
             Err(_) => crate::client::load_balancing::test_utils::test_address(addr),
         }
     }
@@ -1329,9 +1329,9 @@ mod test {
         // also checks that every non-TCP address survives the interleaving.
         let mut endpoints = vec![endpoint(&["addr1", "addr1"]), endpoint(&["addr2", "addr1"])];
         for addr in endpoints.iter_mut().flat_map(|ep| ep.addresses.iter_mut()) {
-            addr.address = ArcAddress::new(crate::core::UnixAddress::from_pathname(
-                addr.address.to_string(),
-            ));
+            addr.address = ArcAddress::new(
+                crate::core::UnixAddress::from_pathname(addr.address.to_string()).unwrap(),
+            );
         }
 
         env.send_resolver_update(endpoints).unwrap();

@@ -1297,6 +1297,6 @@ mod tests {
         let tcp_addr = local_addr
             .downcast_ref::<TcpAddress>()
             .expect("expected TcpAddress");
-        assert!(tcp_addr.0.port() > 0);
+        assert!(tcp_addr.socket_addr().port() > 0);
     }
 }

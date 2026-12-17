@@ -271,7 +271,7 @@ impl Runtime for TokioRuntime {
             let _guard = self.handle.enter();
             tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?
         };
-        let local_addr = ArcAddress::new(TcpAddress(
+        let local_addr = ArcAddress::new(TcpAddress::new(
             listener.local_addr().map_err(|e| e.to_string())?,
         ));
         Ok(Box::new(TokioTcpListener {
@@ -311,8 +311,8 @@ fn tcp_endpoint(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, String> 
     let peer_addr = stream.peer_addr().map_err(|err| err.to_string())?;
     Ok(StreamEndpoint::new(
         stream,
-        ArcAddress::new(TcpAddress(local_addr)),
-        ArcAddress::new(TcpAddress(peer_addr)),
+        ArcAddress::new(TcpAddress::new(local_addr)),
+        ArcAddress::new(TcpAddress::new(peer_addr)),
     ))
 }
 
@@ -468,8 +468,8 @@ impl EndpointListener for TokioTcpListener {
         let (stream, local_addr, peer_addr) = InRuntime::new(self.handle.clone(), accept).await;
         Ok(Box::new(StreamEndpoint::new(
             stream,
-            ArcAddress::new(TcpAddress(local_addr)),
-            ArcAddress::new(TcpAddress(peer_addr)),
+            ArcAddress::new(TcpAddress::new(local_addr)),
+            ArcAddress::new(TcpAddress::new(peer_addr)),
         )))
     }
 
@@ -765,7 +765,7 @@ mod tests {
             futures_executor::block_on(runtime.tcp_stream(addr, TcpOptions::default())).unwrap();
         assert_eq!(
             endpoint.peer_address().downcast_ref::<TcpAddress>(),
-            Some(&TcpAddress(addr))
+            Some(&TcpAddress::new(addr))
         );
     }
 
@@ -793,7 +793,7 @@ mod tests {
         let endpoint = futures_executor::block_on(listener.accept()).unwrap();
         assert_eq!(
             endpoint.peer_address().downcast_ref::<TcpAddress>(),
-            Some(&TcpAddress(client.local_addr().unwrap()))
+            Some(&TcpAddress::new(client.local_addr().unwrap()))
         );
     }
 

@@ -58,8 +58,8 @@ fn endpoint_from_tcp(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, Str
     let peer_addr = stream.peer_addr().map_err(|e| e.to_string())?;
     Ok(StreamEndpoint::new(
         stream,
-        ArcAddress::new(TcpAddress(local_addr)),
-        ArcAddress::new(TcpAddress(peer_addr)),
+        ArcAddress::new(TcpAddress::new(local_addr)),
+        ArcAddress::new(TcpAddress::new(peer_addr)),
     ))
 }
 

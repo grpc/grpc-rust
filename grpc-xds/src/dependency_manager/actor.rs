@@ -30,6 +30,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::task::ready;
 
 use xds_client::ProcessingDone;
 use xds_client::Resource;
@@ -37,10 +38,12 @@ use xds_client::ResourceEvent;
 use xds_client::ResourceWatcher;
 
 use super::DependencyManagerOptions;
+use super::ResolutionWatch;
 use super::XdsConfigError;
 use super::XdsConfigErrorKind;
 use super::XdsConfigWatcher;
 use super::cluster_graph::walk;
+use super::dns::DnsWatches;
 use super::state::WatchState;
 use super::subscriptions::SubscriptionWatch;
 use super::watches::ClusterGraphEvent;
@@ -52,9 +55,20 @@ use crate::resource::RouteSource;
 use crate::routing::find_virtual_host_index;
 use crate::xds_config::XdsConfig;
 
+/// Limit consecutive ready batches because a resolver can synchronously
+/// schedule more work on every call to `work()`.
+const MAX_BATCHES_PER_POLL: usize = 32;
+
 /// Runs a dependency manager until the XdsClient stops.
-pub(super) async fn run(options: DependencyManagerOptions, subscriptions: SubscriptionWatch) {
-    Actor::new(options, subscriptions).run_loop().await;
+pub(super) async fn run(
+    options: DependencyManagerOptions,
+    subscriptions: SubscriptionWatch,
+    resolution: ResolutionWatch,
+    dns: DnsWatches,
+) {
+    Actor::new(options, subscriptions, resolution, dns)
+        .run_loop()
+        .await;
 }
 
 /// A watch on a Listener or RouteConfiguration, and its cached state.
@@ -122,13 +136,14 @@ struct Actor {
     /// last [`Actor::resolve`], or `None` while there is no selection.
     route_clusters: Option<HashSet<String>>,
     subscriptions: SubscriptionWatch,
+    resolution: ResolutionWatch,
     /// Clusters currently held by live [`ClusterSubscription`] handles.
     ///
     /// [`ClusterSubscription`]: super::ClusterSubscription
     subscribed_clusters: HashSet<Arc<str>>,
 }
 
-/// An event from one of the actor's watches.
+/// An event from one of the actor's xDS resource watches.
 #[derive(Debug)]
 enum WatchEvent {
     Listener(ResourceEvent<ListenerResource>),
@@ -188,7 +203,12 @@ impl Publisher {
 }
 
 impl Actor {
-    fn new(options: DependencyManagerOptions, subscriptions: SubscriptionWatch) -> Self {
+    fn new(
+        options: DependencyManagerOptions,
+        subscriptions: SubscriptionWatch,
+        resolution: ResolutionWatch,
+        dns: DnsWatches,
+    ) -> Self {
         let DependencyManagerOptions {
             xds_client,
             listener_name,
@@ -209,76 +229,92 @@ impl Actor {
             node_id,
             listener,
             route_config: None,
-            watches: Watches::default(),
+            watches: Watches::new(dns),
             route_clusters: None,
             subscriptions,
+            resolution,
             subscribed_clusters: HashSet::new(),
         }
     }
 
     /// Handles events in batches until the XdsClient stops.
     async fn run_loop(mut self) {
-        while let Some(events) = poll_fn(|cx| self.poll_batch(cx)).await {
-            self.handle_batch(events);
-        }
+        poll_fn(|cx| {
+            for _ in 0..MAX_BATCHES_PER_POLL {
+                let Some(events) = ready!(self.poll_batch(cx)) else {
+                    return Poll::Ready(());
+                };
+                self.handle_batch(events);
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
         self.publisher.error(XdsConfigErrorKind::XdsClientClosed);
     }
 
-    /// Takes every event that is ready without waiting. Pending until there
-    /// is at least one, and `None` once the XdsClient has stopped.
+    /// Collects ready xDS events. DNS updates and subscription changes are
+    /// applied here and can trigger a batch even without xDS events. Returns
+    /// `None` once the XdsClient has stopped.
     ///
-    /// A batch is handled as one, so a response that changes many resources
-    /// causes one update rather than one per resource. Batches are bounded,
-    /// because the XdsClient doesn't read the next response until the batch
-    /// releases its flow-control tokens.
+    /// Drain xDS until an entire pass finds nothing: a watcher visited early
+    /// in a pass may receive an event while we poll the others. Flow control
+    /// holds back the next ADS response. DNS has no such bound, so poll it
+    /// only once per batch.
     ///
-    /// A dynamic subscription change is applied here, and yields a batch, even
-    /// an empty one, if it changed the roots of the cluster graph.
+    /// Forward resolution requests before polling DNS so synchronous updates
+    /// join the same batch. A request alone doesn't trigger a batch.
     fn poll_batch(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<WatchEvent>>> {
+        if self.resolution.poll_requested(cx) {
+            self.watches.resolve_all_dns();
+        }
+        let dns_updated = self.watches.poll_dns_updates(cx);
         let mut batch = Vec::new();
         loop {
-            match self.poll_watch_event(cx) {
-                Poll::Ready(Some(event)) => batch.push(event),
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => break,
+            let before = batch.len();
+            while let Poll::Ready(event) = self.listener.watcher.poll_next(cx) {
+                let Some(event) = event else {
+                    return Poll::Ready(None);
+                };
+                batch.push(WatchEvent::Listener(event));
+            }
+            if let Some(route_config) = &mut self.route_config {
+                while let Poll::Ready(event) = route_config.watcher.poll_next(cx) {
+                    let Some(event) = event else {
+                        return Poll::Ready(None);
+                    };
+                    batch.push(WatchEvent::RouteConfig(event));
+                }
+            }
+            if self
+                .watches
+                .poll_xds_events(cx, |event| batch.push(WatchEvent::ClusterGraph(event)))
+                .is_break()
+            {
+                return Poll::Ready(None);
+            }
+            if batch.len() == before {
+                break;
             }
         }
         let roots_changed = self.poll_subscriptions(cx);
-        if batch.is_empty() && !roots_changed {
+        if batch.is_empty() && !dns_updated && !roots_changed {
             Poll::Pending
         } else {
             Poll::Ready(Some(batch))
         }
     }
 
-    /// Polls the watches, from the top of the resource tree down. Returns
-    /// `None` once a watch has closed, which means that the XdsClient has
-    /// stopped.
-    fn poll_watch_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchEvent>> {
-        if let Poll::Ready(event) = self.listener.watcher.poll_next(cx) {
-            return Poll::Ready(event.map(WatchEvent::Listener));
-        }
-        if let Some(route_config) = &mut self.route_config
-            && let Poll::Ready(event) = route_config.watcher.poll_next(cx)
-        {
-            return Poll::Ready(event.map(WatchEvent::RouteConfig));
-        }
-        self.watches
-            .poll_next(cx)
-            .map(|event| event.map(WatchEvent::ClusterGraph))
-    }
-
-    /// Applies `event` to the cached states, and returns its flow-control
-    /// token, if it has one.
-    fn handle_watch_event(&mut self, event: WatchEvent) -> Option<ProcessingDone> {
+    /// Applies `event` to the cached states and returns its flow-control token.
+    fn handle_watch_event(&mut self, event: WatchEvent) -> ProcessingDone {
         match event {
-            WatchEvent::Listener(event) => Some(self.listener.apply(event)),
+            WatchEvent::Listener(event) => self.listener.apply(event),
             WatchEvent::RouteConfig(event) => {
                 let route_config = self
                     .route_config
                     .as_mut()
                     .expect("RouteConfiguration events come from the RouteConfiguration watch");
-                Some(route_config.apply(event))
+                route_config.apply(event)
             }
             WatchEvent::ClusterGraph(event) => self.watches.apply(event),
         }
@@ -311,7 +347,7 @@ impl Actor {
     fn handle_batch(&mut self, events: impl IntoIterator<Item = WatchEvent>) {
         let done: Vec<_> = events
             .into_iter()
-            .filter_map(|event| self.handle_watch_event(event))
+            .map(|event| self.handle_watch_event(event))
             .collect();
         match self.resolve() {
             Ok(config) => self.publisher.config(config),
@@ -445,18 +481,23 @@ mod tests {
     use crate::dependency_manager::ClusterSubscriber;
     use crate::dependency_manager::XdsConfigUpdate;
     use crate::dependency_manager::cluster_graph::DnsTarget;
+    use crate::dependency_manager::dns::test_dns::FakeDns;
+    use crate::dependency_manager::resolution_channel;
     use crate::dependency_manager::subscriptions;
     use crate::resource::ClusterDiscovery;
     use crate::resource::ClusterResource;
     use crate::resource::DEFAULT_MAX_CONCURRENT_REQUESTS;
     use crate::resource::DomainMatcher;
+    use crate::resource::EndpointAddress;
     use crate::resource::EndpointsResource;
     use crate::resource::PathSpecifier;
     use crate::resource::Route;
     use crate::resource::RouteAction;
     use crate::resource::RouteMatch;
     use crate::resource::VirtualHost;
+    use crate::test_utils::TestControlPlane;
     use crate::xds_config::ClusterChildren;
+    use crate::xds_config::LeafEndpointSource;
 
     const LISTENER: &str = "listener";
     const AUTHORITY: &str = "example.com";
@@ -469,8 +510,7 @@ mod tests {
         }
     }
 
-    /// Drives an actor whose watches never deliver anything, by applying
-    /// events to it directly.
+    /// Drives an actor by applying events to it directly.
     struct Harness {
         actor: Actor,
         subscriber: ClusterSubscriber,
@@ -479,9 +519,23 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
-            let (options, updates) = options();
+            Self::with_dns(FakeDns::new())
+        }
+
+        fn with_dns(dns: Arc<FakeDns>) -> Self {
+            Self::with_client(SharedXdsClient::disconnected(), dns)
+        }
+
+        fn with_client(client: SharedXdsClient, dns: Arc<FakeDns>) -> Self {
+            let (options, updates) = options(client);
             let (subscriber, subscriptions) = subscriptions::new();
-            let actor = Actor::new(options, subscriptions);
+            let (_, resolution_watch) = resolution_channel();
+            let dns = DnsWatches::with_fake(
+                options.runtime.clone(),
+                options.data_plane_authority.clone(),
+                Some(dns),
+            );
+            let actor = Actor::new(options, subscriptions, resolution_watch, dns);
             Self {
                 actor,
                 subscriber,
@@ -489,14 +543,14 @@ mod tests {
             }
         }
 
-        /// Handles `events` alongside any pending subscription change in one
-        /// batch, and returns what it published.
+        /// Handles `events`, ready DNS updates and subscription changes in
+        /// one batch, and returns what it published.
         fn batch(&mut self, events: impl IntoIterator<Item = WatchEvent>) -> Vec<XdsConfigUpdate> {
+            let mut cx = Context::from_waker(Waker::noop());
             let events: Vec<_> = events.into_iter().collect();
-            let roots_changed = self
-                .actor
-                .poll_subscriptions(&mut Context::from_waker(Waker::noop()));
-            if !events.is_empty() || roots_changed {
+            let dns_updated = self.actor.watches.poll_dns_updates(&mut cx);
+            let roots_changed = self.actor.poll_subscriptions(&mut cx);
+            if !events.is_empty() || dns_updated || roots_changed {
                 self.actor.handle_batch(events);
             }
             self.updates.try_iter().collect()
@@ -537,6 +591,12 @@ mod tests {
             sorted(self.actor.watches.endpoint_names())
         }
 
+        fn watched_dns(&self) -> Vec<DnsTarget> {
+            let mut targets: Vec<_> = self.actor.watches.dns_targets().cloned().collect();
+            targets.sort_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
+            targets
+        }
+
         fn route_config_watch(&self) -> Option<&str> {
             self.actor
                 .route_config
@@ -545,12 +605,13 @@ mod tests {
         }
     }
 
-    /// Options for an actor with a disconnected XdsClient, and the receiver
-    /// of what the actor publishes.
-    fn options() -> (DependencyManagerOptions, mpsc::Receiver<XdsConfigUpdate>) {
+    /// Options for an actor and the receiver of what it publishes.
+    fn options(
+        xds_client: SharedXdsClient,
+    ) -> (DependencyManagerOptions, mpsc::Receiver<XdsConfigUpdate>) {
         let (tx, rx) = mpsc::channel();
         let options = DependencyManagerOptions {
-            xds_client: SharedXdsClient::disconnected(),
+            xds_client,
             listener_name: LISTENER.to_owned(),
             data_plane_authority: AUTHORITY.to_owned(),
             node_id: Some("node-1".into()),
@@ -803,9 +864,87 @@ mod tests {
         assert_eq!(harness.watched_endpoints(), ["b-eds"]);
     }
 
+    fn logical_dns_addrs(config: &XdsConfig, cluster: &str) -> Option<Vec<EndpointAddress>> {
+        let ClusterChildren::Leaf(leaf) = &config.clusters.get(cluster)?.as_ref().ok()?.children
+        else {
+            return None;
+        };
+        let Some(LeafEndpointSource::LogicalDns(addrs)) = &leaf.source else {
+            return None;
+        };
+        Some(addrs.to_vec())
+    }
+
     #[test]
-    fn logical_dns_cluster_is_unsupported() {
-        let mut harness = Harness::new();
+    fn logical_dns_cluster_resolves_updates_and_unwatches() {
+        let dns = FakeDns::new();
+        let mut harness = Harness::with_dns(Arc::clone(&dns));
+        harness.batch([lds_rds("routes")]);
+        harness.batch([rds("routes", &["dns"])]);
+        let discovery = ClusterDiscovery::LogicalDns {
+            hostname: "dns.example.com".to_owned(),
+            port: 443,
+        };
+        // Snapshot waits until DNS delivers its first result.
+        assert!(harness.batch([cds("dns", discovery)]).is_empty());
+        assert_eq!(
+            harness.watched_dns(),
+            [DnsTarget {
+                host: "dns.example.com".to_owned(),
+                port: 443,
+            }]
+        );
+
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.1:443", "[::1]:443"], None),
+        );
+        let config = harness.config([]);
+        assert_eq!(
+            logical_dns_addrs(&config, "dns"),
+            Some(vec![
+                EndpointAddress {
+                    host: "10.0.0.1".to_owned(),
+                    port: 443,
+                },
+                EndpointAddress {
+                    host: "::1".to_owned(),
+                    port: 443,
+                },
+            ])
+        );
+        assert_eq!(leaf_note(&config, "dns"), Some("xDS node ID:node-1"));
+
+        // Subsequent DNS update republishes the snapshot with the new endpoints.
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.2:443"], None),
+        );
+        let config = harness.config([]);
+        assert_eq!(
+            logical_dns_addrs(&config, "dns"),
+            Some(vec![EndpointAddress {
+                host: "10.0.0.2".to_owned(),
+                port: 443,
+            }])
+        );
+
+        // A DNS update and a route removal in the same batch publish only
+        // the final snapshot, without the cluster.
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.3:443"], None),
+        );
+        let config = harness.config([rds("routes", &[])]);
+        assert!(config.clusters.is_empty());
+        assert!(harness.watched_dns().is_empty());
+        assert!(dns.is_dropped("dns.example.com:443"));
+    }
+
+    #[test]
+    fn logical_dns_error_retains_cached_endpoints_and_reports_note() {
+        let dns = FakeDns::new();
+        let mut harness = Harness::with_dns(Arc::clone(&dns));
         harness.batch([lds_inline(route_config("inline", &["dns"]))]);
         let discovery = ClusterDiscovery::LogicalDns {
             hostname: "dns.example.com".to_owned(),
@@ -813,15 +952,128 @@ mod tests {
         };
         assert!(harness.batch([cds("dns", discovery)]).is_empty());
 
-        let target = DnsTarget {
-            host: "dns.example.com".to_owned(),
-            port: 443,
-        };
-        let config = harness.config([WatchEvent::ClusterGraph(ClusterGraphEvent::Dns(target))]);
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.1:443"], None),
+        );
+        let config = harness.config([]);
+        assert_eq!(leaf_note(&config, "dns"), Some("xDS node ID:node-1"));
+
+        // One work() delivers a new address followed by an error. The single
+        // snapshot must retain the new address, not the previous batch's.
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.2:443"], None),
+        );
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_error("temporary SERVFAIL"),
+        );
+        let config = harness.config([]);
+        assert_eq!(
+            logical_dns_addrs(&config, "dns"),
+            Some(vec![EndpointAddress {
+                host: "10.0.0.2".to_owned(),
+                port: 443,
+            }])
+        );
         assert_eq!(
             leaf_note(&config, "dns"),
-            Some("LogicalDNS clusters are not supported yet")
+            Some("DNS resolution for dns.example.com:443: temporary SERVFAIL")
         );
+
+        // Subsequent success clears the error note back to the node ID.
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.3:443"], None),
+        );
+        let config = harness.config([]);
+        assert_eq!(
+            logical_dns_addrs(&config, "dns"),
+            Some(vec![EndpointAddress {
+                host: "10.0.0.3".to_owned(),
+                port: 443,
+            }])
+        );
+        assert_eq!(leaf_note(&config, "dns"), Some("xDS node ID:node-1"));
+
+        // An empty Ok([]) resolution replaces the cached endpoints instead of
+        // keeping stale addresses.
+        dns.emit(
+            "dns.example.com:443",
+            FakeDns::update_with_addrs(&[], Some("no DNS entries found")),
+        );
+        let config = harness.config([]);
+        assert_eq!(logical_dns_addrs(&config, "dns"), Some(vec![]));
+        assert_eq!(
+            leaf_note(&config, "dns"),
+            Some("DNS resolution for dns.example.com:443: no DNS entries found")
+        );
+    }
+
+    #[test]
+    fn logical_dns_initial_error_publishes_empty_leaf_with_note() {
+        let dns = FakeDns::new();
+        let mut harness = Harness::with_dns(Arc::clone(&dns));
+        harness.batch([lds_inline(route_config("inline", &["dns"]))]);
+        let discovery = ClusterDiscovery::LogicalDns {
+            hostname: "missing.example.com".to_owned(),
+            port: 443,
+        };
+        assert!(harness.batch([cds("dns", discovery)]).is_empty());
+
+        dns.emit(
+            "missing.example.com:443",
+            FakeDns::update_with_error("SERVFAIL"),
+        );
+        let config = harness.config([]);
+        assert_eq!(logical_dns_addrs(&config, "dns"), None);
+        assert_eq!(
+            leaf_note(&config, "dns"),
+            Some("DNS resolution for missing.example.com:443: SERVFAIL")
+        );
+
+        dns.emit(
+            "missing.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.1:443"], Some("recovered")),
+        );
+        let config = harness.config([]);
+        assert!(logical_dns_addrs(&config, "dns").is_some());
+        assert_eq!(leaf_note(&config, "dns"), Some("recovered"));
+    }
+
+    #[tokio::test]
+    async fn self_rescheduling_dns_yields_to_the_executor() {
+        // Keep the xDS watches open, but don't yield to the control plane
+        // until after polling the actor. Only DNS work will be ready.
+        let control_plane = TestControlPlane::start(LISTENER, "routes", &[]).await;
+        let dns = FakeDns::new();
+        let mut harness = Harness::with_client(control_plane.xds_client(), Arc::clone(&dns));
+        harness.batch([lds_inline(route_config("inline", &["dns"]))]);
+        harness.batch([cds(
+            "dns",
+            ClusterDiscovery::LogicalDns {
+                hostname: "dns.example.com".to_owned(),
+                port: 443,
+            },
+        )]);
+        const BURST: usize = MAX_BATCHES_PER_POLL + 1;
+        for i in 0..BURST {
+            dns.emit_with_reschedule(
+                "dns.example.com:443",
+                FakeDns::update_with_addrs(&["10.0.0.1:443"], None),
+                i + 1 < BURST,
+            );
+        }
+
+        let mut run = std::pin::pin!(harness.actor.run_loop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        let calls = dns.work_calls(0);
+        assert!((1..BURST).contains(&calls), "ran {calls} calls in one poll");
+        assert_eq!(harness.updates.try_iter().count(), calls);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(dns.work_calls(0), BURST);
     }
 
     #[test]
@@ -1086,9 +1338,14 @@ mod tests {
     #[tokio::test]
     async fn stops_once_the_xds_client_stops() {
         // A disconnected XdsClient's watches close straight away.
-        let (options, updates) = options();
+        let (options, updates) = options(SharedXdsClient::disconnected());
         let (_subscriber, subscriptions) = subscriptions::new();
-        run(options, subscriptions).await;
+        let (_resolution, resolution_watch) = resolution_channel();
+        let dns = DnsWatches::new(
+            options.runtime.clone(),
+            options.data_plane_authority.clone(),
+        );
+        run(options, subscriptions, resolution_watch, dns).await;
         let updates: Vec<_> = updates.try_iter().collect();
         let [Err(error)] = updates.as_slice() else {
             panic!("expected one error, got {updates:?}");

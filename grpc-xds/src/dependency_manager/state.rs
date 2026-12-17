@@ -110,6 +110,15 @@ impl<T: ?Sized> WatchState<T> {
             *note = Some(reason);
         }
     }
+
+    /// A DNS resolution error keeps the last valid result, but fails the
+    /// watch if there has never been one (gRFC A74).
+    pub(super) fn on_resolution_error(&mut self, reason: Arc<str>) {
+        match self {
+            Self::Ready { note, .. } => *note = Some(reason),
+            Self::Pending | Self::Failed(_) => *self = Self::Failed(reason),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -182,5 +191,18 @@ mod tests {
                 note: Some(Arc::from("stale")),
             }
         );
+    }
+
+    #[test]
+    fn resolution_error_retains_cached_value() {
+        for (mut state, expected) in [
+            (WatchState::Pending, failed("dns down")),
+            (failed("old"), failed("dns down")),
+            (ready(1, None), ready(1, Some("dns down"))),
+            (ready(1, Some("old")), ready(1, Some("dns down"))),
+        ] {
+            state.on_resolution_error("dns down".into());
+            assert_eq!(state, expected);
+        }
     }
 }

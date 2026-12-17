@@ -196,6 +196,16 @@ pub fn build_cluster(name: &str) -> Cluster {
     }
 }
 
+/// Builds a LOGICAL_DNS cluster named `name` targeting `host:port`.
+pub fn build_logical_dns_cluster(name: &str, host: &str, port: u16) -> Cluster {
+    Cluster {
+        name: name.to_string(),
+        cluster_discovery_type: Some(ClusterDiscoveryType::Type(DiscoveryType::LogicalDns as i32)),
+        load_assignment: Some(build_cla(name, &[(host.to_string(), port)])),
+        ..Default::default()
+    }
+}
+
 /// Builds a `ClusterLoadAssignment` for `cluster` with the given endpoints, all
 /// placed in a single locality.
 ///

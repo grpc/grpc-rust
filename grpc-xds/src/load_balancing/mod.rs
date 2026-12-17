@@ -27,6 +27,7 @@
 use std::sync::Once;
 
 mod always_idle;
+mod cds;
 pub(crate) mod cluster_impl;
 pub(crate) mod cluster_manager;
 mod wrr_locality;
@@ -42,6 +43,7 @@ static START: Once = Once::new();
 #[allow(dead_code, reason = "no caller until there is an xDS resolver.")]
 pub(crate) fn register() {
     START.call_once(|| {
+        cds::reg();
         cluster_impl::reg();
         cluster_manager::reg();
         wrr_locality::reg();

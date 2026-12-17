@@ -38,7 +38,7 @@ use std::task::Poll;
 use std::task::Waker;
 
 /// Creates a paired [`ClusterSubscriber`] and [`SubscriptionWatch`].
-pub(super) fn new() -> (ClusterSubscriber, SubscriptionWatch) {
+pub(crate) fn new() -> (ClusterSubscriber, SubscriptionWatch) {
     let shared = Arc::new(Mutex::new(SharedSubscriptions::default()));
     (
         ClusterSubscriber {
@@ -107,8 +107,6 @@ impl ClusterSubscriber {
     /// starting any watches or publishing updates.
     ///
     /// [`XdsDependencyManager`]: super::XdsDependencyManager
-    // TODO: remove once the xds resolver / cds LB policy uses subscriptions.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn subscribe_to_cluster(&self, cluster_name: &str) -> ClusterSubscription {
         let mut state = lock(&self.shared);
         if let Some(entry) = state.entries.get(cluster_name).and_then(Weak::upgrade) {
@@ -207,7 +205,7 @@ impl Drop for Entry {
 }
 
 /// Actor-side receiver notified when the set of subscribed clusters changes.
-pub(super) struct SubscriptionWatch {
+pub(crate) struct SubscriptionWatch {
     shared: Arc<Mutex<SharedSubscriptions>>,
 }
 
@@ -217,7 +215,7 @@ impl SubscriptionWatch {
     ///
     /// Either way, `cx`'s waker is woken on the next change, so the caller
     /// needn't poll again until then.
-    pub(super) fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<HashSet<Arc<str>>> {
+    pub(crate) fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<HashSet<Arc<str>>> {
         let mut state = lock(&self.shared);
         let old_waker = if state
             .waker

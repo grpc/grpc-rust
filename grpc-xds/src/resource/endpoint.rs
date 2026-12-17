@@ -27,7 +27,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::net::IpAddr;
+use std::net::SocketAddr;
 
+use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
+use grpc::core::Address;
 use protobuf::Parse;
 use xds_client::Error;
 use xds_client::Resource;
@@ -103,6 +107,20 @@ pub(crate) struct LbEndpoint {
 pub(crate) struct EndpointAddress {
     pub(crate) host: String,
     pub(crate) port: u16,
+}
+
+impl EndpointAddress {
+    /// Converts this address into a TCP [`Address`], bracketing IPv6 hosts.
+    pub(crate) fn to_address(&self) -> Address {
+        let formatted = match self.host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, self.port).to_string(),
+            Err(_) => format!("{}:{}", self.host, self.port),
+        };
+        let mut address = Address::default();
+        address.network_type = TCP_IP_NETWORK_TYPE;
+        address.address = formatted.into();
+        address
+    }
 }
 
 /// Health status of an endpoint (gRFC A27).

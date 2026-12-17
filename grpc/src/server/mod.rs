@@ -297,31 +297,6 @@ impl Server {
     /// To stop multiple listeners with one signal, give each call its own clone
     /// of a shared signal, e.g. `token.clone().cancelled_owned()` from a
     /// `tokio_util::sync::CancellationToken`.
-    ///
-    /// # Examples
-    ///
-    /// Serve until Ctrl-C:
-    ///
-    /// ```ignore
-    /// server
-    ///     .serve_with_shutdown(listener, async {
-    ///         let _ = tokio::signal::ctrl_c().await;
-    ///     })
-    ///     .await?;
-    /// ```
-    ///
-    /// Serve until `token` is cancelled, then drain for at most 30 seconds:
-    ///
-    /// ```ignore
-    /// let serving = server.serve_with_shutdown(listener, token.clone().cancelled_owned());
-    /// tokio::select! {
-    ///     res = serving => res?,
-    ///     _ = async {
-    ///         token.cancelled().await;
-    ///         tokio::time::sleep(Duration::from_secs(30)).await;
-    ///     } => {} // Drain timed out; dropping `serving` closes all connections.
-    /// }
-    /// ```
     pub async fn serve_with_shutdown(
         &self,
         listener: impl Listener,

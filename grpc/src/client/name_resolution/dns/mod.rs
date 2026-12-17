@@ -45,8 +45,6 @@ use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
-use crate::client::name_resolution::backoff::BackoffConfig;
-use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
 use crate::client::name_resolution::backoff::ExponentialBackoff;
 use crate::client::name_resolution::registry::ResolverRegistry;
 use crate::core::TcpAddress;
@@ -113,7 +111,7 @@ pub(crate) struct Builder {}
 struct DnsOptions {
     min_resolution_interval: Duration,
     resolving_timeout: Duration,
-    backoff_config: BackoffConfig,
+    backoff: ExponentialBackoff,
     host: String,
     port: u16,
 }
@@ -137,8 +135,7 @@ impl DnsResolver {
         let runtime = options.runtime.clone();
         let work_scheduler = options.work_scheduler.clone();
         let handle = options.runtime.spawn(Box::pin(async move {
-            let mut backoff = ExponentialBackoff::new(dns_opts.backoff_config.clone())
-                .expect("default exponential config must be valid");
+            let mut backoff = dns_opts.backoff;
             let state = state_copy;
             loop {
                 let mut lookup_fut = dns_client.lookup_host_name(&dns_opts.host);
@@ -227,7 +224,7 @@ impl ResolverBuilder for Builder {
         let dns_opts = DnsOptions {
             min_resolution_interval: get_min_resolution_interval(),
             resolving_timeout: get_resolving_timeout(),
-            backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+            backoff: ExponentialBackoff::default(),
             host,
             port: endpoint.port,
         };

@@ -128,7 +128,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             );
 
             let server = GrpcServer::builder()
-                .interceptor(server_protobuf::EchoHeaders::new())
+                .with_interceptor(server_protobuf::EchoHeaders::new())
                 .add_service(test_service)
                 .build();
 

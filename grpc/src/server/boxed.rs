@@ -285,6 +285,19 @@ mod tests {
         assert!(Arc::ptr_eq(&handler.0, &rewrapped.0));
     }
 
+    // Converting an existing `Arc` shares its allocation rather than
+    // allocating a new one.
+    #[test]
+    fn arc_handler_from_arc_does_not_allocate() {
+        let arc = Arc::new(NopHandler);
+        let handler = ArcHandler::from_arc(arc.clone());
+        assert_eq!(
+            Arc::as_ptr(&handler.0) as *const (),
+            Arc::as_ptr(&arc) as *const ()
+        );
+        assert_eq!(Arc::strong_count(&arc), 2);
+    }
+
     // An `ArcHandler` calls through to the handler it wraps.
     #[tokio::test]
     async fn arc_handler_calls_wrapped_handler() {

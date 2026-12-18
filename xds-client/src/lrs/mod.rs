@@ -34,6 +34,7 @@ use std::sync::PoisonError;
 use std::sync::Weak;
 
 use bytes::Bytes;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::client::config::ServerConfig;
 use crate::client::retry::RetryPolicy;
@@ -131,7 +132,7 @@ where
         } = self;
         let transport_builder = Arc::new(transport_builder);
         let codec = Arc::new(codec);
-        let spawn = move |server: &ServerConfig| {
+        let spawn = move |server: &ServerConfig, turn: Arc<AsyncMutex<()>>| {
             spawn_worker(WorkerConfig {
                 server: server.clone(),
                 node: node.clone(),
@@ -139,6 +140,7 @@ where
                 codec: codec.clone(),
                 runtime: runtime.clone(),
                 retry_policy: retry_policy.clone(),
+                turn,
             })
         };
         LrsClient {
@@ -159,12 +161,30 @@ pub struct LrsClient {
     inner: Arc<LrsClientInner>,
 }
 
+/// Entry for an LRS server in [`LrsClientInner::workers`].
+struct WorkerEntry {
+    /// The latest worker's `LoadStore`, if any strong handle remains.
+    store: Weak<LoadStoreInner>,
+    /// Shared per-server async mutex held by a worker while running and
+    /// draining, so a replacement worker waits for a previous draining worker
+    /// to finish before opening a new transport and stream.
+    ///
+    /// Stored as a `Weak` (every live worker holds an `Arc` clone) so it is
+    /// freed once the last worker for this server exits. If a waiting worker is
+    /// dropped before acquiring the lock, cancelling its wait lets it exit
+    /// immediately while any subsequent worker still blocks behind the worker
+    /// currently holding the lock.
+    turn: Weak<AsyncMutex<()>>,
+}
+
+type SpawnWorker = Box<dyn Fn(&ServerConfig, Arc<AsyncMutex<()>>) -> LoadStore + Send + Sync>;
+
 struct LrsClientInner {
-    /// The `LoadStore`s of the servers with running workers, by server URI.
-    workers: Mutex<HashMap<String, Weak<LoadStoreInner>>>,
+    /// Active or draining workers, by server URI.
+    workers: Mutex<HashMap<String, WorkerEntry>>,
 
     /// Spawns the worker for a server, and returns its first `LoadStore`.
-    spawn: Box<dyn Fn(&ServerConfig) -> LoadStore + Send + Sync>,
+    spawn: SpawnWorker,
 }
 
 /// Prints only the address of the worker map, which identifies the client,
@@ -205,12 +225,29 @@ impl LrsClient {
             .workers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(load_store) = workers.get(server.uri()).and_then(LoadStore::upgrade) {
-            return load_store;
-        }
-        workers.retain(|_, load_store| load_store.strong_count() > 0);
-        let load_store = (self.inner.spawn)(server);
-        workers.insert(server.uri().to_owned(), load_store.downgrade());
+        let existing_turn = match workers.get(server.uri()) {
+            Some(entry) => {
+                if let Some(load_store) = LoadStore::upgrade(&entry.store) {
+                    return load_store;
+                }
+                entry.turn.upgrade()
+            }
+            None => None,
+        };
+        // Keep entries while a worker task is still alive (e.g. draining its
+        // final report) so a new worker shares its `turn` mutex. Checking
+        // `store` too guards against a runtime that drops the spawned future
+        // without polling it while callers still hold the store.
+        workers.retain(|_, entry| entry.store.strong_count() > 0 || entry.turn.strong_count() > 0);
+        let turn = existing_turn.unwrap_or_default();
+        let load_store = (self.inner.spawn)(server, turn.clone());
+        workers.insert(
+            server.uri().to_owned(),
+            WorkerEntry {
+                store: load_store.downgrade(),
+                turn: Arc::downgrade(&turn),
+            },
+        );
         load_store
     }
 }

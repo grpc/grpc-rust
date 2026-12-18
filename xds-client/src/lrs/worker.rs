@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -91,6 +92,9 @@ pub(super) struct WorkerConfig<TB, C, R> {
     pub(super) codec: Arc<C>,
     pub(super) runtime: R,
     pub(super) retry_policy: RetryPolicy,
+    /// Shared per-server lock serializing this worker behind any prior draining
+    /// worker for the same server.
+    pub(super) turn: Arc<Mutex<()>>,
 }
 
 /// Spawns the worker for `config.server`, and returns the first `LoadStore`
@@ -120,6 +124,7 @@ where
         backoff: Backoff::new(config.retry_policy),
         reporter,
         shutdown: shutdown_rx,
+        turn: config.turn,
     };
     config.runtime.spawn(worker.run());
     load_store
@@ -147,6 +152,10 @@ struct LrsWorker<TB, C, R> {
     reporter: LoadReporter,
     /// Resolves when the last `LoadStoreInner` (and its `WorkerHandle`) drops.
     shutdown: oneshot::Receiver<()>,
+    /// Acquired before opening a transport and held until this worker exits, so
+    /// a server has at most one active transport/stream at a time even while an
+    /// older worker is draining its final report.
+    turn: Arc<Mutex<()>>,
 }
 
 /// What to report, how often, and when the next report is due, from a
@@ -187,9 +196,21 @@ where
     C: LrsCodec,
     R: Runtime,
 {
-    /// Connects and runs streams, reconnecting with backoff, until the last
+    /// Waits for any prior draining worker for the same server to exit, then
+    /// connects and runs streams (reconnecting with backoff) until the last
     /// `LoadStore` for its server is dropped.
     async fn run(mut self) {
+        // Acquire the per-server turn before opening any transport so a rapid
+        // drop/reopen cannot overlap with an older worker draining its final
+        // report. `lock_owned` is cancel-safe, so if this worker is dropped
+        // while waiting it exits immediately without releasing the active
+        // worker's lock. `biased` checks `shutdown` first so a worker dropped
+        // before its first poll never acquires the lock or opens a transport.
+        let _turn = tokio::select! {
+            biased;
+            _ = &mut self.shutdown => return,
+            guard = self.turn.clone().lock_owned() => guard,
+        };
         loop {
             let opened = tokio::select! {
                 res = async {
@@ -940,5 +961,54 @@ mod tests {
 
         let _store = harness.load_store(SERVER);
         harness.next_stream_with_initial_request().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_draining_worker_before_reopening_stream() {
+        let mut harness = Harness::new();
+        let store1 = harness.load_store(SERVER);
+        let mut server1 = harness.next_stream_with_initial_request().await;
+        harness.respond(&server1, all_clusters(Duration::from_secs(10)));
+        sleep(Duration::from_secs(1)).await;
+        record_call(&store1, "a");
+
+        // Drop `store1` and keep `server1` open so worker 1 stays in drain.
+        drop(store1);
+        let final_report = harness.next_request(&mut server1).await;
+        assert_eq!(issued_calls(&final_report), 1);
+        assert!(server1.requests.recv().await.is_none());
+
+        // Worker 2 waits behind worker 1 instead of opening a second stream.
+        let store2 = harness.load_store(SERVER);
+        assert!(
+            timeout(Duration::from_secs(1), harness.servers.recv())
+                .await
+                .is_err(),
+            "worker 2 opened a stream while worker 1 was draining"
+        );
+
+        // Dropping `store2` while waiting must not let worker 3 bypass worker 1.
+        drop(store2);
+        let store3 = harness.load_store(SERVER);
+        record_call(&store3, "b");
+        assert!(
+            timeout(Duration::from_secs(1), harness.servers.recv())
+                .await
+                .is_err(),
+            "worker 3 opened a stream while worker 1 was draining"
+        );
+
+        // Once worker 1 finishes draining, worker 3 opens its stream right away
+        // (and dropped worker 2 never opened one).
+        let start = Instant::now();
+        server1.responses.send(Ok(None)).unwrap();
+        let mut server3 = harness.next_stream_with_initial_request().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(server1.responses.is_closed());
+
+        harness.respond(&server3, all_clusters(Duration::from_secs(1)));
+        let request = harness.next_request(&mut server3).await;
+        assert_eq!(cluster_names(&request), ["b"]);
+        assert_eq!(issued_calls(&request), 1);
     }
 }

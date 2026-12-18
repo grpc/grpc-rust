@@ -185,15 +185,12 @@ public:
   // same name is used for the server trait method for consistency.
   std::string NameSnakeCase() const {
     std::string name = rust::RsSafeName(rust::CamelToSnakeCase(method_->name()));
+    // TODO: In Protobuf v34.0, RsSafeName("new") appends the underscore; remove
+    // this special case (and update the comment above) when we upgrade.
     if (name == "new") {
       name += "_";
     }
     return name;
-  };
-
-  // The name of the method in Rust camel-case style.
-  std::string NameCamelCase() const {
-    return rust::RsSafeName(rust::SnakeToUpperCamelCase(method_->name()));
   };
 
   // The name of the server-side wrapper struct generated for this method.  The
@@ -438,7 +435,7 @@ static void GenerateTraitMethods(Printer &printer, const Service &service,
   static const std::string unary_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
+        &self,
         request: $request$View<'_>,
         response: $response$Mut<'_>,
     ) -> ::grpc_protobuf::ServerStatus {
@@ -449,7 +446,7 @@ static void GenerateTraitMethods(Printer &printer, const Service &service,
   static const std::string client_streaming_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
+        &self,
         request: ::grpc_protobuf::server::GrpcStreamingRequest<$request$>,
         response: $response$Mut<'_>,
     ) -> ::grpc_protobuf::ServerStatus {
@@ -460,7 +457,7 @@ static void GenerateTraitMethods(Printer &printer, const Service &service,
   static const std::string server_streaming_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
+        &self,
         request: $request$View<'_>,
         responses: ::grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
     ) -> ::grpc_protobuf::ServerStatus {
@@ -471,7 +468,7 @@ static void GenerateTraitMethods(Printer &printer, const Service &service,
   static const std::string streaming_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
+        &self,
         request: ::grpc_protobuf::server::GrpcStreamingRequest<$request$>,
         responses: ::grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
     ) -> ::grpc_protobuf::ServerStatus {

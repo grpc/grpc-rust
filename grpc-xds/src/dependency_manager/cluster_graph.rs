@@ -599,6 +599,7 @@ mod tests {
                 raw_eds_service_name: service.to_owned(),
             },
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            lb_policy_config: crate::resource::default_lb_policy_config(),
         })
     }
 
@@ -610,6 +611,7 @@ mod tests {
                 port,
             },
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            lb_policy_config: crate::resource::default_lb_policy_config(),
         })
     }
 
@@ -620,6 +622,7 @@ mod tests {
                 children: children.map(str::to_owned).to_vec(),
             },
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            lb_policy_config: crate::resource::default_lb_policy_config(),
         })
     }
 

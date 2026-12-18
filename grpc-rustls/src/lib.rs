@@ -32,17 +32,16 @@
 use std::io::BufReader;
 use std::sync::Arc;
 
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::PrivateKeyDer;
-use rustls_pki_types::CertificateDer;
-use tokio::sync::watch;
-use tokio_rustls::TlsStream;
-
 use grpc::__unstable::credentials::protocol_info_new;
 use grpc::__unstable::rt::EndpointIoStream;
 use grpc::__unstable::rt::GrpcEndpoint;
 use grpc::__unstable::rt::StreamEndpoint;
 use grpc::credentials::ProtocolInfo;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::PrivateKeyDer;
+use rustls_pki_types::CertificateDer;
+use tokio::sync::watch;
+use tokio_rustls::TlsStream;
 
 pub mod client;
 mod key_log;
@@ -164,13 +163,8 @@ fn tls_endpoint<T: GrpcEndpoint>(
     StreamEndpoint::new(stream, local_addr, peer_addr)
 }
 
-/// Returns a copy of `crypto_provider` containing only the cipher suites
-/// permitted by gRPC's security policy.
-fn sanitize_crypto_provider(
-    crypto_provider: Arc<CryptoProvider>,
-) -> Result<Arc<CryptoProvider>, String> {
-    let mut crypto_provider = Arc::unwrap_or_clone(crypto_provider);
-    crypto_provider.cipher_suites.retain(|suite| match suite {
+fn is_allowed_cipher_suite(suite: &rustls::SupportedCipherSuite) -> bool {
+    match suite {
         rustls::SupportedCipherSuite::Tls13(_) => true,
         rustls::SupportedCipherSuite::Tls12(suite) => {
             matches!(
@@ -183,13 +177,29 @@ fn sanitize_crypto_provider(
                     | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
             )
         }
-    });
+    }
+}
+
+/// Returns a copy of `crypto_provider` containing only the cipher suites
+/// permitted by gRPC's security policy.
+fn sanitize_crypto_provider(
+    mut crypto_provider: Arc<CryptoProvider>,
+) -> Result<Arc<CryptoProvider>, String> {
+    if !crypto_provider
+        .cipher_suites
+        .iter()
+        .all(is_allowed_cipher_suite)
+    {
+        Arc::make_mut(&mut crypto_provider)
+            .cipher_suites
+            .retain(is_allowed_cipher_suite);
+    }
 
     if crypto_provider.cipher_suites.is_empty() {
         return Err("Crypto provider has no cipher suites matching the security policy (TLS1.3 or TLS1.2+ECDHE)".to_string());
     }
 
-    Ok(Arc::new(crypto_provider))
+    Ok(crypto_provider)
 }
 
 fn parse_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {

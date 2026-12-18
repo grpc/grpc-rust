@@ -1191,8 +1191,8 @@ type RawH2Request = (
 /// stream directly.
 ///
 /// It accepts a single connection and responds successfully to the first RPC on
-/// it, which is expected to be from [`warm_up`].  Later requests are delivered
-/// via [`RawH2Server::next_request`].
+/// it, which is expected to be from [`warm_up_unpaused`].  Later requests are
+/// delivered via [`RawH2Server::next_request`].
 struct RawH2Server {
     addr: SocketAddr,
     requests: mpsc::UnboundedReceiver<RawH2Request>,
@@ -1226,12 +1226,14 @@ impl RawH2Server {
 }
 
 /// Performs an RPC without a deadline to ensure `channel` is connected, so that
-/// RPCs later in a test do not race with connection establishment.  (With a
-/// paused clock, tokio may advance time to the RPC's deadline while waiting on
-/// real I/O.)
+/// RPCs later in a test do not race with connection establishment.
+///
+/// The caller must ensure the clock is not paused when calling this.  With a
+/// paused clock, tokio may auto-advance time to a pending timer (e.g. the
+/// subchannel's connect timeout) while waiting on real I/O, failing the RPC.
 ///
 /// The server must respond to the RPC successfully.
-async fn warm_up(channel: &Channel) {
+async fn warm_up_unpaused(channel: &Channel) {
     let (_tx, mut rx) = channel
         .invoke(
             RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),
@@ -1282,6 +1284,30 @@ async fn read_request_stream_end(mut body: h2::RecvStream) -> RequestStreamEnd {
             }
         }
     }
+}
+
+/// Runs `f` with tokio's clock unpaused, then pauses the clock again, so that
+/// `f` can wait on real I/O without tokio auto-advancing the clock to pending
+/// timers.  The clock must be paused when this is called.
+///
+/// tokio's timers have millisecond granularity, and auto-advancing a paused
+/// clock preserves its sub-millisecond offset from the timer wheel's
+/// boundaries.  Running in real time leaves that offset arbitrary, which would
+/// make every later sleep overshoot by 1ms, so this restores the offset the
+/// clock had before `f` was called.
+// TODO: clean up the above when switching to a tokio version that includes the
+// fix to https://github.com/tokio-rs/tokio/issues/8678, and sleep(1ms) after
+// re-pausing the clock instead of manually advancing time.
+async fn with_unpaused_clock<T>(f: impl Future<Output = T>) -> T {
+    let paused_at = now();
+    tokio::time::resume();
+    let result = f.await;
+    tokio::time::pause();
+    let sub_ms = ((now() - paused_at).as_nanos() % 1_000_000) as u64;
+    if sub_ms != 0 {
+        tokio::time::advance(Duration::from_nanos(1_000_000 - sub_ms)).await;
+    }
+    result
 }
 
 /// Returns the current time according to the runtime's clock, which follows
@@ -1380,7 +1406,7 @@ async fn deadline_exceeded_during_recv() {
     let target = format!("dns:///{}", server.addr);
     let channel = Channel::builder(&target, Arc::new(composite_creds), test_runtime()).build();
     // Connect first, so that only the call credentials delay the RPC below.
-    warm_up(&channel).await;
+    with_unpaused_clock(warm_up_unpaused(&channel)).await;
 
     let (mut tx, mut rx) = channel
         .invoke(
@@ -1429,7 +1455,7 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
     let target = format!("dns:///{}", server.addr);
     let channel =
         Channel::builder(&target, LocalChannelCredentials::new_arc(), test_runtime()).build();
-    warm_up(&channel).await;
+    with_unpaused_clock(warm_up_unpaused(&channel)).await;
 
     let (mut tx, mut rx) = channel
         .invoke(
@@ -1490,7 +1516,7 @@ async fn request_scheme(credentials: Arc<dyn ChannelCredentials>) -> Option<Stri
     let mut server = RawH2Server::start().await;
     let target = format!("dns:///{}", server.addr);
     let channel = Channel::builder(&target, credentials, test_runtime()).build();
-    warm_up(&channel).await;
+    warm_up_unpaused(&channel).await;
     let (_tx, _rx) = channel
         .invoke(
             RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),

@@ -286,13 +286,17 @@ impl XdsResolver {
         let _ = channel_controller.update(update);
     }
 
-    /// Makes the channel stop using the previous xDS resources: the empty
-    /// service config selects the default LB policy, which fails RPCs because
-    /// there are no endpoints, adding `error` (the resolution note) to their
+    /// Stops using the previous xDS resources (gRFC A74) and reports `error`
+    /// to the channel: clears `current_config_selector`, prunes unused
+    /// clusters, and sends an empty service config with `error` as the
+    /// resolution note. The empty service config selects the default LB policy,
+    /// which fails RPCs because there are no endpoints, adding `error` to their
     /// status. The update carries no config selector, so the channel goes back
     /// to its default one and drops the previous selector, which releases its
     /// clusters.
-    fn report_error(&self, channel_controller: &mut dyn ChannelController, error: String) {
+    fn report_error(&mut self, channel_controller: &mut dyn ChannelController, error: String) {
+        self.current_config_selector = None;
+        self.remove_unused_clusters();
         let mut update = ResolverUpdate::default();
         update.service_config = channel_controller.parse_service_config("{}").map(Some);
         update.resolution_note = Some(error);
@@ -341,9 +345,6 @@ impl Resolver for XdsResolver {
                 true
             }
             Some(Err(error)) => {
-                // Stop using the previous resources (gRFC A74).
-                self.current_config_selector = None;
-                self.remove_unused_clusters();
                 self.report_error(channel_controller, error.to_string());
                 return;
             }
@@ -400,10 +401,9 @@ impl fmt::Debug for ClusterRef {
 
 impl Drop for ClusterRef {
     fn drop(&mut self) {
-        // This can run on any thread, e.g. when an RPC finishes, so it must not
-        // touch the resolver. Ask the channel to call `work()`, which removes
-        // the cluster from the service config. The subscription is dropped
-        // right after this returns.
+        // Notify the channel to call the resolver's `work()`, which removes
+        // the cluster from `active_clusters` and the service config. The
+        // subscription is dropped right after this returns.
         self.work_scheduler.schedule_work();
     }
 }

@@ -32,7 +32,7 @@ use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::Target;
 use crate::client::name_resolution::backoff::BackoffConfig;
-use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
+use crate::client::name_resolution::backoff::ExponentialBackoff;
 use crate::client::name_resolution::dns::DnsOptions;
 use crate::client::name_resolution::dns::DnsResolver;
 use crate::client::name_resolution::dns::HostPort;
@@ -335,7 +335,7 @@ pub(crate) async fn dns_lookup_timeout() {
     let dns_opts = DnsOptions {
         min_resolution_interval: get_min_resolution_interval(),
         resolving_timeout: DEFAULT_TEST_SHORT_TIMEOUT,
-        backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+        backoff: ExponentialBackoff::default(),
         host: "grpc.io".to_string(),
         port: 1234,
     };
@@ -366,7 +366,7 @@ pub(crate) async fn rate_limit() {
     let dns_opts = DnsOptions {
         min_resolution_interval: Duration::from_secs(20),
         resolving_timeout: get_resolving_timeout(),
-        backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+        backoff: ExponentialBackoff::default(),
         host: "localhost".to_string(),
         port: 1234,
     };
@@ -405,7 +405,7 @@ pub(crate) async fn re_resolution_after_success() {
     let dns_opts = DnsOptions {
         min_resolution_interval: Duration::from_millis(1),
         resolving_timeout: get_resolving_timeout(),
-        backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+        backoff: ExponentialBackoff::default(),
         host: "localhost".to_string(),
         port: 1234,
     };
@@ -443,12 +443,13 @@ pub(crate) async fn backoff_on_error() {
         min_resolution_interval: Duration::from_millis(1),
         resolving_timeout: get_resolving_timeout(),
         // Speed up the backoffs to make the test run faster.
-        backoff_config: BackoffConfig {
+        backoff: ExponentialBackoff::new(BackoffConfig {
             base_delay: Duration::from_millis(1),
             multiplier: 1.0,
             jitter: 0.0,
             max_delay: Duration::from_millis(1),
-        },
+        })
+        .unwrap(),
         host: "localhost".to_string(),
         port: 1234,
     };

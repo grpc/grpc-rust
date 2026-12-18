@@ -22,12 +22,11 @@
  *
  */
 
-use grpc::async_trait;
 use grpc::server::CallOptions;
-use grpc::server::DynHandle;
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::server::Handle;
+use grpc::server::RecvStream;
 use grpc::server::RequestHeaders;
+use grpc::server::SendStream;
 use grpc::server::Trailers;
 use protobuf::Message;
 
@@ -72,17 +71,16 @@ impl<M> BidiStreamingAdapter<M> {
     }
 }
 
-#[async_trait]
-impl<M> DynHandle for BidiStreamingAdapter<M>
+impl<M> Handle for BidiStreamingAdapter<M>
 where
     M: BidiStreamingMethod,
 {
-    async fn dyn_handle(
+    async fn handle(
         &self,
         _headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: Box<dyn DynRecvStream>,
+        tx: &mut impl SendStream,
+        rx: impl RecvStream + 'static,
     ) -> Trailers {
         // The request stream owns `rx`; the response sink borrows `tx`. They
         // are independent, so a handler can freely interleave receives and
@@ -148,7 +146,7 @@ mod tests {
     struct EmptyRecvStream;
 
     impl RecvStream for EmptyRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }
@@ -168,10 +166,10 @@ mod tests {
         let headers = RequestHeaders::new("/test.TestService/TestMethod", connection_info);
 
         let mut tx = MockSendStream;
-        let rx: Box<dyn DynRecvStream> = Box::new(EmptyRecvStream);
+        let rx = EmptyRecvStream;
 
         let trailers = adapter
-            .dyn_handle(headers, CallOptions::default(), &mut tx, rx)
+            .handle(headers, CallOptions::default(), &mut tx, rx)
             .await;
 
         assert!(trailers.status().is_ok());

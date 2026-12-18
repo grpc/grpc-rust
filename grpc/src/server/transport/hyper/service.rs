@@ -26,7 +26,6 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use http::HeaderValue;
@@ -44,9 +43,10 @@ use crate::rt::BoxFuture;
 use crate::rt::GrpcRuntime;
 use crate::rt::Sleep;
 use crate::server::CallOptions;
-use crate::server::DynHandle;
+use crate::server::Handle as _;
 use crate::server::ResponseHeaders;
 use crate::server::Trailers;
+use crate::server::boxed::ArcHandler;
 use crate::status::StatusCodeError;
 use crate::status::StatusError;
 
@@ -66,9 +66,9 @@ use super::validation::is_reserved_header;
 // TODO: Revisit the size.
 const RESPONSE_MESSAGE_CHANNEL_CAPACITY: usize = 1;
 
-/// Hyper [`Service`](HyperService) adapter that dispatches incoming HTTP/2 requests to a [`DynHandle`].
+/// Hyper [`Service`](HyperService) adapter that dispatches incoming HTTP/2 requests to an [`ArcHandler`].
 pub struct HyperGrpcService {
-    handler: Arc<dyn DynHandle>,
+    handler: ArcHandler,
     runtime: GrpcRuntime,
     max_recv_message_size: Option<usize>,
     connection_info: ConnectionInfo,
@@ -77,7 +77,7 @@ pub struct HyperGrpcService {
 impl HyperGrpcService {
     /// Creates a service that dispatches the requests of one connection to `handler`.
     pub fn new(
-        handler: Arc<dyn DynHandle>,
+        handler: ArcHandler,
         runtime: GrpcRuntime,
         max_recv_message_size: Option<usize>,
         connection_info: ConnectionInfo,
@@ -138,7 +138,7 @@ where
             let task_handle = runtime.spawn(Box::pin(async move {
                 let options = CallOptions::default();
                 let trailers = with_deadline(
-                    handler.dyn_handle(request_headers, options, &mut tx, Box::new(rx)),
+                    handler.handle(request_headers, options, &mut tx, rx),
                     deadline,
                 )
                 .await;
@@ -213,6 +213,7 @@ async fn with_deadline(
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -249,7 +250,7 @@ mod tests {
     use crate::status::StatusCodeError;
     use crate::status::StatusError;
 
-    fn test_grpc_service(handler: Arc<dyn DynHandle>) -> HyperGrpcService {
+    fn test_grpc_service(handler: ArcHandler) -> HyperGrpcService {
         let addr = Address {
             network_type: "tcp",
             address: "127.0.0.1:50051".to_string().into(),
@@ -293,7 +294,7 @@ mod tests {
 
     #[tokio::test]
     async fn grpc_service_rejects_get_with_method_not_allowed() {
-        let service = test_grpc_service(Arc::new(DummyHandle));
+        let service = test_grpc_service(ArcHandler::new(DummyHandle));
         let bad_req = Request::builder()
             .method(Method::GET)
             .uri("http://localhost/test.Service/Unary")
@@ -338,7 +339,7 @@ mod tests {
             }
         }
 
-        let service = test_grpc_service(Arc::new(StreamingWithHeadersHandle));
+        let service = test_grpc_service(ArcHandler::new(StreamingWithHeadersHandle));
         let resp = service.call(valid_grpc_request()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -378,7 +379,7 @@ mod tests {
             }
         }
 
-        let service = test_grpc_service(Arc::new(TrailersOnlyHandle));
+        let service = test_grpc_service(ArcHandler::new(TrailersOnlyHandle));
         let resp = service.call(valid_grpc_request()).await.unwrap();
         assert_eq!(resp.headers().get("grpc-status").unwrap(), "16");
         assert_eq!(
@@ -404,7 +405,7 @@ mod tests {
             }
         }
 
-        let service = test_grpc_service(Arc::new(PanicBeforeHeadersHandle));
+        let service = test_grpc_service(ArcHandler::new(PanicBeforeHeadersHandle));
         let resp = service.call(valid_grpc_request()).await.unwrap();
         assert_eq!(resp.headers().get("grpc-status").unwrap(), "13");
         assert_eq!(
@@ -436,7 +437,7 @@ mod tests {
             }
         }
 
-        let service = test_grpc_service(Arc::new(PanicAfterHeadersHandle));
+        let service = test_grpc_service(ArcHandler::new(PanicAfterHeadersHandle));
         let resp = service.call(valid_grpc_request()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
@@ -475,7 +476,7 @@ mod tests {
             }
         }
 
-        let service = test_grpc_service(Arc::new(PanicAfterMessageHandle));
+        let service = test_grpc_service(ArcHandler::new(PanicAfterMessageHandle));
         let resp = service.call(valid_grpc_request()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
@@ -495,7 +496,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn deadline_exceeded_before_headers_returns_trailers_only() {
-        let service = test_grpc_service(Arc::new(NeverRespondsHandle));
+        let service = test_grpc_service(ArcHandler::new(NeverRespondsHandle));
 
         let resp = service.call(grpc_request_with_timeout("1S")).await.unwrap();
 
@@ -509,7 +510,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn deadline_exceeded_after_headers_sends_status_in_trailers() {
-        let service = test_grpc_service(Arc::new(PendingStreamHandle));
+        let service = test_grpc_service(ArcHandler::new(PendingStreamHandle));
 
         let resp = service.call(grpc_request_with_timeout("1S")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -521,7 +522,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn handler_finishing_before_deadline_keeps_its_status() {
-        let service = test_grpc_service(Arc::new(DummyHandle));
+        let service = test_grpc_service(ArcHandler::new(DummyHandle));
 
         let resp = service.call(grpc_request_with_timeout("1S")).await.unwrap();
 
@@ -530,7 +531,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn missing_grpc_timeout_does_not_enforce_a_deadline() {
-        let service = test_grpc_service(Arc::new(NeverRespondsHandle));
+        let service = test_grpc_service(ArcHandler::new(NeverRespondsHandle));
 
         assert!(
             service
@@ -571,7 +572,7 @@ mod tests {
         }
 
         let dropped = Arc::new(AtomicBool::new(false));
-        let service = test_grpc_service(Arc::new(FlagOnDropHandle(dropped.clone())));
+        let service = test_grpc_service(ArcHandler::new(FlagOnDropHandle(dropped.clone())));
 
         let resp = service.call(grpc_request_with_timeout("1S")).await.unwrap();
 

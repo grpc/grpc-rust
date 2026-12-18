@@ -631,7 +631,7 @@ static void GenerateServiceImpl(Printer &printer, const Service &service,
             )
         }
 
-    fn register_methods(self) -> std::vec::Vec<(std::string::String, std::sync::Arc<dyn grpc::server::DynHandle>)> {
+    fn register_methods(self) -> std::vec::Vec<(std::string::String, grpc::server::boxed::ArcHandler)> {
         vec![
     )rs");
 
@@ -660,7 +660,7 @@ static void GenerateServiceImpl(Printer &printer, const Service &service,
         R"rs(
         (
             "$path$".to_string(),
-            std::sync::Arc::new(grpc_protobuf::server::$method_type$Adapter::new($methods_mod$::$struct_ident$ {
+            grpc::server::boxed::ArcHandler::new(grpc_protobuf::server::$method_type$Adapter::new($methods_mod$::$struct_ident$ {
                 service: self.inner.clone(),
             })),
         ),

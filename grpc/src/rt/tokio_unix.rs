@@ -80,8 +80,13 @@ pub(super) struct TokioUnixListener {
 impl EndpointListener for TokioUnixListener {
     async fn accept(&self) -> Result<Box<dyn GrpcEndpoint>, String> {
         let (stream, peer_addr) = self.listener.accept().await.map_err(|e| e.to_string())?;
-        let local_addr = stream.local_addr().map_err(|e| e.to_string())?;
-        Ok(endpoint(stream, &local_addr, &peer_addr))
+        // An accepted Unix socket's local address is always the listener's.
+        Ok(Box::new(StreamEndpoint::new(
+            stream,
+            self.local_addr.path().into(),
+            address_string(&peer_addr).into_boxed_str(),
+            UNIX_NETWORK_TYPE,
+        )))
     }
 
     fn local_addr(&self) -> &dyn ListenerAddress {

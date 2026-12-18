@@ -58,7 +58,7 @@ use crate::TLS_PROTO_INFO;
 use crate::key_log::KeyLogFile;
 use crate::parse_certs;
 use crate::parse_key;
-use crate::resolve_crypto_provider;
+use crate::sanitize_crypto_provider;
 use crate::tls_endpoint;
 
 #[cfg(test)]
@@ -69,17 +69,25 @@ pub struct ClientTlsConfig {
     pem_roots_provider: Option<Receiver<RootCertificates>>,
     identity_provider: Option<Receiver<Identity>>,
     key_log_path: Option<PathBuf>,
-    crypto_provider: Option<Arc<CryptoProvider>>,
+    crypto_provider: Arc<CryptoProvider>,
 }
 
 impl ClientTlsConfig {
-    /// Creates a new, unconfigured rustls credentials configuration instance.
-    pub fn new() -> Self {
+    /// Creates a new rustls credentials configuration instance.  The instance
+    /// uses the system's root certificates, presents no client certificate,
+    /// and does not log session keys.
+    ///
+    /// `crypto_provider` supplies all cryptographic primitives used by the
+    /// resulting credentials, including the TLS handshake and certificate
+    /// verification (e.g. `rustls::crypto::aws_lc_rs::default_provider()`).
+    /// Cipher suites that do not meet gRPC's security policy (TLS 1.3, or
+    /// TLS 1.2 with ECDHE and AEAD) are removed before use.
+    pub fn new(crypto_provider: Arc<CryptoProvider>) -> Self {
         ClientTlsConfig {
             pem_roots_provider: None,
             identity_provider: None,
             key_log_path: None,
-            crypto_provider: None,
+            crypto_provider,
         }
     }
 
@@ -119,25 +127,6 @@ impl ClientTlsConfig {
         self.key_log_path = Some(path.into());
         self
     }
-
-    /// Sets the [`CryptoProvider`] used for all cryptographic operations,
-    /// including the TLS handshake and server certificate verification.
-    ///
-    /// If this is not called, the process-default provider (see
-    /// [`CryptoProvider::install_default`]) is used.
-    ///
-    /// Cipher suites that do not meet gRPC's security policy (TLS 1.3, or
-    /// TLS 1.2 with ECDHE and AEAD) are removed from the provider before use.
-    pub fn with_crypto_provider(mut self, provider: Arc<CryptoProvider>) -> Self {
-        self.crypto_provider = Some(provider);
-        self
-    }
-}
-
-impl Default for ClientTlsConfig {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// gRPC TLS [`ChannelCredentials`] based on [`rustls`].
@@ -150,7 +139,7 @@ impl RustlsChannelCredentials {
     /// Constructs a new [RustlsChannelCredentials] instance from the provided
     /// configuration.
     pub fn new(mut config: ClientTlsConfig) -> Result<RustlsChannelCredentials, String> {
-        let provider = resolve_crypto_provider(config.crypto_provider.take())?;
+        let provider = sanitize_crypto_provider(config.crypto_provider)?;
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| e.to_string())?;

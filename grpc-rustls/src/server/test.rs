@@ -24,7 +24,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Once;
 
 use rustls::HandshakeKind;
 use rustls::crypto::aws_lc_rs;
@@ -50,8 +49,6 @@ use grpc::core::ArcAddress;
 use grpc::core::TcpAddress;
 use grpc::credentials::ServerCredentials;
 
-static INIT: Once = Once::new();
-
 /// Wraps a tokio [`TcpStream`] as a gRPC endpoint.
 fn endpoint_from_tcp(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, String> {
     let local_addr = stream.local_addr().map_err(|e| e.to_string())?;
@@ -63,25 +60,18 @@ fn endpoint_from_tcp(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, Str
     ))
 }
 
-fn init_provider() {
-    INIT.call_once(|| {
-        let _ = aws_lc_rs::default_provider().install_default();
-    });
-}
-
-/// Returns the crypto provider used for test-side rustls configs.
+/// Returns the crypto provider used by the tests.
 fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(aws_lc_rs::default_provider())
 }
 
 #[tokio::test]
 async fn test_tls_server_handshake() {
-    init_provider();
     let client_alpn = vec![ALPN_PROTO_STR_H2.to_vec()];
 
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config = ServerTlsConfig::new(identity_provider);
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider);
     let creds = RustlsServerCredentials::new(config).unwrap();
 
     let runtime = grpc_tokio::runtime();
@@ -135,11 +125,9 @@ async fn test_tls_server_handshake() {
 
 #[tokio::test]
 async fn test_tls_server_handshake_no_alpn() {
-    init_provider();
-
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config = ServerTlsConfig::new(identity_provider);
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider);
     let creds = RustlsServerCredentials::new(config).unwrap();
 
     let runtime = grpc_tokio::runtime();
@@ -179,12 +167,11 @@ async fn test_tls_server_handshake_no_alpn() {
 
 #[tokio::test]
 async fn test_tls_server_handshake_bad_alpn() {
-    init_provider();
     let client_alpn = vec![b"http/1.1".to_vec()];
 
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config = ServerTlsConfig::new(identity_provider);
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider);
     let creds = RustlsServerCredentials::new(config).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -217,12 +204,11 @@ async fn test_tls_server_handshake_bad_alpn() {
 
 #[tokio::test]
 async fn test_tls_handshake_alpn_h1_and_h2() {
-    init_provider();
     let client_alpn = vec![b"http/1.1".to_vec(), ALPN_PROTO_STR_H2.to_vec()];
 
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config = ServerTlsConfig::new(identity_provider);
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider);
     let creds = RustlsServerCredentials::new(config).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -257,15 +243,13 @@ async fn test_tls_handshake_alpn_h1_and_h2() {
 
 #[tokio::test]
 async fn test_tls_server_mtls_require_fail() {
-    init_provider();
-
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
 
     let root_certs = load_root_certs("ca.pem");
     let root_provider = StaticProvider::new(root_certs);
 
-    let config = ServerTlsConfig::new(identity_provider).with_request_type(
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider).with_request_type(
         TlsClientCertificateRequestType::RequireAndVerify {
             roots_provider: root_provider,
         },
@@ -310,15 +294,13 @@ async fn test_tls_server_mtls_require_fail() {
 
 #[tokio::test]
 async fn test_tls_server_mtls_success() {
-    init_provider();
-
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
 
     let root_certs = load_root_certs("client_ca.pem");
     let root_provider = StaticProvider::new(root_certs);
 
-    let config = ServerTlsConfig::new(identity_provider).with_request_type(
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider).with_request_type(
         TlsClientCertificateRequestType::RequireAndVerify {
             roots_provider: root_provider,
         },
@@ -372,15 +354,13 @@ async fn test_tls_server_mtls_success() {
 
 #[tokio::test]
 async fn test_tls_server_mtls_optional() {
-    init_provider();
-
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
 
     let root_certs = load_root_certs("client_ca.pem");
     let root_provider = StaticProvider::new(root_certs);
 
-    let config = ServerTlsConfig::new(identity_provider).with_request_type(
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider).with_request_type(
         TlsClientCertificateRequestType::RequestAndVerify {
             roots_provider: root_provider,
         },
@@ -430,13 +410,12 @@ async fn test_tls_server_mtls_optional() {
 
 #[tokio::test]
 async fn test_tls_server_key_log() {
-    init_provider();
     let key_log_file = NamedTempFile::new().expect("failed to create a temporary file.");
 
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config =
-        ServerTlsConfig::new(identity_provider).insecure_with_key_log_path(key_log_file.path());
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider)
+        .insecure_with_key_log_path(key_log_file.path());
 
     let creds = RustlsServerCredentials::new(config).unwrap();
 
@@ -488,11 +467,9 @@ async fn test_tls_server_key_log() {
 }
 
 async fn check_resumption_disabled(versions: Vec<&'static rustls::SupportedProtocolVersion>) {
-    init_provider();
-
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config = ServerTlsConfig::new(identity_provider);
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider);
     let creds = RustlsServerCredentials::new(config).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -514,10 +491,7 @@ async fn check_resumption_disabled(versions: Vec<&'static rustls::SupportedProto
     });
 
     // Client setup with session cache
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap();
-    let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
         .with_protocol_versions(&versions)
         .expect("invalid versions")
         .with_root_certificates(create_root_store())
@@ -561,13 +535,11 @@ async fn test_tls_server_resumption_disabled_tls12() {
 
 #[tokio::test]
 async fn test_tls_server_sni() {
-    init_provider();
-
     let identity1 = load_identity("server.pem", "server.key");
     let identity2 = load_identity("server2.pem", "server2.key");
     // identity2 has *.test.com
     let identity_provider = StaticProvider::new(vec![identity1, identity2]);
-    let config = ServerTlsConfig::new(identity_provider);
+    let config = ServerTlsConfig::new(test_crypto_provider(), identity_provider);
     let creds = RustlsServerCredentials::new(config).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -654,15 +626,10 @@ async fn test_tls_server_sni() {
 
 #[tokio::test]
 async fn test_tls_server_cipher_suites_insecure() {
-    init_provider();
     let identity = load_identity("server.pem", "server.key");
     let identity_provider = StaticProvider::new(vec![identity]);
-    let config = ServerTlsConfig::new(identity_provider);
 
-    let mut provider = rustls::crypto::CryptoProvider::get_default()
-        .expect("No default crypto provider found")
-        .as_ref()
-        .clone();
+    let mut provider = aws_lc_rs::default_provider();
 
     fn is_secure(suported_suite: &rustls::SupportedCipherSuite) -> bool {
         match suported_suite {
@@ -682,7 +649,8 @@ async fn test_tls_server_cipher_suites_insecure() {
     // Remove all cipher suites that are considered secure by gRPC.
     provider.cipher_suites.retain(|suite| !is_secure(suite));
 
-    let creds = RustlsServerCredentials::new(config.with_crypto_provider(Arc::new(provider)));
+    let config = ServerTlsConfig::new(Arc::new(provider), identity_provider);
+    let creds = RustlsServerCredentials::new(config);
     assert!(creds.err().unwrap().contains("no cipher suites matching"));
 }
 

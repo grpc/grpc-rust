@@ -55,7 +55,7 @@ use crate::TLS_PROTO_INFO;
 use crate::key_log::KeyLogFile;
 use crate::parse_certs;
 use crate::parse_key;
-use crate::resolve_crypto_provider;
+use crate::sanitize_crypto_provider;
 use crate::tls_endpoint;
 
 #[cfg(test)]
@@ -182,14 +182,23 @@ pub struct ServerTlsConfig {
     identities_provider: Receiver<IdentityList>,
     request_type: InnerClientCertificateRequestType,
     key_log_path: Option<PathBuf>,
-    crypto_provider: Option<Arc<CryptoProvider>>,
+    crypto_provider: Arc<CryptoProvider>,
 }
 
 impl ServerTlsConfig {
     /// Creates a new rustls credentials configuration instance.  The instance
     /// is not configured to request client certificates and does not log
     /// session keys.
-    pub fn new<I>(identities_provider: I) -> Self
+    ///
+    /// `crypto_provider` supplies all cryptographic primitives used by the
+    /// resulting credentials, including the TLS handshake and certificate
+    /// verification (e.g. `rustls::crypto::aws_lc_rs::default_provider()`).
+    /// Cipher suites that do not meet gRPC's security policy (TLS 1.3, or
+    /// TLS 1.2 with ECDHE and AEAD) are removed before use.
+    ///
+    /// `identities_provider` supplies the server's certificate chains and
+    /// private keys.
+    pub fn new<I>(crypto_provider: Arc<CryptoProvider>, identities_provider: I) -> Self
     where
         I: Provider<IdentityList>,
     {
@@ -197,7 +206,7 @@ impl ServerTlsConfig {
             identities_provider: identities_provider.get_receiver(SealedToken),
             request_type: TlsClientCertificateRequestType::DontRequest.into(),
             key_log_path: None,
-            crypto_provider: None,
+            crypto_provider,
         }
     }
 
@@ -220,26 +229,13 @@ impl ServerTlsConfig {
         self.key_log_path = Some(path.into());
         self
     }
-
-    /// Sets the [`CryptoProvider`] used for all cryptographic operations,
-    /// including the TLS handshake and client certificate verification.
-    ///
-    /// If this is not called, the process-default provider (see
-    /// [`CryptoProvider::install_default`]) is used.
-    ///
-    /// Cipher suites that do not meet gRPC's security policy (TLS 1.3, or
-    /// TLS 1.2 with ECDHE and AEAD) are removed from the provider before use.
-    pub fn with_crypto_provider(mut self, provider: Arc<CryptoProvider>) -> Self {
-        self.crypto_provider = Some(provider);
-        self
-    }
 }
 
 impl RustlsServerCredentials {
     /// Constructs a new `RustlsServerCredentials` instance from the provided
     /// configuration.
     pub fn new(mut config: ServerTlsConfig) -> Result<RustlsServerCredentials, String> {
-        let provider = resolve_crypto_provider(config.crypto_provider.take())?;
+        let provider = sanitize_crypto_provider(config.crypto_provider)?;
         let id_list = config.identities_provider.borrow_and_update().clone();
         if id_list.is_empty() {
             return Err("need at least one server identity.".to_string());

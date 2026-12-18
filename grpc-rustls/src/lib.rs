@@ -164,25 +164,12 @@ fn tls_endpoint<T: GrpcEndpoint>(
     StreamEndpoint::new(stream, local_addr, peer_addr)
 }
 
-/// Returns the [`CryptoProvider`] to use for a set of credentials: the
-/// explicitly configured one if set, or else the process-default provider.
-/// The result is filtered to only the cipher suites permitted by gRPC.
-fn resolve_crypto_provider(
-    configured: Option<Arc<CryptoProvider>>,
+/// Returns a copy of `crypto_provider` containing only the cipher suites
+/// permitted by gRPC's security policy.
+fn sanitize_crypto_provider(
+    crypto_provider: Arc<CryptoProvider>,
 ) -> Result<Arc<CryptoProvider>, String> {
-    let provider = configured
-        .or_else(|| CryptoProvider::get_default().cloned())
-        .ok_or_else(|| {
-            "No crypto provider configured. Set one via `with_crypto_provider` or install a \
-             process-default provider with `CryptoProvider::install_default`."
-                .to_string()
-        })?;
-    Ok(Arc::new(sanitize_crypto_provider(Arc::unwrap_or_clone(
-        provider,
-    ))?))
-}
-
-fn sanitize_crypto_provider(mut crypto_provider: CryptoProvider) -> Result<CryptoProvider, String> {
+    let mut crypto_provider = Arc::unwrap_or_clone(crypto_provider);
     crypto_provider.cipher_suites.retain(|suite| match suite {
         rustls::SupportedCipherSuite::Tls13(_) => true,
         rustls::SupportedCipherSuite::Tls12(suite) => {
@@ -202,7 +189,7 @@ fn sanitize_crypto_provider(mut crypto_provider: CryptoProvider) -> Result<Crypt
         return Err("Crypto provider has no cipher suites matching the security policy (TLS1.3 or TLS1.2+ECDHE)".to_string());
     }
 
-    Ok(crypto_provider)
+    Ok(Arc::new(crypto_provider))
 }
 
 fn parse_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {

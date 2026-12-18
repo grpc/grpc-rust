@@ -29,7 +29,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Once;
 
 use bytes::Buf;
 use bytes::Bytes;
@@ -76,14 +75,6 @@ use echo_pb::EchoResponse;
 use echo_pb::echo_server::Echo;
 use echo_pb::echo_server::EchoServer;
 
-static INIT: Once = Once::new();
-
-fn init_provider() {
-    INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
-}
-
 #[derive(Debug)]
 struct MockCallCredentials {
     metadata: Vec<(&'static str, &'static str)>,
@@ -114,8 +105,6 @@ impl CallCredentials for MockCallCredentials {
 
 #[tokio::test]
 async fn grpc_invoke_tonic_unary_tls() {
-    init_provider();
-
     let certs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -150,7 +139,8 @@ async fn grpc_invoke_tonic_unary_tls() {
     // Create the channel.
     let root_certs = RootCertificates::from_pem(ca_cert);
     let root_provider = StaticProvider::new(root_certs);
-    let config = ClientTlsConfig::new().with_root_certificates_provider(root_provider);
+    let config = ClientTlsConfig::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_root_certificates_provider(root_provider);
     let creds = RustlsChannelCredentials::new(config).unwrap();
     let call_creds = Arc::new(MockCallCredentials {
         metadata: vec![("x-test-metadata", "test-value")],

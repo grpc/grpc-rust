@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use crate::async_trait;
-use crate::core::ArcAddress;
 use crate::core::TcpAddress;
 use crate::core::UnixAddress;
 use crate::credentials::ChannelCredentials;
@@ -41,6 +40,7 @@ use crate::credentials::common::Authority;
 use crate::credentials::server;
 use crate::private;
 use crate::rt::BoxEndpoint;
+use crate::rt::GrpcEndpoint;
 use crate::rt::GrpcRuntime;
 
 pub const PROTOCOL_NAME: &str = "local";
@@ -78,22 +78,45 @@ impl ValidateAuthority for LocalConnectionAuthorityValidator {
     }
 }
 
-/// Returns the security level for a local connection.
+/// Which end of a connection is performing the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Client,
+    Server,
+}
+
+/// Returns the security level for a local connection, as seen from `side`.
 /// It returns an error if a connection is not local.
 /// Refer to L62: https://github.com/grpc/proposal/blob/master/L62-core-call-credential-security-level.md
-fn security_level_for_endpoint(peer_addr: &ArcAddress) -> Result<SecurityLevel, String> {
+fn security_level_for_endpoint(
+    endpoint: &dyn GrpcEndpoint,
+    side: Side,
+) -> Result<SecurityLevel, String> {
+    let peer_addr = endpoint.peer_address();
+    // Traffic to a loopback peer address never leaves this host, so the peer
+    // must be local.
     if let Some(tcp) = peer_addr.downcast_ref::<TcpAddress>()
         && tcp.socket_addr().ip().to_canonical().is_loopback()
     {
         return Ok(SecurityLevel::NoSecurity);
     }
-    if let Some(unix) = peer_addr.downcast_ref::<UnixAddress>() {
+    if peer_addr.downcast_ref::<UnixAddress>().is_some() {
         // Abstract Unix sockets are not protected by file system permissions.
         // The application is responsible for authorizing connections via
         // SO_PEERCRED.
         // TODO: Consider increasing the security level once gRPC supports
         // SO_PEERCRED.
-        if unix.as_abstract_name().is_some() {
+        //
+        // Only the listening socket's address determines who can connect: the
+        // peer on the client, and the local address on the server.
+        let listener_addr = match side {
+            Side::Client => peer_addr,
+            Side::Server => endpoint.local_address(),
+        };
+        if listener_addr
+            .downcast_ref::<UnixAddress>()
+            .is_some_and(|unix| unix.as_abstract_name().is_some())
+        {
             return Ok(SecurityLevel::NoSecurity);
         }
         return Ok(SecurityLevel::PrivacyAndIntegrity);
@@ -114,7 +137,7 @@ impl ChannelCredentials for LocalChannelCredentials {
         _runtime: &GrpcRuntime,
         _token: private::UnstableToken,
     ) -> Result<HandshakeOutput, String> {
-        let security_level = security_level_for_endpoint(source.peer_address())?;
+        let security_level = security_level_for_endpoint(&*source, Side::Client)?;
         Ok(HandshakeOutput {
             endpoint: source,
             security_info: SecurityInfo::new(PROTOCOL_NAME)
@@ -155,7 +178,7 @@ impl ServerCredentials for LocalServerCredentials {
         _runtime: GrpcRuntime,
         _token: private::UnstableToken,
     ) -> Result<server::HandshakeOutput, String> {
-        let security_level = security_level_for_endpoint(source.peer_address())?;
+        let security_level = security_level_for_endpoint(&*source, Side::Server)?;
         Ok(server::HandshakeOutput {
             endpoint: source,
             security: SecurityInfo::new(PROTOCOL_NAME)
@@ -178,6 +201,7 @@ mod test {
 
     use super::*;
     use crate::core::Address;
+    use crate::core::ArcAddress;
     use crate::credentials::ChannelCredentials;
     use crate::credentials::SecurityLevel;
     use crate::credentials::ServerCredentials;
@@ -185,55 +209,11 @@ mod test {
     use crate::credentials::common::Authority;
     use crate::rt;
     use crate::rt::EndpointIoStream;
-    use crate::rt::GrpcEndpoint;
     use crate::rt::StreamEndpoint;
     use crate::rt::TcpOptions;
 
-    fn level(addr: impl Address) -> Result<SecurityLevel, String> {
-        security_level_for_endpoint(&ArcAddress::new(addr))
-    }
-
     #[test]
-    fn test_security_level_for_endpoint_success() {
-        assert_eq!(
-            level(TcpAddress::new("127.0.0.1:8080".parse().unwrap())),
-            Ok(SecurityLevel::NoSecurity)
-        );
-        assert_eq!(
-            level(TcpAddress::new("[::1]:8080".parse().unwrap())),
-            Ok(SecurityLevel::NoSecurity)
-        );
-        // Local TCP credentials assign NoSecurity to loopback connections,
-        // including IPv4-mapped IPv6 loopback addresses observed on dual-stack
-        // (`[::]`) listeners.
-        assert_eq!(
-            level(TcpAddress::new("[::ffff:127.0.0.1]:8080".parse().unwrap())),
-            Ok(SecurityLevel::NoSecurity)
-        );
-        assert_eq!(
-            level(UnixAddress::from_pathname("/file/path/name.sock").unwrap()),
-            Ok(SecurityLevel::PrivacyAndIntegrity)
-        );
-        assert_eq!(
-            level(UnixAddress::unnamed()),
-            Ok(SecurityLevel::PrivacyAndIntegrity)
-        );
-        assert_eq!(
-            level(UnixAddress::from_abstract_name(b"abstract-sock")),
-            Ok(SecurityLevel::NoSecurity)
-        );
-    }
-
-    #[test]
-    fn test_security_level_for_endpoint_failure() {
-        assert!(level(TcpAddress::new("192.168.1.1:8080".parse().unwrap())).is_err());
-        assert!(
-            level(TcpAddress::new(
-                "[::ffff:192.168.1.1]:8080".parse().unwrap()
-            ))
-            .is_err()
-        );
-
+    fn test_security_level_for_endpoint() {
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct UnknownAddress;
         impl std::fmt::Display for UnknownAddress {
@@ -242,7 +222,198 @@ mod test {
             }
         }
         impl Address for UnknownAddress {}
-        assert!(level(UnknownAddress).is_err());
+
+        fn tcp(addr: &str) -> ArcAddress {
+            ArcAddress::new(TcpAddress::new(addr.parse().unwrap()))
+        }
+        fn unix_path(path: &str) -> ArcAddress {
+            ArcAddress::new(UnixAddress::from_pathname(path).unwrap())
+        }
+        fn unix_abstract(name: &str) -> ArcAddress {
+            ArcAddress::new(UnixAddress::from_abstract_name(name.as_bytes()))
+        }
+        fn unix_unnamed() -> ArcAddress {
+            ArcAddress::new(UnixAddress::unnamed())
+        }
+
+        use Side::Client;
+        use Side::Server;
+
+        // Each case is a connection, as seen from one end: (description, side
+        // performing the handshake, local address, peer address, expected level
+        // or None for an error).
+        let cases = [
+            (
+                "TCP IPv4 loopback, client side",
+                Client,
+                tcp("127.0.0.1:34567"),
+                tcp("127.0.0.1:50051"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "TCP IPv4 loopback, server side",
+                Server,
+                tcp("127.0.0.1:50051"),
+                tcp("127.0.0.1:34567"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "TCP IPv6 loopback",
+                Server,
+                tcp("[::1]:50051"),
+                tcp("[::1]:34567"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            // IPv4-mapped IPv6 loopback addresses are observed on dual-stack
+            // (`[::]`) listeners.
+            (
+                "TCP IPv4-mapped IPv6 loopback",
+                Server,
+                tcp("[::ffff:127.0.0.1]:50051"),
+                tcp("[::ffff:127.0.0.1]:34567"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "TCP IPv4 non-loopback",
+                Server,
+                tcp("192.168.1.2:50051"),
+                tcp("192.168.1.1:34567"),
+                None,
+            ),
+            // Only the peer's address matters for TCP.
+            (
+                "TCP, client bound to loopback, to non-loopback, client side",
+                Client,
+                tcp("127.0.0.1:34567"),
+                tcp("192.168.1.2:50051"),
+                None,
+            ),
+            (
+                "TCP, client bound to loopback, to non-loopback, server side",
+                Server,
+                tcp("192.168.1.2:50051"),
+                tcp("127.0.0.1:34567"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "TCP, client bound to non-loopback, to loopback, client side",
+                Client,
+                tcp("192.168.1.2:34567"),
+                tcp("127.0.0.1:50051"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "TCP, client bound to non-loopback, to loopback, server side",
+                Server,
+                tcp("127.0.0.1:50051"),
+                tcp("192.168.1.2:34567"),
+                None,
+            ),
+            (
+                "TCP IPv6 non-loopback",
+                Server,
+                tcp("[2001:db8::2]:50051"),
+                tcp("[2001:db8::1]:34567"),
+                None,
+            ),
+            (
+                "TCP IPv4-mapped IPv6 non-loopback",
+                Server,
+                tcp("[::ffff:192.168.1.2]:50051"),
+                tcp("[::ffff:192.168.1.1]:34567"),
+                None,
+            ),
+            (
+                "Unix pathname, client side",
+                Client,
+                unix_unnamed(),
+                unix_path("/file/path/name.sock"),
+                Some(SecurityLevel::PrivacyAndIntegrity),
+            ),
+            (
+                "Unix pathname, server side",
+                Server,
+                unix_path("/file/path/name.sock"),
+                unix_unnamed(),
+                Some(SecurityLevel::PrivacyAndIntegrity),
+            ),
+            // Abstract sockets are not protected by file system permissions.
+            (
+                "Unix abstract, client side",
+                Client,
+                unix_unnamed(),
+                unix_abstract("abstract-sock"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "Unix abstract, server side",
+                Server,
+                unix_abstract("abstract-sock"),
+                unix_unnamed(),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "Unix abstract, client side, client bound to a pathname",
+                Client,
+                unix_path("/file/path/client.sock"),
+                unix_abstract("abstract-sock"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            (
+                "Unix abstract, server side, client bound to a pathname",
+                Server,
+                unix_abstract("abstract-sock"),
+                unix_path("/file/path/client.sock"),
+                Some(SecurityLevel::NoSecurity),
+            ),
+            // Linux automatically binds a client to an abstract name if it sets
+            // SO_PASSCRED; the pathname listener is still protected.
+            (
+                "Unix pathname, client side, client autobound to an abstract name",
+                Client,
+                unix_abstract("00001"),
+                unix_path("/file/path/name.sock"),
+                Some(SecurityLevel::PrivacyAndIntegrity),
+            ),
+            (
+                "Unix pathname, server side, client autobound to an abstract name",
+                Server,
+                unix_path("/file/path/name.sock"),
+                unix_abstract("00001"),
+                Some(SecurityLevel::PrivacyAndIntegrity),
+            ),
+            // E.g. a socketpair or an inherited file descriptor.
+            (
+                "Unix unnamed on both ends, client side",
+                Client,
+                unix_unnamed(),
+                unix_unnamed(),
+                Some(SecurityLevel::PrivacyAndIntegrity),
+            ),
+            (
+                "Unix unnamed on both ends, server side",
+                Server,
+                unix_unnamed(),
+                unix_unnamed(),
+                Some(SecurityLevel::PrivacyAndIntegrity),
+            ),
+            (
+                "unknown address type",
+                Client,
+                ArcAddress::new(UnknownAddress),
+                ArcAddress::new(UnknownAddress),
+                None,
+            ),
+        ];
+
+        for (desc, side, local, peer, want) in cases {
+            let endpoint = StreamEndpoint::new(tokio::io::duplex(1).0, local, peer);
+            let got = security_level_for_endpoint(&endpoint, side);
+            match want {
+                Some(want) => assert_eq!(got, Ok(want), "{desc}"),
+                None => assert!(got.is_err(), "{desc}: got {got:?}, want an error"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -401,5 +572,70 @@ mod test {
         assert_eq!(&buf[..], b"hello dynamic grpc server");
 
         client_handle.abort();
+    }
+
+    // Both ends of a real connection over an abstract Unix socket report
+    // NoSecurity, including the server, whose peer (the client) is unnamed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_local_credentials_abstract_unix_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        use std::os::unix::net::UnixListener;
+
+        use crate::rt::UnixSocketOptions;
+
+        // Abstract names are shared by all processes in a network namespace.
+        let name = format!(
+            "grpc-local-creds-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        let runtime = rt::test_runtime();
+        let listener = runtime.unix_listener_from_std(listener).unwrap();
+
+        // Establish the connection.
+        let path = UnixAddress::from_abstract_name(name.as_bytes())
+            .to_path_buf()
+            .unwrap();
+        let client_endpoint = runtime
+            .unix_stream(path, UnixSocketOptions::default())
+            .await
+            .unwrap();
+        let server_endpoint = listener.accept().await.unwrap();
+        assert!(
+            server_endpoint
+                .peer_address()
+                .downcast_ref::<UnixAddress>()
+                .is_some_and(|a| a.is_unnamed())
+        );
+
+        // Client handshake.
+        let client_output = LocalChannelCredentials::new()
+            .connect(
+                &Authority::new("localhost".to_string(), None),
+                client_endpoint,
+                &ClientHandshakeInfo::default(),
+                &runtime,
+                private::UnstableToken,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client_output.security_info.security_level(),
+            SecurityLevel::NoSecurity
+        );
+
+        // Server handshake.
+        let server_output = LocalServerCredentials::new()
+            .accept(server_endpoint, runtime, private::UnstableToken)
+            .await
+            .unwrap();
+        assert_eq!(
+            server_output.security.security_level(),
+            SecurityLevel::NoSecurity
+        );
     }
 }

@@ -38,7 +38,33 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::client::endpoint::{WeightedEndpoint, XdsEndpoint};
+use crate::xds::resource::route_config::{
+    ListenerMetadata, RouteConfigAction, RouteConfigMetadata, WeightedCluster,
+};
 use crate::xds::resource::{ClusterResource, EndpointsResource, RouteConfigResource};
+use crate::xds::routing::match_route_deterministic;
+
+/// Cluster target of a route matched by [`XdsConfig::resolve_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RouteTarget<'a> {
+    /// The matched route targets a single cluster.
+    Cluster(&'a str),
+    /// The matched route splits traffic across weighted clusters (in RDS order).
+    WeightedClusters(&'a [WeightedCluster]),
+}
+
+impl<'a> RouteTarget<'a> {
+    /// Returns the cluster name if the route targets a single cluster, or
+    /// `None` if it splits traffic across weighted clusters.
+    #[must_use]
+    pub fn as_cluster(&self) -> Option<&'a str> {
+        match self {
+            Self::Cluster(name) => Some(name),
+            Self::WeightedClusters(_) => None,
+        }
+    }
+}
 
 /// A resolved cluster within an [`XdsConfig`]: its CDS resource is valid and
 /// its EDS resource has resolved.
@@ -132,6 +158,7 @@ pub struct XdsConfigError(pub(crate) Arc<str>);
 #[derive(Clone, Debug)]
 pub struct XdsConfig {
     pub(crate) route_config: Arc<RouteConfigResource>,
+    pub(crate) listener_metadata: Arc<ListenerMetadata>,
     /// Index into `route_config.virtual_hosts` matching the channel's target authority.
     pub(crate) virtual_host_index: usize,
     /// Keyed by cluster name; contains an entry (`Ok` or `Err`) for every
@@ -151,8 +178,43 @@ impl XdsConfig {
             .map(|(name, cluster)| (name.as_str(), cluster.as_ref()))
     }
 
+    /// Resource-level `metadata` from the active LDS `Listener`.
+    #[must_use]
+    pub fn listener_metadata(&self) -> &ListenerMetadata {
+        &self.listener_metadata
+    }
+
+    /// Resource-level `metadata` from the active RDS `RouteConfiguration`.
+    #[must_use]
+    pub fn route_metadata(&self) -> &RouteConfigMetadata {
+        &self.route_config.metadata
+    }
+
+    /// Evaluates the active route table deterministically against `path` and
+    /// `headers`, returning the matched route's cluster target without invoking
+    /// any [`PreRouteInterceptor`](crate::PreRouteInterceptor).
+    ///
+    /// Does not randomly sample: weighted-cluster routes return all configured
+    /// clusters in [`RouteTarget::WeightedClusters`], and routes gated by a
+    /// `runtime_fraction` below 100% are skipped.
+    #[must_use]
+    pub fn resolve_route(&self, path: &str, headers: &http::HeaderMap) -> Option<RouteTarget<'_>> {
+        let vh = self
+            .route_config
+            .virtual_hosts
+            .get(self.virtual_host_index)?;
+        let (_, route) = match_route_deterministic(vh, path, headers)?;
+        match &route.action {
+            RouteConfigAction::Cluster(name) => Some(RouteTarget::Cluster(name.as_str())),
+            RouteConfigAction::WeightedClusters(clusters) => {
+                Some(RouteTarget::WeightedClusters(clusters.as_slice()))
+            }
+        }
+    }
+
     fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.route_config, &other.route_config)
+            && ListenerMetadata::arc_eq(&self.listener_metadata, &other.listener_metadata)
             && self.virtual_host_index == other.virtual_host_index
             && self.clusters.len() == other.clusters.len()
             && self
@@ -237,6 +299,12 @@ impl<T: Clone> CacheWatch<T> {
             rx.mark_changed();
         }
         Self { rx }
+    }
+
+    /// Returns the latest published value without waiting or marking it seen by [`next`](Self::next).
+    #[must_use]
+    pub fn current(&self) -> Option<T> {
+        self.rx.borrow().clone()
     }
 
     /// Waits for the next update and returns it, or `None` once no more
@@ -358,6 +426,7 @@ impl XdsCache {
             .collect();
         self.publish(Arc::new(XdsConfig {
             route_config,
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters,
         }));
@@ -501,6 +570,7 @@ mod tests {
         let ep1 = make_endpoints("cluster-1");
         let cfg = Arc::new(XdsConfig {
             route_config: Arc::clone(&rc),
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-1".to_string(),
@@ -519,6 +589,7 @@ mod tests {
         // Identical pointer-equal snapshot must not wake watcher.
         let duplicate_cfg = Arc::new(XdsConfig {
             route_config: rc,
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters: HashMap::from([(
                 "cluster-1".to_string(),
@@ -582,6 +653,7 @@ mod tests {
         };
         let config = XdsConfig {
             route_config: make_route_config("rc-1"),
+            listener_metadata: ListenerMetadata::empty_arc(),
             virtual_host_index: 0,
             clusters: HashMap::from([
                 ("ok".to_string(), snapshot("ok", Some(endpoints), None)),
@@ -625,5 +697,258 @@ mod tests {
         assert_eq!(no_eds.resolution_note(), Some("eds failed"));
 
         assert_eq!(clusters["no-cds"].unwrap_err().to_string(), "cds failed");
+    }
+
+    #[tokio::test]
+    async fn config_publish_wakes_on_listener_metadata_change() {
+        use bytes::Bytes;
+
+        let cache = XdsCache::new();
+        let mut watch = cache.watch();
+        let rc = make_route_config("rc-1");
+        let cfg = |listener_metadata: Arc<ListenerMetadata>| {
+            Arc::new(XdsConfig {
+                route_config: Arc::clone(&rc),
+                listener_metadata,
+                virtual_host_index: 0,
+                clusters: HashMap::new(),
+            })
+        };
+
+        cache.publish(cfg(ListenerMetadata::empty_arc()));
+        assert!(
+            watch
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .listener_metadata()
+                .is_empty()
+        );
+
+        // Distinct empty Arc is deduplicated against empty_arc().
+        cache.publish(cfg(Arc::new(ListenerMetadata::default())));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), watch.next())
+                .await
+                .is_err()
+        );
+
+        let meta = Arc::new(ListenerMetadata::from_encoded(
+            HashMap::from([("ext".to_string(), Bytes::from_static(b"v1"))]),
+            HashMap::new(),
+        ));
+        cache.publish(cfg(Arc::clone(&meta)));
+        assert_eq!(
+            watch
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .listener_metadata()
+                .filter_metadata("ext")
+                .as_deref(),
+            Some(&b"v1"[..])
+        );
+
+        // Same Arc does not re-notify; clearing back to empty does.
+        cache.publish(cfg(meta));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), watch.next())
+                .await
+                .is_err()
+        );
+        cache.publish(cfg(ListenerMetadata::empty_arc()));
+        assert!(
+            watch
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .listener_metadata()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_watch_current_reads_latest_without_consuming_next() {
+        let (tx, mut watch) = CacheWatch::channel(None);
+        assert!(watch.current().is_none());
+
+        let c1 = make_cluster("c1", LbPolicy::RoundRobin);
+        tx.send(Arc::clone(&c1));
+        assert!(Arc::ptr_eq(&watch.current().unwrap(), &c1));
+        assert!(Arc::ptr_eq(&watch.next().await.unwrap(), &c1));
+        assert!(Arc::ptr_eq(&watch.current().unwrap(), &c1));
+
+        let c2 = make_cluster("c2", LbPolicy::LeastRequest(Default::default()));
+        tx.send(Arc::clone(&c2));
+        assert!(Arc::ptr_eq(&watch.current().unwrap(), &c2));
+        assert!(Arc::ptr_eq(&watch.next().await.unwrap(), &c2));
+
+        drop(tx);
+        assert!(Arc::ptr_eq(&watch.current().unwrap(), &c2));
+        assert!(watch.next().await.is_none());
+    }
+
+    #[test]
+    fn xds_config_route_metadata_and_resolve_route() {
+        use bytes::Bytes;
+
+        use crate::xds::resource::route_config::{
+            HeaderMatchSpecifierConfig, HeaderMatcherConfig, PathSpecifierConfig, RouteConfig,
+            RouteConfigMatch, VirtualHostConfig,
+        };
+        use crate::xds::resource::string_matcher::StringMatcher;
+
+        let route = |path_specifier, headers, match_fraction, action| RouteConfig {
+            hash_policies: vec![],
+            match_criteria: RouteConfigMatch {
+                path_specifier,
+                headers,
+                case_sensitive: true,
+                match_fraction,
+            },
+            action,
+            retry_config: None,
+            max_stream_duration: None,
+        };
+        let hdr = |name: &str, matcher| HeaderMatcherConfig {
+            name: name.to_string(),
+            match_specifier: HeaderMatchSpecifierConfig::String(matcher),
+            invert_match: false,
+        };
+
+        let route_config = Arc::new(RouteConfigResource {
+            name: "rc-multi".to_string(),
+            virtual_hosts: vec![
+                VirtualHostConfig {
+                    name: "vh-other".to_string(),
+                    domains: vec!["other.example".to_string()],
+                    routes: vec![route(
+                        PathSpecifierConfig::Prefix("/".to_string()),
+                        vec![],
+                        None,
+                        RouteConfigAction::Cluster("wrong-vh-cluster".to_string()),
+                    )],
+                },
+                VirtualHostConfig {
+                    name: "vh-selected".to_string(),
+                    domains: vec!["*".to_string()],
+                    routes: vec![
+                        route(
+                            PathSpecifierConfig::Prefix("/svc/".to_string()),
+                            vec![],
+                            Some(0),
+                            RouteConfigAction::Cluster("never-matched".to_string()),
+                        ),
+                        route(
+                            PathSpecifierConfig::Prefix("/svc/".to_string()),
+                            vec![],
+                            Some(500_000),
+                            RouteConfigAction::Cluster("partial-fraction".to_string()),
+                        ),
+                        route(
+                            PathSpecifierConfig::Prefix("/svc/".to_string()),
+                            vec![
+                                hdr(
+                                    "x-shard",
+                                    StringMatcher::Exact {
+                                        value: "p2".to_string(),
+                                        ignore_case: false,
+                                    },
+                                ),
+                                hdr(
+                                    "content-type",
+                                    StringMatcher::Prefix {
+                                        value: "application/grpc".to_string(),
+                                        ignore_case: false,
+                                    },
+                                ),
+                            ],
+                            Some(1_000_000),
+                            RouteConfigAction::Cluster("cluster-p2".to_string()),
+                        ),
+                        route(
+                            PathSpecifierConfig::Path("/svc/Weighted".to_string()),
+                            vec![],
+                            None,
+                            RouteConfigAction::WeightedClusters(vec![
+                                WeightedCluster {
+                                    name: "cluster-w1".to_string(),
+                                    weight: 30,
+                                },
+                                WeightedCluster {
+                                    name: "cluster-w2".to_string(),
+                                    weight: 70,
+                                },
+                            ]),
+                        ),
+                        route(
+                            PathSpecifierConfig::Prefix("/svc/".to_string()),
+                            vec![],
+                            None,
+                            RouteConfigAction::Cluster("cluster-default".to_string()),
+                        ),
+                    ],
+                },
+            ],
+            metadata: RouteConfigMetadata::from_encoded(
+                HashMap::from([("route.ns".to_string(), Bytes::from_static(b"meta-v1"))]),
+                HashMap::new(),
+            ),
+        });
+
+        let cfg = XdsConfig {
+            route_config: Arc::clone(&route_config),
+            listener_metadata: ListenerMetadata::empty_arc(),
+            virtual_host_index: 1,
+            clusters: HashMap::new(),
+        };
+        assert_eq!(
+            cfg.route_metadata().filter_metadata("route.ns").as_deref(),
+            Some(&b"meta-v1"[..])
+        );
+
+        let empty = http::HeaderMap::new();
+        assert_eq!(
+            cfg.resolve_route("/svc/Foo", &empty),
+            Some(RouteTarget::Cluster("cluster-default"))
+        );
+        assert_eq!(
+            cfg.resolve_route("/svc/Foo", &empty)
+                .and_then(|t| t.as_cluster()),
+            Some("cluster-default")
+        );
+        assert_eq!(cfg.resolve_route("/other/Foo", &empty), None);
+
+        let mut shard = http::HeaderMap::new();
+        shard.insert("x-shard", "p2".parse().unwrap());
+        assert_eq!(
+            cfg.resolve_route("/svc/Foo", &shard),
+            Some(RouteTarget::Cluster("cluster-p2"))
+        );
+
+        let weighted = cfg.resolve_route("/svc/Weighted", &empty).unwrap();
+        assert_eq!(weighted.as_cluster(), None);
+        assert_eq!(
+            weighted,
+            cfg.resolve_route("/svc/Weighted", &empty).unwrap()
+        );
+        match weighted {
+            RouteTarget::WeightedClusters(clusters) => {
+                let pairs: Vec<_> = clusters.iter().map(|c| (c.name(), c.weight())).collect();
+                assert_eq!(pairs, vec![("cluster-w1", 30), ("cluster-w2", 70)]);
+            }
+            other => panic!("expected WeightedClusters, got {other:?}"),
+        }
+
+        let oob = XdsConfig {
+            route_config,
+            listener_metadata: ListenerMetadata::empty_arc(),
+            virtual_host_index: 99,
+            clusters: HashMap::new(),
+        };
+        assert_eq!(oob.resolve_route("/svc/Foo", &empty), None);
     }
 }

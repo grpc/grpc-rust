@@ -29,7 +29,7 @@ use crate::common::async_util::BoxFuture;
 use crate::xds::cache::{ClusterError, ClusterSnapshot, XdsConfig};
 use crate::xds::resource::ClusterResource;
 use crate::xds::resource::route_config::{
-    RouteConfigMetadata, RouteConfigResource, VirtualHostConfig,
+    ListenerMetadata, RouteConfigMetadata, RouteConfigResource, VirtualHostConfig,
 };
 use crate::xds::routing::RoutingError;
 use http::{Request, Response};
@@ -81,30 +81,64 @@ pub(crate) struct RouteDecision {
     pub cluster_cds: Option<Arc<ClusterResource>>,
 }
 
-/// A hook that runs before xDS route selection.
-///
-/// The interceptor may mutate the request headers using the route
-/// configuration's [`RouteConfigMetadata`]. Because it runs before routing, its
-/// mutations are visible to route matching — enabling config-driven request
-/// transformation (e.g. computing a partition/shard key and injecting a routing
-/// header the router then matches on). It cannot otherwise influence routing.
-pub trait PreRouteInterceptor: Send + Sync + 'static {
-    /// Inspects and optionally mutates `headers` using the route-config `metadata`.
-    fn on_request(&self, headers: &mut http::HeaderMap, metadata: &RouteConfigMetadata);
+/// Request and snapshot context passed to [`PreRouteInterceptor::on_request`].
+#[derive(Debug)]
+pub struct PreRouteContext<'a> {
+    route_metadata: &'a RouteConfigMetadata,
+    listener_metadata: &'a ListenerMetadata,
+    extensions: &'a http::Extensions,
 }
 
-/// The validated [`RouteConfigResource`], bundled with the retry configs
-/// compiled from it (one per RDS update) and the clients of the clusters it
-/// references.
+impl<'a> PreRouteContext<'a> {
+    /// Constructs a `PreRouteContext` for testing a [`PreRouteInterceptor`].
+    #[cfg(any(test, feature = "testutil"))]
+    #[must_use]
+    pub fn new(
+        route_metadata: &'a RouteConfigMetadata,
+        listener_metadata: &'a ListenerMetadata,
+        extensions: &'a http::Extensions,
+    ) -> Self {
+        Self {
+            route_metadata,
+            listener_metadata,
+            extensions,
+        }
+    }
+
+    /// Resource-level `metadata` from the active `RouteConfiguration`.
+    #[must_use]
+    pub fn route_metadata(&self) -> &'a RouteConfigMetadata {
+        self.route_metadata
+    }
+
+    /// Resource-level `metadata` from the active LDS `Listener`.
+    #[must_use]
+    pub fn listener_metadata(&self) -> &'a ListenerMetadata {
+        self.listener_metadata
+    }
+
+    /// Read-only view of the incoming request's [`http::Extensions`].
+    #[must_use]
+    pub fn extensions(&self) -> &'a http::Extensions {
+        self.extensions
+    }
+}
+
+/// Hook that runs before xDS route selection.
 ///
-/// Bundling them behind one `Arc` lets routing resolve a route, its retry config
-/// and its cluster client from a single consistent RDS version. It also keeps
-/// the request path to map lookups plus pointer clones. Compiling here, rather
-/// than in the xDS resource layer, keeps the resource types free of client-side
-/// types.
+/// May mutate request headers using [`PreRouteContext`] (route/listener metadata
+/// and request extensions) so route matching sees the result.
+pub trait PreRouteInterceptor: Send + Sync + 'static {
+    /// Inspects and optionally mutates `headers` using `ctx`.
+    fn on_request(&self, headers: &mut http::HeaderMap, ctx: &PreRouteContext<'_>);
+}
+
+/// Validated [`RouteConfigResource`] bundled with [`ListenerMetadata`],
+/// pre-compiled retry configs, and cluster clients for one consistent snapshot.
 #[derive(Debug, Default)]
 pub(crate) struct RoutingSnapshot {
     resource: Arc<RouteConfigResource>,
+    listener_metadata: Arc<ListenerMetadata>,
     /// Index of the matched [`VirtualHostConfig`] for this channel's authority,
     /// pre-selected when [`XdsConfig`] was assembled.
     virtual_host_index: usize,
@@ -132,6 +166,7 @@ impl RoutingSnapshot {
     /// once, using `factory` to build the transport classifier for `retry_on`.
     pub(crate) fn new(
         resource: Arc<RouteConfigResource>,
+        listener_metadata: Arc<ListenerMetadata>,
         virtual_host_index: usize,
         factory: &dyn RetryClassifierFactory,
         clusters: HashMap<String, ClusterEntry>,
@@ -159,10 +194,16 @@ impl RoutingSnapshot {
             .unwrap_or_default();
         Self {
             resource,
+            listener_metadata,
             virtual_host_index,
             retry_policies,
             clusters,
         }
+    }
+
+    /// Resource-level `metadata` from the active LDS `Listener`.
+    pub(crate) fn listener_metadata(&self) -> &ListenerMetadata {
+        &self.listener_metadata
     }
 
     /// The pre-selected [`VirtualHostConfig`] for this channel's authority.
@@ -187,11 +228,12 @@ impl RoutingSnapshot {
     }
 
     /// Returns `true` when `self` already reflects `config`'s route resource,
-    /// matched virtual host, per-cluster CDS resources, and per-cluster errors
-    /// (including those of clusters without endpoints, assuming healthy
-    /// `ClusterRef` handles did not change).
+    /// listener metadata, matched virtual host, per-cluster CDS resources, and
+    /// per-cluster errors (including those of clusters without endpoints,
+    /// assuming healthy `ClusterRef` handles did not change).
     pub(crate) fn matches_config(&self, config: &XdsConfig) -> bool {
         Arc::ptr_eq(&self.resource, &config.route_config)
+            && ListenerMetadata::arc_eq(&self.listener_metadata, &config.listener_metadata)
             && self.virtual_host_index == config.virtual_host_index
             && self.clusters.len() == config.clusters.len()
             && config.clusters.iter().all(|(name, res)| {
@@ -332,7 +374,14 @@ where
             let route_decision = {
                 let config = deadline.bound(router.acquire().get()).await?;
                 if let Some(interceptor) = interceptor.as_ref() {
-                    interceptor.on_request(request.headers_mut(), &config.metadata);
+                    let (mut parts, body) = request.into_parts();
+                    let ctx = PreRouteContext {
+                        route_metadata: &config.metadata,
+                        listener_metadata: config.listener_metadata(),
+                        extensions: &parts.extensions,
+                    };
+                    interceptor.on_request(&mut parts.headers, &ctx);
+                    request = Request::from_parts(parts, body);
                 }
                 let route_input = RouteInput {
                     authority: &authority,
@@ -529,8 +578,9 @@ mod tests {
 
         struct MarkPartition;
         impl PreRouteInterceptor for MarkPartition {
-            fn on_request(&self, headers: &mut http::HeaderMap, metadata: &RouteConfigMetadata) {
-                let partition = metadata
+            fn on_request(&self, headers: &mut http::HeaderMap, ctx: &PreRouteContext<'_>) {
+                let partition = ctx
+                    .route_metadata()
                     .filter_metadata("partition")
                     .expect("interceptor ran without config metadata");
                 headers.insert(
@@ -794,7 +844,8 @@ mod tests {
         /// partition header the router selects on.
         struct PartitionInterceptor;
         impl PreRouteInterceptor for PartitionInterceptor {
-            fn on_request(&self, headers: &mut http::HeaderMap, metadata: &RouteConfigMetadata) {
+            fn on_request(&self, headers: &mut http::HeaderMap, ctx: &PreRouteContext<'_>) {
+                let metadata = ctx.route_metadata();
                 assert!(
                     metadata.filter_metadata("partitioning").is_some(),
                     "interceptor must see the untyped metadata",
@@ -846,5 +897,160 @@ mod tests {
         let req = Request::builder().header("hint", "b").body(()).unwrap();
         svc.oneshot(req).await.unwrap();
         assert_eq!(captured.lock().unwrap().as_deref(), Some("cluster-p2"));
+    }
+
+    #[tokio::test]
+    async fn pre_route_interceptor_receives_metadata_and_extensions() {
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+        use tower::{Layer as _, ServiceExt as _, service_fn};
+
+        use crate::client::deadline::DeadlinePolicy;
+        use crate::xds::cache::{XdsCache, XdsConfig};
+        use crate::xds::resource::route_config::{
+            HeaderMatchSpecifierConfig, HeaderMatcherConfig, ListenerMetadata, PathSpecifierConfig,
+            RouteConfig, RouteConfigAction, RouteConfigMatch, RouteConfigMetadata,
+            RouteConfigResource, VirtualHostConfig,
+        };
+        use crate::xds::resource::string_matcher::StringMatcher;
+        use crate::xds::routing::XdsRouter;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct PartitionHint(&'static str);
+
+        let empty_r = RouteConfigMetadata::default();
+        let empty_l = ListenerMetadata::default();
+        let mut exts = http::Extensions::new();
+        exts.insert(PartitionHint("unit"));
+        let unit_ctx = PreRouteContext::new(&empty_r, &empty_l, &exts);
+        assert!(unit_ctx.route_metadata().is_empty());
+        assert!(unit_ctx.listener_metadata().is_empty());
+        assert_eq!(
+            unit_ctx.extensions().get::<PartitionHint>(),
+            Some(&PartitionHint("unit"))
+        );
+
+        let rc = Arc::new(RouteConfigResource {
+            name: "rc".into(),
+            virtual_hosts: vec![VirtualHostConfig {
+                name: "vh".into(),
+                domains: vec!["*".into()],
+                routes: vec![
+                    RouteConfig {
+                        match_criteria: RouteConfigMatch {
+                            path_specifier: PathSpecifierConfig::Prefix("/".into()),
+                            headers: vec![HeaderMatcherConfig {
+                                name: "x-partition".into(),
+                                match_specifier: HeaderMatchSpecifierConfig::String(
+                                    StringMatcher::Exact {
+                                        value: "p2".into(),
+                                        ignore_case: false,
+                                    },
+                                ),
+                                invert_match: false,
+                            }],
+                            case_sensitive: true,
+                            match_fraction: None,
+                        },
+                        action: RouteConfigAction::Cluster("cluster-p2".into()),
+                        hash_policies: vec![],
+                        retry_config: None,
+                        max_stream_duration: None,
+                    },
+                    RouteConfig {
+                        match_criteria: RouteConfigMatch {
+                            path_specifier: PathSpecifierConfig::Prefix("/".into()),
+                            headers: vec![],
+                            case_sensitive: true,
+                            match_fraction: None,
+                        },
+                        action: RouteConfigAction::Cluster("cluster-default".into()),
+                        hash_policies: vec![],
+                        retry_config: None,
+                        max_stream_duration: None,
+                    },
+                ],
+            }],
+            metadata: RouteConfigMetadata::from_encoded(
+                HashMap::from([("route.ns".into(), Bytes::from_static(b"r1"))]),
+                HashMap::new(),
+            ),
+        });
+
+        let publish = |cache: &XdsCache, listener_val: &'static [u8]| {
+            cache.publish(Arc::new(XdsConfig {
+                route_config: Arc::clone(&rc),
+                listener_metadata: Arc::new(ListenerMetadata::from_encoded(
+                    HashMap::from([("listener.ns".into(), Bytes::from_static(listener_val))]),
+                    HashMap::new(),
+                )),
+                virtual_host_index: 0,
+                clusters: HashMap::new(),
+            }));
+        };
+
+        let cache = Arc::new(XdsCache::new());
+        publish(&cache, b"l1");
+        let router: Arc<dyn Router> = Arc::new(XdsRouter::for_test(&cache));
+        tokio::task::yield_now().await;
+
+        type ObservedMeta = Arc<Mutex<Vec<(Option<Bytes>, Option<Bytes>)>>>;
+        let observed: ObservedMeta = Arc::new(Mutex::new(Vec::new()));
+        struct InspectAndTag(ObservedMeta);
+        impl PreRouteInterceptor for InspectAndTag {
+            fn on_request(&self, headers: &mut http::HeaderMap, ctx: &PreRouteContext<'_>) {
+                self.0.lock().unwrap().push((
+                    ctx.route_metadata().filter_metadata("route.ns"),
+                    ctx.listener_metadata().filter_metadata("listener.ns"),
+                ));
+                if let Some(hint) = ctx.extensions().get::<PartitionHint>() {
+                    headers.insert("x-partition", hint.0.parse().unwrap());
+                }
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let captured_inner = Arc::clone(&captured);
+        let svc = XdsRoutingLayer::new(
+            router,
+            Some(Arc::new(InspectAndTag(Arc::clone(&observed)))),
+            Arc::from("svc"),
+            DeadlinePolicy::headers_only(),
+        )
+        .layer(service_fn(move |req: Request<()>| {
+            let decision = req.extensions().get::<RouteDecision>().unwrap().clone();
+            let hint = req.extensions().get::<PartitionHint>().cloned();
+            *captured_inner.lock().unwrap() = Some((decision.cluster, hint));
+            async { Ok::<_, BoxError>(http::Response::new(())) }
+        }));
+
+        let mut req = Request::new(());
+        req.extensions_mut().insert(PartitionHint("p2"));
+        svc.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(("cluster-p2".to_string(), Some(PartitionHint("p2"))))
+        );
+
+        // Listener-metadata-only update propagates to subsequent requests.
+        publish(&cache, b"l2");
+        tokio::task::yield_now().await;
+        svc.oneshot(Request::new(())).await.unwrap();
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(("cluster-default".to_string(), None))
+        );
+
+        let seen = observed.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|(r, l)| (r.as_deref(), l.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(&b"r1"[..]), Some(&b"l1"[..])),
+                (Some(&b"r1"[..]), Some(&b"l2"[..])),
+            ]
+        );
     }
 }

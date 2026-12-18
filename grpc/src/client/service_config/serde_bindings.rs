@@ -173,6 +173,18 @@ impl ServiceConfigSerde {
     }
 }
 
+fn parse_int_str<T, E>(v: &str) -> Result<T, E>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    E: serde::de::Error,
+{
+    if v.starts_with('+') {
+        return Err(E::custom("leading '+' is not allowed"));
+    }
+    v.parse().map_err(E::custom)
+}
+
 // Wraps a u32 to provide custom serialization and deserialization.
 // Specifically supports the deserialization of u32 values that may be
 // represented as strings in JSON.
@@ -221,10 +233,77 @@ impl<'de> Deserialize<'de> for SerdeU32 {
             where
                 E: serde::de::Error,
             {
-                if v.starts_with('+') {
-                    return Err(E::custom("leading '+' is not allowed"));
+                parse_int_str(v).map(SerdeU32)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+// Wraps an i64 to provide custom deserialization for ProtoJSON fields where
+// 64-bit integers may be represented as strings or numbers in JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerdeI64(i64);
+
+impl From<SerdeI64> for i64 {
+    fn from(v: SerdeI64) -> Self {
+        v.0
+    }
+}
+
+impl From<i64> for SerdeI64 {
+    fn from(v: i64) -> Self {
+        Self(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for SerdeI64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = SerdeI64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an i64 or a string representing an i64")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SerdeI64(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                v.try_into().map(SerdeI64).map_err(E::custom)
+            }
+
+            #[allow(clippy::cast_possible_truncation)]
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                // 2^63 is exact in f64; the strict upper bound rejects
+                // i64::MAX + 1 (which i64::MAX rounds up to in f64).
+                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+                if v.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&v) {
+                    Ok(SerdeI64(v as i64))
+                } else {
+                    Err(E::custom(format!("invalid i64 value: {v}")))
                 }
-                v.parse().map(SerdeU32).map_err(serde::de::Error::custom)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                parse_int_str(v).map(SerdeI64)
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -350,6 +429,75 @@ mod test {
 
         let res: Result<TestStruct, _> = serde_json::from_str(r#"{"val": -0}"#);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_serde_i64() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct TestStruct {
+            val: Option<SerdeI64>,
+        }
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": 123 })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(123)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": -123 })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(-123)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": "456" })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(456)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": "-456" })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(-456)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": i64::MAX })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MAX)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": i64::MIN })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
+
+        let val: TestStruct =
+            serde_json::from_value(json!({ "val": "9223372036854775807" })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MAX)));
+
+        let val: TestStruct =
+            serde_json::from_value(json!({ "val": "-9223372036854775808" })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": null })).unwrap();
+        assert_eq!(val.val, None);
+
+        let val: TestStruct = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(val.val, None);
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": 1024.0 })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(1024)));
+
+        let val: TestStruct = serde_json::from_str(r#"{"val": 1e3}"#).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(1000)));
+
+        let val: TestStruct = serde_json::from_str(r#"{"val": -0}"#).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(0)));
+
+        let val: TestStruct = serde_json::from_str(r#"{"val": -9223372036854775808.0}"#).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
+
+        for invalid in [
+            r#"{"val": "invalid"}"#,              // non-numeric string
+            r#"{"val": ""}"#,                     // empty string
+            r#"{"val": "+5"}"#, // leading '+' is disallowed in JSON numbers (RFC 8259 §6)
+            r#"{"val": 1.5}"#,  // non-zero fractional part
+            r#"{"val": 9223372036854775808}"#, // i64::MAX + 1 (overflows i64)
+            r#"{"val": "9223372036854775808"}"#, // i64::MAX + 1 as string (overflows i64)
+            r#"{"val": "-9223372036854775809"}"#, // i64::MIN - 1 as string (underflows i64)
+            r#"{"val": 9223372036854775808.0}"#, // 2^63 as f64 (i64::MAX + 1; exact in f64)
+            r#"{"val": -9223372036854777856.0}"#, // next f64 below -2^63 (i64::MIN)
+            r#"{"val": 1e20}"#, // exceeds i64::MAX
+            r#"{"val": -1e20}"#, // below i64::MIN
+        ] {
+            let res: Result<TestStruct, _> = serde_json::from_str(invalid);
+            assert!(res.is_err(), "expected error for {invalid}");
+        }
     }
 
     #[test]

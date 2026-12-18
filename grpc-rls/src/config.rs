@@ -31,6 +31,7 @@
 use std::time::Duration;
 
 use grpc::__internal::client::service_config::GrpcDuration;
+use grpc::__internal::client::service_config::SerdeI64;
 use grpc::__unstable::client::load_balancing::ParsedLbConfig;
 use grpc::__unstable::client::load_balancing::registry::GLOBAL_LB_REGISTRY;
 use grpc::__unstable::client::name_resolution::Target;
@@ -70,9 +71,6 @@ struct RlsLbConfigSerde {
 }
 
 /// JSON form of `grpc.lookup.v1.RouteLookupConfig`.
-///
-/// `cacheSizeBytes` is kept as JSON and parsed by validation, because proto3
-/// JSON allows `int64` values as either a number or a string.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RouteLookupConfigSerde {
@@ -81,7 +79,7 @@ struct RouteLookupConfigSerde {
     lookup_service_timeout: Option<GrpcDuration>,
     max_age: Option<GrpcDuration>,
     stale_age: Option<GrpcDuration>,
-    cache_size_bytes: Value,
+    cache_size_bytes: SerdeI64,
     default_target: Option<String>,
 }
 
@@ -210,8 +208,13 @@ impl RouteLookupConfig {
             non_zero_duration(lookup_service_timeout).unwrap_or(DEFAULT_LOOKUP_SERVICE_TIMEOUT);
         let (max_age, stale_age) =
             effective_ages(non_zero_duration(max_age), non_zero_duration(stale_age))?;
-        let cache_size_bytes =
-            parse_cache_size(cache_size_bytes).map_err(|err| format!("cacheSizeBytes: {err}"))?;
+        let cache_size_bytes = i64::from(cache_size_bytes);
+        if cache_size_bytes <= 0 {
+            return Err("cacheSizeBytes: must be greater than 0".to_string());
+        }
+        // A size that doesn't fit in `usize` is above the limit.
+        let cache_size_bytes = usize::try_from(cache_size_bytes)
+            .map_or(MAX_CACHE_SIZE_BYTES, |size| size.min(MAX_CACHE_SIZE_BYTES));
         if default_target.as_deref() == Some("") {
             return Err("defaultTarget: must be non-empty if set".to_string());
         }
@@ -336,24 +339,6 @@ fn effective_ages(
             Ok((max_age, stale_age.min(MAX_AGE_LIMIT).min(max_age)))
         }
     }
-}
-
-/// Parses `cacheSizeBytes`, a required positive int64 that JSON may hold as a
-/// number or as a string, and limits it to [`MAX_CACHE_SIZE_BYTES`].
-fn parse_cache_size(value: Value) -> Result<usize, String> {
-    let size = match value {
-        Value::Number(number) => number.as_i64(),
-        Value::String(string) if !string.starts_with('+') => string.parse::<i64>().ok(),
-        _ => None,
-    };
-    let Some(size) = size else {
-        return Err("must be an integer, as a number or a string".to_string());
-    };
-    if size <= 0 {
-        return Err("must be greater than 0".to_string());
-    }
-    // A size that doesn't fit in `usize` is above the limit.
-    Ok(usize::try_from(size).map_or(MAX_CACHE_SIZE_BYTES, |size| size.min(MAX_CACHE_SIZE_BYTES)))
 }
 
 #[cfg(test)]
@@ -840,17 +825,17 @@ mod tests {
             TestCase {
                 name: "fractional_cache_size_bytes",
                 config: with_route_lookup_fields(json!({ "cacheSizeBytes": 1.5 })),
-                want_err: "routeLookupConfig.cacheSizeBytes: must be an integer, as a number or a string",
+                want_err: "invalid i64 value: 1.5",
             },
             TestCase {
                 name: "non_numeric_cache_size_bytes",
                 config: with_route_lookup_fields(json!({ "cacheSizeBytes": "1k" })),
-                want_err: "routeLookupConfig.cacheSizeBytes: must be an integer, as a number or a string",
+                want_err: "invalid digit found in string",
             },
             TestCase {
                 name: "cache_size_bytes_with_plus_sign",
                 config: with_route_lookup_fields(json!({ "cacheSizeBytes": "+5" })),
-                want_err: "routeLookupConfig.cacheSizeBytes: must be an integer, as a number or a string",
+                want_err: "leading '+' is not allowed",
             },
             TestCase {
                 name: "empty_default_target",

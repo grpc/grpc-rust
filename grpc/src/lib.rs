@@ -139,6 +139,7 @@ pub mod __internal {
         }
         pub mod service_config {
             pub use crate::client::service_config::duration::GrpcDuration;
+            pub use crate::client::service_config::serde_bindings::SerdeI64;
         }
     }
 }

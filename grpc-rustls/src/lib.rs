@@ -30,6 +30,7 @@
 //! > use.  All APIs are unstable.  Proceed at your own risk.
 
 use std::io::BufReader;
+use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::PrivateKeyDer;
@@ -161,6 +162,24 @@ fn tls_endpoint<T: GrpcEndpoint>(
     let local_addr = transport.local_address().clone();
     let peer_addr = transport.peer_address().clone();
     StreamEndpoint::new(stream, local_addr, peer_addr)
+}
+
+/// Returns the [`CryptoProvider`] to use for a set of credentials: the
+/// explicitly configured one if set, or else the process-default provider.
+/// The result is filtered to only the cipher suites permitted by gRPC.
+fn resolve_crypto_provider(
+    configured: Option<Arc<CryptoProvider>>,
+) -> Result<Arc<CryptoProvider>, String> {
+    let provider = configured
+        .or_else(|| CryptoProvider::get_default().cloned())
+        .ok_or_else(|| {
+            "No crypto provider configured. Set one via `with_crypto_provider` or install a \
+             process-default provider with `CryptoProvider::install_default`."
+                .to_string()
+        })?;
+    Ok(Arc::new(sanitize_crypto_provider(Arc::unwrap_or_clone(
+        provider,
+    ))?))
 }
 
 fn sanitize_crypto_provider(mut crypto_provider: CryptoProvider) -> Result<CryptoProvider, String> {

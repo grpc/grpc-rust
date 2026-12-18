@@ -69,6 +69,11 @@ fn init_provider() {
     });
 }
 
+/// Returns the crypto provider used for test-side rustls configs.
+fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(aws_lc_rs::default_provider())
+}
+
 #[tokio::test]
 async fn test_tls_server_handshake() {
     init_provider();
@@ -100,7 +105,9 @@ async fn test_tls_server_handshake() {
     });
 
     // Client setup
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = client_alpn;
@@ -147,7 +154,9 @@ async fn test_tls_server_handshake_no_alpn() {
     });
 
     // Client setup
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = vec![];
@@ -190,7 +199,9 @@ async fn test_tls_server_handshake_bad_alpn() {
     });
 
     // Client setup
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = client_alpn;
@@ -228,7 +239,9 @@ async fn test_tls_handshake_alpn_h1_and_h2() {
     });
 
     // Client setup
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = client_alpn;
@@ -272,7 +285,9 @@ async fn test_tls_server_mtls_require_fail() {
     });
 
     // Client setup: No identity
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = vec![b"h2".to_vec()];
@@ -333,7 +348,9 @@ async fn test_tls_server_mtls_success() {
     let client_identity_cert = load_certs("client1.pem");
     let client_identity_key = load_private_key("client1.key");
 
-    let client_config = rustls::ClientConfig::builder()
+    let client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_client_auth_cert(client_identity_cert, client_identity_key)
         .unwrap();
@@ -390,7 +407,9 @@ async fn test_tls_server_mtls_optional() {
     });
 
     // Client setup: Without identity
-    let client_config = rustls::ClientConfig::builder()
+    let client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     let mut client_config = client_config;
@@ -440,7 +459,9 @@ async fn test_tls_server_key_log() {
     });
 
     // Client setup
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = vec![b"h2".to_vec()];
@@ -572,7 +593,9 @@ async fn test_tls_server_sni() {
     });
 
     // Client setup
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(create_root_store())
         .with_no_client_auth();
     client_config.alpn_protocols = vec![ALPN_PROTO_STR_H2.to_vec()];
@@ -659,7 +682,7 @@ async fn test_tls_server_cipher_suites_insecure() {
     // Remove all cipher suites that are considered secure by gRPC.
     provider.cipher_suites.retain(|suite| !is_secure(suite));
 
-    let creds = RustlsServerCredentials::new_impl(config, provider);
+    let creds = RustlsServerCredentials::new(config.with_crypto_provider(Arc::new(provider)));
     assert!(creds.err().unwrap().contains("no cipher suites matching"));
 }
 

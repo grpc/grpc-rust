@@ -77,6 +77,11 @@ fn init_provider() {
     });
 }
 
+/// Returns the crypto provider used for test-side rustls configs.
+fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(aws_lc_rs::default_provider())
+}
+
 #[tokio::test]
 async fn test_tls_handshake() {
     init_provider();
@@ -117,7 +122,7 @@ async fn test_tls_cipher_suites_secure() {
         .clone();
 
     // This should succeed as default provider usually has secure suites.
-    let creds = RustlsChannelCredentials::new_impl(config, provider);
+    let creds = RustlsChannelCredentials::new(config.with_crypto_provider(Arc::new(provider)));
     assert!(
         creds.is_ok(),
         "Failed to create creds with secure provider: {:?}",
@@ -155,7 +160,7 @@ async fn test_tls_cipher_suites_insecure() {
     // Remove all cipher suites that are considered secure by our policy
     provider.cipher_suites.retain(|suite| !is_secure(suite));
 
-    let creds = RustlsChannelCredentials::new_impl(config, provider);
+    let creds = RustlsChannelCredentials::new(config.with_crypto_provider(Arc::new(provider)));
     assert!(creds.err().unwrap().contains("no cipher suites matching"));
 }
 
@@ -478,11 +483,16 @@ fn mtls_server_config() -> ServerConfig {
         root_store.add(cert.unwrap()).unwrap();
     }
 
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-        .build()
-        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(root_store),
+        test_crypto_provider(),
+    )
+    .build()
+    .unwrap();
 
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = ServerConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .unwrap();
@@ -530,7 +540,9 @@ fn load_root_certs(filename: &str) -> RootCertificates {
 fn default_server_config() -> ServerConfig {
     let certs = load_certs("server.pem");
     let key = load_private_key("server.key");
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = ServerConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();

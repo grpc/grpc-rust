@@ -33,6 +33,7 @@
 
 use std::future::Future;
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
@@ -40,13 +41,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::Mutex;
-use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::client::config::ServerConfig;
 use crate::client::retry::Backoff;
 use crate::client::retry::RetryPolicy;
-use crate::error::Error;
 use crate::error::Result;
 use crate::lrs::LrsCodec;
 use crate::lrs::load_store::ClusterSelection;
@@ -124,9 +123,8 @@ where
         backoff: Backoff::new(config.retry_policy),
         reporter,
         shutdown: shutdown_rx,
-        turn: config.turn,
     };
-    config.runtime.spawn(worker.run());
+    config.runtime.spawn(worker.run(config.turn));
     load_store
 }
 
@@ -141,6 +139,22 @@ enum StreamEnd {
     Failed { saw_response: bool },
 }
 
+/// State of the single in-flight send slot in `run_stream`.
+enum SendState<S> {
+    /// No send is in flight; holds the stream sender ready for the next write.
+    Idle(S),
+    /// The initial `LoadStatsRequest` is in flight.
+    Initial,
+    /// A periodic load report is in flight.
+    Report,
+}
+
+impl<S> SendState<S> {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle(_))
+    }
+}
+
 /// The background task reporting loads to one LRS server.
 struct LrsWorker<TB, C, R> {
     server: ServerConfig,
@@ -152,10 +166,6 @@ struct LrsWorker<TB, C, R> {
     reporter: LoadReporter,
     /// Resolves when the last `LoadStoreInner` (and its `WorkerHandle`) drops.
     shutdown: oneshot::Receiver<()>,
-    /// Acquired before opening a transport and held until this worker exits, so
-    /// a server has at most one active transport/stream at a time even while an
-    /// older worker is draining its final report.
-    turn: Arc<Mutex<()>>,
 }
 
 /// What to report, how often, and when the next report is due, from a
@@ -199,17 +209,17 @@ where
     /// Waits for any prior draining worker for the same server to exit, then
     /// connects and runs streams (reconnecting with backoff) until the last
     /// `LoadStore` for its server is dropped.
-    async fn run(mut self) {
+    async fn run(mut self, turn: Arc<Mutex<()>>) {
         // Acquire the per-server turn before opening any transport so a rapid
         // drop/reopen cannot overlap with an older worker draining its final
-        // report. `lock_owned` is cancel-safe, so if this worker is dropped
-        // while waiting it exits immediately without releasing the active
-        // worker's lock. `biased` checks `shutdown` first so a worker dropped
-        // before its first poll never acquires the lock or opens a transport.
+        // report. `lock` is cancel-safe, so if this worker is dropped while
+        // waiting it exits immediately without releasing the active worker's
+        // lock. `biased` checks `shutdown` first so a worker dropped before its
+        // first poll never acquires the lock or opens a transport.
         let _turn = tokio::select! {
             biased;
             _ = &mut self.shutdown => return,
-            guard = self.turn.clone().lock_owned() => guard,
+            guard = turn.lock() => guard,
         };
         loop {
             let opened = tokio::select! {
@@ -221,12 +231,10 @@ where
                 _ = &mut self.shutdown => return,
             };
             let saw_response = match opened {
-                Some((_transport, tx, rx)) => {
-                    match self.run_stream::<TB::Transport>(tx, rx).await {
-                        StreamEnd::Shutdown => return,
-                        StreamEnd::Failed { saw_response } => saw_response,
-                    }
-                }
+                Some((_transport, tx, rx)) => match self.run_stream(tx, rx).await {
+                    StreamEnd::Shutdown => return,
+                    StreamEnd::Failed { saw_response } => saw_response,
+                },
                 None => false,
             };
             if saw_response {
@@ -240,56 +248,71 @@ where
     }
 
     /// Runs a single `StreamLoadStats` stream until it fails or `self.shutdown`
-    /// fires. On shutdown, sends any loads recorded since the previous report
-    /// (if a config was received), half-closes the stream, and waits up to
-    /// [`FINAL_REPORT_TIMEOUT`] for the server to end it before cancelling.
-    async fn run_stream<T: Transport>(
+    /// fires. On shutdown, if a config was received, finishes any in-flight
+    /// report, sends any loads recorded since the previous report, half-closes
+    /// the stream, and waits up to [`FINAL_REPORT_TIMEOUT`] for the server to
+    /// end it before cancelling.
+    async fn run_stream(
         &mut self,
-        stream_tx: T::Sender,
-        stream_rx: T::Receiver,
+        stream_tx: <TB::Transport as Transport>::Sender,
+        stream_rx: <TB::Transport as Transport>::Receiver,
     ) -> StreamEnd {
-        let (writes_tx, writes_rx) = mpsc::unbounded_channel();
         let initial =
             LoadStatsRequest::new(&self.node).with_client_features(&[SEND_ALL_CLUSTERS_FEATURE]);
-        if send_request(&*self.codec, &writes_tx, &initial).is_err() {
+        let Ok(initial_bytes) = self.codec.encode_load_stats_request(&initial) else {
             return StreamEnd::Failed {
                 saw_response: false,
             };
-        }
+        };
 
         // Keep both futures pinned across `select!` iterations so neither
         // `TransportSender::send` nor `TransportReceiver::recv` is cancelled
-        // while still in use.
-        let mut write_loop = pin!(write_all(stream_tx, writes_rx));
+        // while still in use. Only one send is in flight at a time; because
+        // `report_timer` is lazy and the timer arm is only polled while
+        // `send_state` is `SendState::Idle`, the next report runs one interval
+        // after the previous send completes instead of queuing unboundedly.
+        let mut send_state = SendState::Initial;
+        let mut next_send = pin!(send_one(stream_tx, initial_bytes));
         let mut next_recv = pin!(recv_one(stream_rx));
         let mut config: Option<ReportConfig> = None;
-        let mut was_last_report_empty = false;
-        let mut saw_response = false;
+        let mut last_report_was_empty = false;
 
         loop {
             tokio::select! {
-                // `writes_tx` stays alive in this loop, so `write_loop` returns
-                // only when sending fails.
-                _ = &mut write_loop => return StreamEnd::Failed { saw_response },
+                res = &mut next_send, if !send_state.is_idle() => {
+                    let Ok(tx) = res else {
+                        return StreamEnd::Failed {
+                            saw_response: config.is_some(),
+                        };
+                    };
+                    send_state = SendState::Idle(tx);
+                }
                 (rx, msg) = &mut next_recv => {
                     let Ok(Some(bytes)) = msg else {
-                        return StreamEnd::Failed { saw_response };
+                        return StreamEnd::Failed {
+                            saw_response: config.is_some(),
+                        };
                     };
                     // An invalid response ends the stream.
                     let Ok(response) = self.codec.decode_load_stats_response(bytes) else {
-                        return StreamEnd::Failed { saw_response };
+                        return StreamEnd::Failed {
+                            saw_response: config.is_some(),
+                        };
                     };
-                    saw_response = true;
                     config = Some(ReportConfig::new(response, config, &self.runtime));
                     next_recv.set(recv_one(rx));
                 }
-                () = wait_for(config.as_mut().map(|c| &mut c.next_report_timer)) => {
-                    if let Some(config) = &mut config
-                        && self
-                            .send_report(config, &mut was_last_report_empty, &writes_tx)
-                            .is_err()
-                    {
-                        return StreamEnd::Failed { saw_response };
+                () = wait_for(config.as_mut().map(|c| &mut c.next_report_timer)), if send_state.is_idle() => {
+                    if let Some(config) = &mut config {
+                        let Ok(report) = self.take_report(config, &mut last_report_was_empty) else {
+                            return StreamEnd::Failed { saw_response: true };
+                        };
+                        if let Some(bytes) = report
+                            && let SendState::Idle(tx) =
+                                mem::replace(&mut send_state, SendState::Report)
+                        {
+                            next_send.set(send_one(tx, bytes));
+                        }
                     }
                 }
                 _ = &mut self.shutdown => break,
@@ -300,31 +323,43 @@ where
             return StreamEnd::Shutdown;
         };
         let reports = self.reporter.take_reports(&config.clusters);
-        if reports.is_empty() {
-            return StreamEnd::Shutdown;
-        }
-        let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
-        if send_request(&*self.codec, &writes_tx, &request).is_err() {
-            return StreamEnd::Shutdown;
+        let mut final_bytes = if reports.is_empty() {
+            None
+        } else {
+            let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
+            self.codec.encode_load_stats_request(&request).ok()
+        };
+        match send_state {
+            SendState::Idle(tx) => {
+                let Some(bytes) = final_bytes.take() else {
+                    return StreamEnd::Shutdown;
+                };
+                next_send.set(send_one(tx, bytes));
+            }
+            SendState::Initial if final_bytes.is_none() => return StreamEnd::Shutdown,
+            SendState::Initial | SendState::Report => {}
         }
 
-        // Closing the write queue lets `write_all` flush queued requests and
-        // drop `stream_tx` to half-close the stream. Keep reading until the
+        // Finish any in-flight send, write the final report if one is pending,
+        // and drop `stream_tx` to half-close the stream. Keep reading until the
         // server ends it (or the timeout expires): dropping `stream_rx` earlier
-        // may cancel the call and discard the final report.
-        drop(writes_tx);
+        // may cancel the call and discard the report.
         let drain = async {
-            let mut writing = true;
+            let mut sending = true;
             loop {
                 tokio::select! {
-                    queue_closed = &mut write_loop, if writing => {
-                        if !queue_closed {
+                    res = &mut next_send, if sending => {
+                        let Ok(tx) = res else {
                             return;
+                        };
+                        if let Some(bytes) = final_bytes.take() {
+                            next_send.set(send_one(tx, bytes));
+                        } else {
+                            // Drop `tx` to half-close the stream; stop polling
+                            // `next_send` now that it has completed.
+                            drop(tx);
+                            sending = false;
                         }
-                        // All queued requests are written and `write_all` has
-                        // dropped `stream_tx` to half-close the stream; stop
-                        // polling `write_loop` now that it has completed.
-                        writing = false;
                     }
                     (rx, msg) = &mut next_recv => {
                         if !matches!(msg, Ok(Some(_))) {
@@ -342,24 +377,25 @@ where
         StreamEnd::Shutdown
     }
 
-    /// Sends a load report, unless both this one and the previous one are
-    /// empty, and schedules the next one.
-    fn send_report(
+    /// Snapshots and encodes a load report, unless both this one and the
+    /// previous one are empty, and schedules the next one.
+    fn take_report(
         &mut self,
         config: &mut ReportConfig,
         last_report_was_empty: &mut bool,
-        writes_tx: &mpsc::UnboundedSender<Bytes>,
-    ) -> Result<()> {
+    ) -> Result<Option<Bytes>> {
         let reports = self.reporter.take_reports(&config.clusters);
         let is_empty = reports.is_empty();
         let skip = is_empty && *last_report_was_empty;
         *last_report_was_empty = is_empty;
-        if !skip {
+        let bytes = if skip {
+            None
+        } else {
             let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
-            send_request(&*self.codec, writes_tx, &request)?;
-        }
+            Some(self.codec.encode_load_stats_request(&request)?)
+        };
         config.next_report_timer = report_timer(&self.runtime, config.interval);
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -376,29 +412,11 @@ fn report_timer<R: Runtime>(runtime: &R, interval: Duration) -> ReportTimer {
     Box::pin(async move { runtime.sleep(interval).await })
 }
 
-/// Encodes `request` and queues it on the stream.
-fn send_request<C: LrsCodec>(
-    codec: &C,
-    writes: &mpsc::UnboundedSender<Bytes>,
-    request: &LoadStatsRequest<'_>,
-) -> Result<()> {
-    let bytes = codec.encode_load_stats_request(request)?;
-    writes.send(bytes).map_err(|_| Error::StreamClosed)
-}
-
-/// Writes queued requests until `writes_rx` closes (returning `true` and
-/// dropping `stream_tx` to half-close the stream) or sending fails (returning
-/// `false`).
-async fn write_all<S: TransportSender>(
-    mut stream_tx: S,
-    mut writes_rx: mpsc::UnboundedReceiver<Bytes>,
-) -> bool {
-    while let Some(bytes) = writes_rx.recv().await {
-        if stream_tx.send(bytes).await.is_err() {
-            return false;
-        }
-    }
-    true
+/// Sends one item on `tx`, returning `tx` so a pinned send future can be
+/// replaced in place without cancelling an in-flight call.
+async fn send_one<S: TransportSender>(mut tx: S, bytes: Bytes) -> Result<S> {
+    tx.send(bytes).await?;
+    Ok(tx)
 }
 
 /// Receives one item from `rx`, returning `rx` so a pinned receive future can
@@ -426,18 +444,25 @@ mod tests {
     use envoy_types::pb::envoy::service::load_stats::v3 as load_stats;
     use envoy_types::pb::google::protobuf::Duration as ProtoDuration;
     use prost::Message;
+    use tokio::sync::Semaphore;
+    use tokio::sync::mpsc;
     use tokio::time::Instant;
     use tokio::time::sleep;
     use tokio::time::timeout;
 
     use super::*;
     use crate::codec::prost::ProstCodec;
+    use crate::error::Error;
     use crate::lrs::BackendMetricPropagation;
     use crate::lrs::CallOutcome;
     use crate::lrs::LrsClient;
     use crate::message::Locality;
     use crate::runtime::tokio::TokioRuntime;
+    use crate::transport::mock::MockReceiver;
+    use crate::transport::mock::MockSender;
     use crate::transport::mock::MockServer;
+    use crate::transport::mock::MockTransport;
+    use crate::transport::mock::MockTransportBuilder;
     use crate::transport::mock::mock_transport;
 
     const SERVER: &str = "lrs.example.com";
@@ -450,6 +475,29 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let (transport_builder, servers) = mock_transport();
+            Self::with_transport(transport_builder, servers)
+        }
+
+        fn gated() -> (Self, Arc<Semaphore>, mpsc::UnboundedReceiver<()>) {
+            let (inner, servers) = mock_transport();
+            let permits = Arc::new(Semaphore::new(1));
+            let (send_started_tx, send_started_rx) = mpsc::unbounded_channel();
+            let builder = GatedTransportBuilder {
+                inner,
+                permits: permits.clone(),
+                send_started: send_started_tx,
+            };
+            (
+                Self::with_transport(builder, servers),
+                permits,
+                send_started_rx,
+            )
+        }
+
+        fn with_transport(
+            transport_builder: impl TransportBuilder,
+            servers: mpsc::UnboundedReceiver<MockServer>,
+        ) -> Self {
             let node = Node::new("test", "1.0").with_id("node-1");
             let retry_policy = RetryPolicy::default()
                 .with_jitter(0.0)
@@ -1010,5 +1058,156 @@ mod tests {
         let request = harness.next_request(&mut server3).await;
         assert_eq!(cluster_names(&request), ["b"]);
         assert_eq!(issued_calls(&request), 1);
+    }
+
+    struct GatedTransportBuilder {
+        inner: MockTransportBuilder,
+        permits: Arc<Semaphore>,
+        send_started: mpsc::UnboundedSender<()>,
+    }
+
+    struct GatedTransport {
+        inner: MockTransport,
+        permits: Arc<Semaphore>,
+        send_started: mpsc::UnboundedSender<()>,
+    }
+
+    struct GatedSender {
+        inner: MockSender,
+        permits: Arc<Semaphore>,
+        send_started: mpsc::UnboundedSender<()>,
+    }
+
+    impl TransportBuilder for GatedTransportBuilder {
+        type Transport = GatedTransport;
+
+        async fn build(&self, server: &ServerConfig) -> Result<Self::Transport> {
+            Ok(GatedTransport {
+                inner: self.inner.build(server).await?,
+                permits: self.permits.clone(),
+                send_started: self.send_started.clone(),
+            })
+        }
+    }
+
+    impl Transport for GatedTransport {
+        type Sender = GatedSender;
+        type Receiver = MockReceiver;
+
+        async fn new_stream(&self, method: &'static str) -> Result<(Self::Sender, Self::Receiver)> {
+            let (tx, rx) = self.inner.new_stream(method).await?;
+            Ok((
+                GatedSender {
+                    inner: tx,
+                    permits: self.permits.clone(),
+                    send_started: self.send_started.clone(),
+                },
+                rx,
+            ))
+        }
+    }
+
+    impl TransportSender for GatedSender {
+        async fn send(&mut self, request: Bytes) -> Result<()> {
+            let _ = self.send_started.send(());
+            self.permits.acquire().await.unwrap().forget();
+            self.inner.send(request).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flushes_in_flight_report_on_shutdown() {
+        let (mut harness, permits, mut send_started) = Harness::gated();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        send_started.recv().await.unwrap();
+
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        record_call(&store, "a");
+        // Wait until the periodic report is blocked inside `send`.
+        send_started.recv().await.unwrap();
+
+        // Drop the store with no new load and let the worker observe shutdown
+        // while `send` is still blocked; the in-flight report is still flushed
+        // and the stream is half-closed rather than cancelled.
+        drop(store);
+        tokio::task::yield_now().await;
+        permits.add_permits(1);
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&request), ["a"]);
+        assert_eq!(issued_calls(&request), 1);
+        assert!(server.requests.recv().await.is_none());
+        assert!(!server.responses.is_closed());
+
+        server.responses.send(Ok(None)).unwrap();
+        server.responses.closed().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flushes_in_flight_and_final_report_on_shutdown() {
+        let (mut harness, permits, mut send_started) = Harness::gated();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        send_started.recv().await.unwrap();
+
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        record_call(&store, "a");
+        send_started.recv().await.unwrap();
+
+        // Record new load while the periodic report is blocked, then shut down
+        // and let the worker enter drain before releasing the sends.
+        record_call(&store, "b");
+        drop(store);
+        tokio::task::yield_now().await;
+        permits.add_permits(2);
+
+        let first = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&first), ["a"]);
+        assert_eq!(issued_calls(&first), 1);
+        let second = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&second), ["b"]);
+        assert_eq!(issued_calls(&second), 1);
+        assert!(server.requests.recv().await.is_none());
+
+        server.responses.send(Ok(None)).unwrap();
+        server.responses.closed().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_queue_reports_while_send_is_blocked() {
+        let (mut harness, permits, mut send_started) = Harness::gated();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        send_started.recv().await.unwrap();
+
+        let start = Instant::now();
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        record_call(&store, "a");
+        send_started.recv().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+        // Multiple reporting intervals pass while the first report is blocked.
+        for _ in 0..3 {
+            sleep(Duration::from_secs(1)).await;
+            record_call(&store, "b");
+        }
+        sleep(Duration::from_secs(2)).await;
+        assert!(send_started.try_recv().is_err());
+
+        // Completing the first send at t=6s starts the 1s timer for the next
+        // report, which fires at t=7s with all three calls combined.
+        permits.add_permits(1);
+        let first = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&first), ["a"]);
+        assert_eq!(issued_calls(&first), 1);
+
+        send_started.recv().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(7));
+        permits.add_permits(2);
+        let second = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&second), ["b"]);
+        assert_eq!(issued_calls(&second), 3);
+        expect_no_request(&mut server, Duration::from_millis(500)).await;
+        assert!(send_started.try_recv().is_err());
     }
 }

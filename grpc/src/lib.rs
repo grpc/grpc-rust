@@ -137,6 +137,13 @@ pub mod __internal {
                 pub use crate::client::name_resolution::config_selector::*;
             }
         }
+        pub mod load_balancing {
+            /// Subchannel producers: data published by a subchannel to the
+            /// LB policies that watch it.
+            pub mod producer {
+                pub use crate::client::load_balancing::producer::*;
+            }
+        }
     }
 }
 

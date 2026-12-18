@@ -249,6 +249,16 @@ impl PartialEq for WeakSubchannel {
 
 impl Eq for WeakSubchannel {}
 
+/// A subchannel that wraps another, forwarding every method to it by default.
+///
+/// Parent LB policies use this to give their children subchannels with their
+/// own identity, attributes or behavior.
+///
+/// An implementation's `Drop` must not drop a
+/// [`WatchHandle`](crate::client::load_balancing::producer::WatchHandle) or
+/// otherwise call into the wrapped subchannel synchronously, since the last
+/// reference to a wrapper can be released while the subchannel holds a lock.
+/// Defer such work through the policy's work scheduler.
 pub trait ForwardingSubchannel: DynHash + DynPartialEq + Any + Send + Sync {
     fn delegate(&self) -> &Arc<dyn Subchannel>;
 

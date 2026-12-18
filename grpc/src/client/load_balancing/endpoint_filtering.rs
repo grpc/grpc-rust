@@ -141,16 +141,11 @@ pub fn group_by_path(endpoints: Vec<Endpoint>) -> HashMap<String, Vec<Endpoint>>
 mod test {
     use super::*;
     use crate::attributes::Attributes;
-    use crate::byte_str::ByteStr;
-    use crate::core::Address;
+    use crate::client::load_balancing::test_utils::test_address;
 
     fn test_endpoint(addr: &str) -> Endpoint {
         Endpoint {
-            addresses: vec![Address {
-                network_type: "tcp",
-                address: ByteStr::from(addr.to_string()),
-                attributes: Attributes::new(),
-            }],
+            addresses: vec![test_address(addr)],
             attributes: Attributes::new(),
         }
     }

@@ -26,7 +26,6 @@
 //! talking to a TLS-enabled tonic server.
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -34,7 +33,6 @@ use std::sync::Once;
 
 use bytes::Buf;
 use bytes::Bytes;
-use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use grpc::StatusError;
 use grpc::async_trait;
 use grpc::client::CallOptions;
@@ -49,6 +47,7 @@ use grpc::client::SendStream as _;
 use grpc::client::Trailers;
 use grpc::core::RecvMessage;
 use grpc::core::SendMessage;
+use grpc::core::TcpAddress;
 use grpc::credentials::CompositeChannelCredentials;
 use grpc::credentials::SecurityLevel;
 use grpc::credentials::call::CallCredentials;
@@ -172,19 +171,17 @@ async fn grpc_invoke_tonic_unary_tls() {
     assert_eq!(resp.message, "hello interop tls");
 
     let connection_info = headers.connection_info();
-    assert_eq!(
-        connection_info.local_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    let local_addr: SocketAddr = connection_info.local_address().address.parse().unwrap();
+    let local_addr = connection_info
+        .local_address()
+        .downcast_ref::<TcpAddress>()
+        .expect("expected TcpAddress")
+        .socket_addr();
     assert_eq!(local_addr.ip(), addr.ip());
     assert_eq!(
-        connection_info.remote_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    assert_eq!(
-        connection_info.remote_address().address.to_string(),
-        addr.to_string()
+        connection_info
+            .remote_address()
+            .downcast_ref::<TcpAddress>(),
+        Some(&TcpAddress::new(addr))
     );
     assert_eq!(connection_info.security_info().security_protocol(), "tls");
     assert_eq!(

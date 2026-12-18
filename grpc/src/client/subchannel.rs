@@ -52,14 +52,11 @@ use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::load_balancing::subchannel::private::Sealed;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::stream_util::FailingRecvStream;
 use crate::client::transport::ArcTransport;
-use crate::client::transport::ProxyOptions;
 use crate::client::transport::SecurityOpts;
-use crate::client::transport::Transport as _;
 use crate::client::transport::TransportOptions;
-use crate::client::transport::http_connect::HttpConnectHandshaker;
-use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::credentials::call::CallCredentials;
 use crate::credentials::call::CallDetails;
@@ -259,13 +256,13 @@ impl Invoke for InternalSubchannel {
 }
 
 pub(crate) struct InternalSubchannel {
-    address: Address,
+    address: EndpointAddress,
     data: Arc<Mutex<InternalSubchannelData>>,
     on_drop: Arc<Notify>,
 }
 
 struct InternalSubchannelData {
-    address: Address,
+    address: EndpointAddress,
     state: InternalSubchannelState,
     work_scheduler: Arc<dyn WorkScheduler>,
     on_drop: Arc<Notify>,
@@ -297,7 +294,7 @@ impl InternalSubchannelData {
 impl Sealed for InternalSubchannel {}
 
 impl Subchannel for InternalSubchannel {
-    fn address(&self) -> Address {
+    fn address(&self) -> EndpointAddress {
         self.address.clone()
     }
 
@@ -343,7 +340,7 @@ impl InternalSubchannel {
     }
 
     pub(super) fn new_arc(
-        address: Address,
+        address: EndpointAddress,
         transport: ArcTransport,
         backoff: Arc<dyn Backoff>,
         runtime: GrpcRuntime,
@@ -351,12 +348,6 @@ impl InternalSubchannel {
         work_scheduler: Arc<dyn WorkScheduler>,
     ) -> Arc<dyn Subchannel> {
         let on_drop = Arc::new(Notify::new());
-        if let Some(proxy_opts) = ProxyOptions::from_addr(&address) {
-            security_opts.credentials = Arc::new(HttpConnectHandshaker::new(
-                security_opts.credentials,
-                proxy_opts,
-            ));
-        }
         // Make the address's attributes available to the credentials during
         // the handshake, e.g. so they can decide how to secure the connection
         // based on data attached by the resolver or LB policies.
@@ -382,7 +373,7 @@ impl InternalSubchannel {
         this
     }
 
-    pub(super) fn address(&self) -> Address {
+    pub(super) fn address(&self) -> EndpointAddress {
         self.address.clone()
     }
 }
@@ -418,7 +409,7 @@ fn begin_connecting_if_idle(data: Arc<Mutex<InternalSubchannelData>>) {
             }
             _ = on_drop.notified() => {
             }
-            result = transport_builder.connect(&address, runtime, &security_opts, &transport_opts) => {
+            result = transport_builder.connect(&address.address, runtime, &security_opts, &transport_opts) => {
                     match result {
                         Ok((service, connection_info, disconnection_listener)) => {
                             move_to_ready(data, Arc::new(ReadyState{

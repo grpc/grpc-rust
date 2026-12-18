@@ -45,7 +45,7 @@ use crate::attributes::Attributes;
 use crate::attributes::RawAttributes;
 use crate::client::service_config::ParseResult;
 use crate::client::service_config::ServiceConfig;
-use crate::core::Address;
+use crate::core::ArcAddress;
 use crate::rt::GrpcRuntime;
 
 pub(crate) mod backoff;
@@ -390,7 +390,7 @@ impl ResolverUpdate {
 #[non_exhaustive]
 pub struct Endpoint {
     /// Addresses contains a list of addresses used to access this endpoint.
-    pub addresses: Vec<Address>,
+    pub addresses: Vec<EndpointAddress>,
 
     /// Attributes contains arbitrary data about this endpoint intended for
     /// consumption by the LB policy.
@@ -403,13 +403,42 @@ impl Hash for Endpoint {
     }
 }
 
-/// Indicates the address is an IPv4 or IPv6 address that should be connected to
-/// via TCP/IP.
-pub static TCP_IP_NETWORK_TYPE: &str = "tcp";
+/// An EndpointAddress is an identifier that indicates how to connect to a server.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointAddress {
+    /// The address itself is passed to the transport in order to create a
+    /// connection to it.
+    pub address: ArcAddress,
 
-/// Indicates the address is a local filesystem path or abstract name that
-/// should be connected to via a UNIX domain socket.
-pub static UNIX_NETWORK_TYPE: &str = "unix";
+    /// Attributes contains arbitrary data about this address intended for
+    /// consumption by the subchannel.
+    pub attributes: Attributes,
+}
+
+impl EndpointAddress {
+    /// Creates an `EndpointAddress` for `address` with no attributes.
+    pub fn new(address: impl Into<ArcAddress>) -> Self {
+        Self {
+            address: address.into(),
+            attributes: Attributes::new(),
+        }
+    }
+}
+
+// Attributes are intentionally excluded from the hash: addresses that differ
+// only in their attributes hash identically but compare unequal.
+impl Hash for EndpointAddress {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+    }
+}
+
+impl Display for EndpointAddress {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.address, f)
+    }
+}
 
 // A resolver that returns the same result every time its work method is called.
 // It can be used to return an error to the channel when a resolver fails to
@@ -439,7 +468,7 @@ impl NopResolver {
         })
     }
 
-    fn new_with_addr(addr: Address, options: ResolverOptions) -> Box<dyn Resolver> {
+    fn new_with_addr(addr: EndpointAddress, options: ResolverOptions) -> Box<dyn Resolver> {
         options.work_scheduler.schedule_work();
         Box::new(NopResolver {
             update: Some(ResolverUpdate {
@@ -457,11 +486,11 @@ impl NopResolver {
 mod test {
     use std::collections::HashMap;
     use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hash;
     use std::hash::Hasher;
 
     use super::*;
-    use crate::byte_str::ByteStr;
+    use crate::core::TcpAddress;
+    use crate::core::UnixAddress;
 
     #[test]
     pub fn parse_target() {
@@ -546,7 +575,7 @@ mod test {
         );
     }
 
-    // This test ensures that the Address struct correctly maintains its
+    // This test ensures that the EndpointAddress struct correctly maintains its
     // asymmetric PartialEq and Hash contracts.
     // Specifically, two addresses with the same physical coordinates but
     // different metadata attributes must hash to the same HashMap bucket
@@ -555,20 +584,18 @@ mod test {
     // as distinct endpoints without corrupting the map.
     #[test]
     fn test_address_hashmap_asymmetric_collision() {
-        let addr_base = "127.0.0.1:8080";
+        let addr_base: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
 
-        // Address A: without metadata attributes
-        let addr_a = Address {
-            network_type: "tcp",
-            address: ByteStr::from(addr_base.to_string()),
+        // EndpointAddress A: without metadata attributes
+        let addr_a = EndpointAddress {
+            address: ArcAddress::new(TcpAddress::new(addr_base)),
             attributes: Attributes::new(),
         };
 
-        // Address B: with metadata attributes
+        // EndpointAddress B: with metadata attributes
         let attrs = Attributes::new().add("metadata_payload".to_string());
-        let addr_b = Address {
-            network_type: "tcp",
-            address: ByteStr::from(addr_base.to_string()),
+        let addr_b = EndpointAddress {
+            address: ArcAddress::new(TcpAddress::new(addr_base)),
             attributes: attrs,
         };
 
@@ -580,15 +607,14 @@ mod test {
         assert_eq!(
             hasher_a.finish(),
             hasher_b.finish(),
-            "Identical Address hashes must route to the same HashMap memory bucket!"
+            "Identical EndpointAddress hashes must route to the same HashMap memory bucket!"
         );
 
         let hash_a = hasher_a.finish();
 
-        // Verify that changing network_type changes the hash
-        let addr_diff_net = Address {
-            network_type: "uds",
-            address: ByteStr::from(addr_base.to_string()),
+        // Verify that changing the address type changes the hash
+        let addr_diff_net = EndpointAddress {
+            address: ArcAddress::new(UnixAddress::from_pathname("127.0.0.1:8080").unwrap()),
             attributes: Attributes::new(),
         };
         let mut hasher_diff_net = DefaultHasher::new();
@@ -596,13 +622,12 @@ mod test {
         assert_ne!(
             hash_a,
             hasher_diff_net.finish(),
-            "Changing network_type must change the hash!"
+            "Changing the address type must change the hash!"
         );
 
         // Verify that changing address changes the hash
-        let addr_diff_addr = Address {
-            network_type: "tcp",
-            address: ByteStr::from("127.0.0.1:8081".to_string()),
+        let addr_diff_addr = EndpointAddress {
+            address: ArcAddress::new(TcpAddress::new("127.0.0.1:8081".parse().unwrap())),
             attributes: Attributes::new(),
         };
         let mut hasher_diff_addr = DefaultHasher::new();

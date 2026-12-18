@@ -66,7 +66,6 @@ pub mod metadata;
 pub mod rt;
 pub mod server;
 
-mod byte_str;
 mod inmemory;
 mod macros;
 mod send_future;

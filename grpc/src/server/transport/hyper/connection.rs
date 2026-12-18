@@ -35,8 +35,6 @@ use hyper::server::conn::http2::Builder as Http2Builder;
 use hyper::server::conn::http2::Connection as Http2Connection;
 use rand::RngExt;
 
-use crate::attributes::Attributes;
-use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::credentials::ServerCredentials;
 use crate::credentials::server::HandshakeOutput;
@@ -241,19 +239,11 @@ impl HyperServingConnection {
         runtime: &GrpcRuntime,
     ) -> HyperH2Connection {
         let endpoint = handshake.endpoint;
-        let network_type = endpoint.get_network_type();
-        let local_address = Address {
-            network_type,
-            address: endpoint.get_local_address().to_string().into(),
-            attributes: Attributes::new(),
-        };
-        let remote_address = Address {
-            network_type,
-            address: endpoint.get_peer_address().to_string().into(),
-            attributes: Attributes::new(),
-        };
-        let connection_info =
-            ConnectionInfo::new(local_address, remote_address, handshake.security);
+        let connection_info = ConnectionInfo::new(
+            endpoint.local_address().clone(),
+            endpoint.peer_address().clone(),
+            handshake.security,
+        );
 
         let service = HyperGrpcService::new(
             handler,

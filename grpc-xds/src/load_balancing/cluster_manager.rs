@@ -223,10 +223,10 @@ mod tests {
     use grpc::__unstable::client::load_balancing::subchannel::Subchannel;
     use grpc::__unstable::client::load_balancing::subchannel::SubchannelState;
     use grpc::__unstable::client::name_resolution::Endpoint;
+    use grpc::__unstable::client::name_resolution::EndpointAddress;
     use grpc::client::CallOptions;
     use grpc::client::ConnectivityState;
     use grpc::client::RequestHeaders;
-    use grpc::core::Address;
     use grpc::rt::test_runtime;
 
     use super::*;
@@ -563,7 +563,7 @@ mod tests {
     impl ChannelController for MockChannelController {
         fn new_subchannel(
             &mut self,
-            _address: &Address,
+            _address: &EndpointAddress,
             _work_scheduler: Arc<dyn WorkScheduler>,
         ) -> (Arc<dyn Subchannel>, SubchannelState) {
             unimplemented!()

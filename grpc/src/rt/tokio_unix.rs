@@ -28,14 +28,12 @@ use std::path::PathBuf;
 
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
-use tokio::net::unix::SocketAddr;
 
-use crate::client::name_resolution::UNIX_NETWORK_TYPE;
+use crate::core::ArcAddress;
+use crate::core::UnixAddress;
 use crate::rt::EndpointListener;
 use crate::rt::GrpcEndpoint;
 use crate::rt::StreamEndpoint;
-use crate::server::ListenerAddress;
-use crate::server::UnixListenerAddress;
 
 pub(super) async fn connect(path: PathBuf) -> Result<Box<dyn GrpcEndpoint>, String> {
     let stream = UnixStream::connect(&path)
@@ -43,37 +41,16 @@ pub(super) async fn connect(path: PathBuf) -> Result<Box<dyn GrpcEndpoint>, Stri
         .map_err(|err| err.to_string())?;
     let peer_addr = stream.peer_addr().map_err(|e| e.to_string())?;
     let local_addr = stream.local_addr().map_err(|e| e.to_string())?;
-    Ok(endpoint(stream, &local_addr, &peer_addr))
-}
-
-fn endpoint(
-    stream: UnixStream,
-    local_addr: &SocketAddr,
-    peer_addr: &SocketAddr,
-) -> Box<dyn GrpcEndpoint> {
-    Box::new(StreamEndpoint::new(
+    Ok(Box::new(StreamEndpoint::new(
         stream,
-        address_string(local_addr).into_boxed_str(),
-        address_string(peer_addr).into_boxed_str(),
-        UNIX_NETWORK_TYPE,
-    ))
-}
-
-/// Formats a Unix socket address the same way as `grpc-tokio`.
-pub(super) fn address_string(addr: &SocketAddr) -> String {
-    if let Some(path) = addr.as_pathname() {
-        return path.to_string_lossy().into_owned();
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Some(name) = addr.as_abstract_name() {
-        return format!("\0{}", String::from_utf8_lossy(name));
-    }
-    String::new()
+        ArcAddress::new(UnixAddress::from_socket_addr(&local_addr.into())),
+        ArcAddress::new(UnixAddress::from_socket_addr(&peer_addr.into())),
+    )))
 }
 
 pub(super) struct TokioUnixListener {
     pub(super) listener: UnixListener,
-    pub(super) local_addr: UnixListenerAddress,
+    pub(super) local_addr: ArcAddress,
 }
 
 #[crate::async_trait]
@@ -83,13 +60,12 @@ impl EndpointListener for TokioUnixListener {
         // An accepted Unix socket's local address is always the listener's.
         Ok(Box::new(StreamEndpoint::new(
             stream,
-            self.local_addr.path().into(),
-            address_string(&peer_addr).into_boxed_str(),
-            UNIX_NETWORK_TYPE,
+            self.local_addr.clone(),
+            ArcAddress::new(UnixAddress::from_socket_addr(&peer_addr.into())),
         )))
     }
 
-    fn local_addr(&self) -> &dyn ListenerAddress {
+    fn local_address(&self) -> &ArcAddress {
         &self.local_addr
     }
 }

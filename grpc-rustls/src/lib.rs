@@ -152,16 +152,15 @@ static TLS_PROTO_INFO: ProtocolInfo = protocol_info_new("tls");
 type TlsEndpoint<T> = StreamEndpoint<TlsStream<EndpointIoStream<T>>>;
 
 /// Adapts an established TLS stream into a [`GrpcEndpoint`], inheriting the
-/// addresses and network type of the underlying transport.
+/// addresses of the underlying transport.
 fn tls_endpoint<T: GrpcEndpoint>(
     stream: impl Into<TlsStream<EndpointIoStream<T>>>,
 ) -> TlsEndpoint<T> {
     let stream = stream.into();
     let transport = stream.get_ref().0.get_ref();
-    let local_addr: Box<str> = transport.get_local_address().into();
-    let peer_addr: Box<str> = transport.get_peer_address().into();
-    let network_type = transport.get_network_type();
-    StreamEndpoint::new(stream, local_addr, peer_addr, network_type)
+    let local_addr = transport.local_address().clone();
+    let peer_addr = transport.peer_address().clone();
+    StreamEndpoint::new(stream, local_addr, peer_addr)
 }
 
 fn sanitize_crypto_provider(mut crypto_provider: CryptoProvider) -> Result<CryptoProvider, String> {

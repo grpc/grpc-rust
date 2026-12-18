@@ -54,6 +54,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::Http2Listener;
+use crate::core::Address;
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -78,7 +80,6 @@ use crate::rt::test_runtime;
 use crate::server::CallOptions;
 use crate::server::Handle;
 use crate::server::Listener;
-use crate::server::ListenerAddress;
 use crate::server::RecvStream;
 use crate::server::RequestHeaders;
 use crate::server::ResponseHeaders;
@@ -177,31 +178,40 @@ pub fn valid_grpc_request() -> Request<Empty<Bytes>> {
 /// Creates a connected `(server, client)` endpoint pair over an in-memory stream.
 pub fn endpoint_pair() -> (BoxEndpoint, BoxEndpoint) {
     let (server, client) = duplex(64 * 1024);
+    let server_addr = ArcAddress::new(TestEndpointAddress("server"));
+    let client_addr = ArcAddress::new(TestEndpointAddress("client"));
     (
         Box::new(StreamEndpoint::new(
             server,
-            "server".into(),
-            "client".into(),
-            "test",
+            server_addr.clone(),
+            client_addr.clone(),
         )),
-        Box::new(StreamEndpoint::new(
-            client,
-            "client".into(),
-            "server".into(),
-            "test",
-        )),
+        Box::new(StreamEndpoint::new(client, client_addr, server_addr)),
     )
 }
 
-/// Local address of an [`EndpointsListener`], which has no socket.
-#[derive(Debug)]
-struct InMemoryAddress;
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TestEndpointAddress(&'static str);
 
-impl ListenerAddress for InMemoryAddress {
-    fn network(&self) -> &str {
-        "inmemory"
+impl std::fmt::Display for TestEndpointAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
 }
+
+impl Address for TestEndpointAddress {}
+
+/// Local address of an [`EndpointsListener`], which has no socket.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct InMemoryAddress;
+
+impl std::fmt::Display for InMemoryAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inmemory")
+    }
+}
+
+impl Address for InMemoryAddress {}
 
 /// An [`EndpointListener`] that yields the endpoints sent on its channel. Once
 /// the sender is dropped, `accept` waits forever, like a real listener with no
@@ -217,8 +227,10 @@ impl EndpointListener for EndpointsListener {
         }
     }
 
-    fn local_addr(&self) -> &dyn ListenerAddress {
-        &InMemoryAddress
+    fn local_address(&self) -> &ArcAddress {
+        static ADDR: std::sync::LazyLock<ArcAddress> =
+            std::sync::LazyLock::new(|| ArcAddress::new(InMemoryAddress));
+        &ADDR
     }
 }
 
@@ -1658,6 +1670,8 @@ impl Handle for CaptureConnectionInfoHandle {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_listener_reports_unix_connection_info_to_handler() {
+    use crate::core::UnixAddress;
+
     let rt = test_runtime();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hyper.sock");
@@ -1695,10 +1709,17 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
     let info = info_rx.await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(info.local_address().network_type, "unix");
-    assert_eq!(info.remote_address().network_type, "unix");
-    assert_eq!(&*info.local_address().address, path.to_str().unwrap());
-    assert_eq!(&*info.remote_address().address, "");
+    assert_eq!(
+        info.local_address()
+            .downcast_ref::<UnixAddress>()
+            .and_then(|a| a.as_pathname()),
+        Some(path.as_path())
+    );
+    assert!(
+        info.remote_address()
+            .downcast_ref::<UnixAddress>()
+            .is_some_and(|a| a.is_unnamed())
+    );
 
     drop(resp);
     drop(send_req);

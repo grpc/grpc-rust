@@ -25,21 +25,39 @@
 //! grpc-rls implements the Route Lookup Service (RLS) load balancing policy
 //! for Rust gRPC.
 
-#[allow(
-    dead_code,
-    reason = "no caller until RLS control channel is implemented."
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until RLS control channel is implemented."
+    )
 )]
 mod adaptive;
 
-#[allow(
-    dead_code,
-    reason = "no caller until the RLS LB policy is implemented."
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the RLS LB policy is implemented."
+    )
+)]
+mod cache;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the RLS LB policy is implemented."
+    )
 )]
 mod config;
 
-#[allow(
-    dead_code,
-    reason = "no caller until the RLS LB policy picker is implemented."
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the RLS LB policy picker is implemented."
+    )
 )]
 mod keys;
 

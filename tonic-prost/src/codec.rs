@@ -125,8 +125,8 @@ impl<T: Message> Encoder for ProstEncoder<T> {
     type Error = Status;
 
     fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-        item.encode(buf)
-            .expect("Message only errors if not enough space");
+        buf.reserve(item.encoded_len());
+        item.encode_raw(buf);
 
         Ok(())
     }

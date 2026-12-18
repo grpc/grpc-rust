@@ -38,6 +38,9 @@ pin-project-lite = { workspace = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 bytes = { workspace = true, default-features = true }
 futures-executor = { workspace = true, default-features = true }

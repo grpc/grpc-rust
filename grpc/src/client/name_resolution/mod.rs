@@ -48,7 +48,7 @@ use crate::client::service_config::ServiceConfig;
 use crate::core::Address;
 use crate::rt::GrpcRuntime;
 
-mod backoff;
+pub(crate) mod backoff;
 pub(crate) mod config_selector;
 pub mod registry;
 
@@ -225,6 +225,21 @@ pub struct ResolverOptions {
     /// A hook into the channel's work scheduler that allows the Resolver to
     /// request the ability to perform operations on the ChannelController.
     pub work_scheduler: Arc<dyn WorkScheduler>,
+}
+
+impl ResolverOptions {
+    /// Creates a new `ResolverOptions`.
+    pub fn new(
+        authority: impl Into<String>,
+        runtime: GrpcRuntime,
+        work_scheduler: Arc<dyn WorkScheduler>,
+    ) -> Self {
+        Self {
+            authority: authority.into(),
+            runtime,
+            work_scheduler,
+        }
+    }
 }
 
 /// Used to asynchronously request a call into the Resolver's work method.
@@ -720,5 +735,17 @@ mod test {
             sharded.attributes.get::<String>(),
             Some(&"hello".to_string())
         );
+    }
+
+    #[test]
+    fn test_resolver_options_new() {
+        let (work_scheduler, _work_rx) = test_utils::TestWorkScheduler::new_pair();
+        let opts = ResolverOptions::new(
+            "example.com:443",
+            crate::rt::test_runtime(),
+            work_scheduler.clone(),
+        );
+        assert_eq!(opts.authority, "example.com:443");
+        assert!(Arc::ptr_eq(&opts.work_scheduler, &work_scheduler));
     }
 }

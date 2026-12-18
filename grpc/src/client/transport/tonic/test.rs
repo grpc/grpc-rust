@@ -58,7 +58,10 @@ use crate::client::SendOptions;
 use crate::client::SendStream as _;
 use crate::client::Trailers;
 use crate::client::boxed::BoxInvoker;
+use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
+use crate::client::name_resolution::test_utils::FakeResolverBuilder;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport as _;
 use crate::client::transport::TransportOptions;
@@ -803,6 +806,115 @@ async fn connect_timeout_exceeded() {
     assert!(trailers.status().is_err());
     let status = trailers.status().as_ref().unwrap_err();
     assert_eq!(status.code(), StatusCodeError::Unavailable);
+
+    server.stop().await;
+}
+
+// An attribute the resolver attaches to the address it produces.
+#[derive(Debug, PartialEq, Eq)]
+struct TestAddressAttribute(u32);
+
+// Credentials that report the `TestAddressAttribute` found in the handshake
+// info, and fail the handshake unless it has the expected value.  Otherwise,
+// they behave like local credentials.
+#[derive(Debug)]
+struct AddressAttributeCheckingCredentials {
+    expected: u32,
+    seen_tx: mpsc::UnboundedSender<Option<u32>>,
+    local: LocalChannelCredentials,
+}
+
+#[async_trait]
+impl ChannelCredentials for AddressAttributeCheckingCredentials {
+    async fn connect(
+        &self,
+        authority: &Authority,
+        source: BoxEndpoint,
+        info: &ClientHandshakeInfo,
+        runtime: &GrpcRuntime,
+        token: private::UnstableToken,
+    ) -> Result<HandshakeOutput, String> {
+        let seen = info.attributes().get::<TestAddressAttribute>().map(|a| a.0);
+        let _ = self.seen_tx.send(seen);
+        if seen != Some(self.expected) {
+            return Err(format!(
+                "got address attribute {seen:?}; want {:?}",
+                Some(self.expected)
+            ));
+        }
+        self.local
+            .connect(authority, source, info, runtime, token)
+            .await
+    }
+
+    fn info(&self) -> &ProtocolInfo {
+        self.local.info()
+    }
+
+    fn get_call_credentials(&self, _: private::UnstableToken) -> Option<&Arc<dyn CallCredentials>> {
+        None
+    }
+}
+
+// Attributes attached to an address by the resolver are passed to the channel
+// credentials in the handshake info.
+#[tokio::test]
+async fn address_attributes_passed_to_credentials() {
+    let server = StubServer::new().start().await;
+    let addr = server.addr();
+
+    let (scheme, mut resolver_rx) = FakeResolverBuilder::register();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let creds = Arc::new(AddressAttributeCheckingCredentials {
+        expected: 42,
+        seen_tx,
+        local: LocalChannelCredentials::new(),
+    });
+    let channel = Channel::builder(format!("{scheme}:///test"), creds, test_runtime()).build();
+
+    // The RPC blocks until the resolver produces an address and the
+    // subchannel connects to it.
+    let rpc = tokio::spawn(async move { perform_unary_echo(&channel, "hello").await });
+
+    let resolver = test_runtime()
+        .timeout(DEFAULT_TEST_DURATION, resolver_rx.recv())
+        .await
+        .expect("timed out waiting for the resolver to be built")
+        .unwrap();
+    resolver
+        .update(ResolverUpdate {
+            endpoints: Ok(vec![Endpoint {
+                addresses: vec![Address {
+                    network_type: TCP_IP_NETWORK_TYPE,
+                    address: addr.to_string().into(),
+                    attributes: Attributes::new().add(TestAddressAttribute(42)),
+                }],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let seen = test_runtime()
+        .timeout(DEFAULT_TEST_DURATION, seen_rx.recv())
+        .await
+        .expect("timed out waiting for the credentials to handshake")
+        .unwrap();
+    assert_eq!(seen, Some(42));
+
+    // The handshake succeeded, so the RPC does too.
+    let (_, resp, trailers) = test_runtime()
+        .timeout(DEFAULT_TEST_DURATION, rpc)
+        .await
+        .expect("timed out waiting for the RPC")
+        .unwrap();
+    assert_eq!(resp.message, "hello");
+    assert!(
+        trailers.status().is_ok(),
+        "RPC failed: {:?}",
+        trailers.status()
+    );
 
     server.stop().await;
 }

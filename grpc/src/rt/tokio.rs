@@ -201,17 +201,20 @@ struct TokioTcpListener {
 #[crate::async_trait]
 impl EndpointListener for TokioTcpListener {
     async fn accept(&self) -> Result<Box<dyn GrpcEndpoint>, String> {
-        let (stream, peer_addr) = self.listener.accept().await.map_err(|e| e.to_string())?;
-        let local_addr = stream
-            .local_addr()
-            .map(|addr| addr.to_string())
-            .unwrap_or_default();
-        Ok(Box::new(StreamEndpoint::new(
-            stream,
-            local_addr.into_boxed_str(),
-            peer_addr.to_string().into_boxed_str(),
-            TCP_IP_NETWORK_TYPE,
-        )))
+        loop {
+            let (stream, peer_addr) = self.listener.accept().await.map_err(|e| e.to_string())?;
+            // Drop connections whose local address can't be read (e.g. reset
+            // by the peer) rather than reporting an empty local address.
+            let Ok(local_addr) = stream.local_addr() else {
+                continue;
+            };
+            return Ok(Box::new(StreamEndpoint::new(
+                stream,
+                local_addr.to_string().into_boxed_str(),
+                peer_addr.to_string().into_boxed_str(),
+                TCP_IP_NETWORK_TYPE,
+            )));
+        }
     }
 
     fn local_addr(&self) -> &dyn ListenerAddress {

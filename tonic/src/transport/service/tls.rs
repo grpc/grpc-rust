@@ -22,9 +22,12 @@
  *
  */
 
-use std::{fmt, io::Cursor};
+use std::{fmt, io::Cursor, sync::Arc};
 
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use tokio_rustls::rustls::{
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
+};
 
 use crate::transport::{Certificate, Identity};
 
@@ -70,6 +73,30 @@ impl fmt::Display for TlsError {
 }
 
 impl std::error::Error for TlsError {}
+
+/// Returns the [`CryptoProvider`] to build TLS configs with: the process-default
+/// provider if one is installed, otherwise the one selected by the `tls-ring` or
+/// `tls-aws-lc` feature (`tls-ring` if both are enabled).
+///
+/// Returns `None` if no default is installed and neither feature is enabled.
+pub(crate) fn crypto_provider() -> Option<Arc<CryptoProvider>> {
+    #[allow(unreachable_patterns)]
+    match CryptoProvider::get_default() {
+        Some(provider) => Some(provider.clone()),
+        // rustls 0.23.48 deprecated the ring provider (no post-quantum key
+        // exchange), but `tls-ring` still selects it.
+        #[cfg(feature = "tls-ring")]
+        #[allow(deprecated)]
+        None => Some(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        )),
+        #[cfg(feature = "tls-aws-lc")]
+        None => Some(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        )),
+        _ => None,
+    }
+}
 
 pub(crate) fn convert_certificate_to_pki_types(
     certificate: &Certificate,

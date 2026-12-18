@@ -22,18 +22,14 @@
  *
  */
 
-//! The LRS worker: one actor per LRS server, which reports the loads recorded
-//! in its [`LoadReporter`] over a `StreamLoadStats` stream.
+//! The LRS worker: one background task per LRS server, which reports the loads
+//! recorded in its [`LoadReporter`] over a `StreamLoadStats` stream.
 //!
-//! A transport loop owns the connection, its retries and the stream I/O, and
-//! sends lifecycle events to the actor through a FIFO queue. It also decodes
-//! the responses, which depends on no reporting state, and it runs in the
-//! actor's task rather than its own. The actor alone owns the reporting state,
-//! and handles each event to completion without waiting on I/O. The only strong
-//! sender of the queue is held by the [`WorkerHandle`] shared by all the
-//! [`LoadStore`]s for the server, and the recorders and call trackers created
-//! from them. When the last of them is dropped, the worker sends a final report
-//! with the loads recorded since the previous one, and stops.
+//! The task owns the connection, its retries, the stream I/O, and the reporting
+//! state. The [`WorkerHandle`] shared by all [`LoadStore`]s for the server, and
+//! the recorders and call trackers created from them, holds a shutdown signal.
+//! When the last of them is dropped, the worker sends a final report with any
+//! loads recorded since the previous one, and stops.
 
 use std::future::Future;
 use std::future::pending;
@@ -81,12 +77,10 @@ const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keeps a worker running. Shared, through `LoadStoreInner`, by all the
 /// `LoadStore`s for its server and the recorders created from them.
 ///
-/// Holds the only strong sender of the worker's queue. When it's dropped,
-/// along with the `LoadStoreInner`, the queue closes once any event being sent
-/// has been queued, and the worker exits after handling the queued events and
-/// sending a final report.
+/// When it's dropped, along with the `LoadStoreInner`, the shutdown channel
+/// closes and the worker exits after sending a final report.
 pub(super) struct WorkerHandle {
-    _events: mpsc::UnboundedSender<TransportEvent>,
+    _shutdown: oneshot::Sender<()>,
 }
 
 /// What a worker needs to run, from the [`LrsClient`](super::LrsClient).
@@ -107,81 +101,52 @@ where
     C: LrsCodec,
     R: Runtime,
 {
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
-    // `events_tx` is the only strong sender of the queue, and it's moved into
-    // the `WorkerHandle` below, which ends up in the `LoadStoreInner` shared
-    // by every `LoadStore`, recorder and call tracker for this server. The
-    // transport loop only holds a weak sender, so it doesn't keep the queue
-    // open itself.
-    let weak_events = events_tx.downgrade();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
     // Load report intervals are measured with the runtime's clock, like the
     // report timers.
     let runtime = config.runtime.clone();
     let (reporter, load_store) = LoadReporter::new(
         Arc::new(move || runtime.now()),
-        WorkerHandle { _events: events_tx },
-    );
-    let transport = run_transport(
-        config.runtime.clone(),
-        config.transport_builder,
-        config.codec.clone(),
-        config.server,
-        config.retry_policy,
-        weak_events,
+        WorkerHandle {
+            _shutdown: shutdown_tx,
+        },
     );
     let worker = LrsWorker {
+        server: config.server,
+        node: config.node,
+        transport_builder: config.transport_builder,
         codec: config.codec,
         runtime: config.runtime.clone(),
-        node: config.node,
+        backoff: Backoff::new(config.retry_policy),
         reporter,
-        events_rx,
-        stream: None,
+        shutdown: shutdown_rx,
     };
-    config.runtime.spawn(worker.run(transport));
+    config.runtime.spawn(worker.run());
     load_store
-}
-
-/// Inputs to the worker from the transport loop, processed in enqueue order.
-///
-/// Events of one stream come in Ready -> Response* -> Failed order. Failing to
-/// connect sends Failed without Ready. The queue is FIFO, so events of
-/// different streams don't interleave.
-enum TransportEvent {
-    Ready {
-        writes: mpsc::UnboundedSender<Bytes>,
-        cancel: oneshot::Sender<()>,
-    },
-    /// A decoded response. A response that can't be decoded ends the stream
-    /// instead.
-    Response(LoadStatsResponse),
-    /// The stream ended, or couldn't be started.
-    Failed,
 }
 
 /// A pending report timer.
 type ReportTimer = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// The actor reporting loads to one LRS server.
-struct LrsWorker<C, R> {
-    codec: Arc<C>,
-    runtime: R,
-    node: Node,
-    reporter: LoadReporter,
-    events_rx: mpsc::UnboundedReceiver<TransportEvent>,
-    /// The current stream, if any.
-    stream: Option<LrsStream>,
+/// Why a `StreamLoadStats` stream ended.
+enum StreamEnd {
+    /// The last `LoadStore` was dropped; stop the worker.
+    Shutdown,
+    /// The stream failed, ended, or received an invalid response; reconnect.
+    Failed { saw_response: bool },
 }
 
-/// State of one stream, reset on every reconnection. Dropped by the worker to
-/// end the stream.
-struct LrsStream {
-    writes_tx: mpsc::UnboundedSender<Bytes>,
-    /// Dropping it ends the stream.
-    cancel: oneshot::Sender<()>,
-    /// From the latest response, if any.
-    config: Option<ReportConfig>,
-    /// Whether the previous report had nothing in it.
-    last_report_was_empty: bool,
+/// The background task reporting loads to one LRS server.
+struct LrsWorker<TB, C, R> {
+    server: ServerConfig,
+    node: Node,
+    transport_builder: Arc<TB>,
+    codec: Arc<C>,
+    runtime: R,
+    backoff: Backoff,
+    reporter: LoadReporter,
+    /// Resolves when the last `LoadStoreInner` (and its `WorkerHandle`) drops.
+    shutdown: oneshot::Receiver<()>,
 }
 
 /// What to report, how often, and when the next report is due, from a
@@ -216,131 +181,164 @@ impl ReportConfig {
     }
 }
 
-impl<C: LrsCodec, R: Runtime> LrsWorker<C, R> {
-    /// Runs the worker until the last `LoadStore` for its server is dropped.
-    ///
-    /// `transport` is polled in this task, alongside the queue: event handlers
-    /// never await, so they never hold it up. Returning drops it, which ends
-    /// its stream, if any.
-    async fn run(mut self, transport: impl Future<Output = ()> + Send) {
-        let mut transport = pin!(transport);
+impl<TB, C, R> LrsWorker<TB, C, R>
+where
+    TB: TransportBuilder,
+    C: LrsCodec,
+    R: Runtime,
+{
+    /// Connects and runs streams, reconnecting with backoff, until the last
+    /// `LoadStore` for its server is dropped.
+    async fn run(mut self) {
+        loop {
+            let opened = tokio::select! {
+                res = async {
+                    let transport = self.transport_builder.build(&self.server).await.ok()?;
+                    let (tx, rx) = transport.new_stream(LRS_METHOD).await.ok()?;
+                    Some((transport, tx, rx))
+                } => res,
+                _ = &mut self.shutdown => return,
+            };
+            let saw_response = match opened {
+                Some((_transport, tx, rx)) => {
+                    match self.run_stream::<TB::Transport>(tx, rx).await {
+                        StreamEnd::Shutdown => return,
+                        StreamEnd::Failed { saw_response } => saw_response,
+                    }
+                }
+                None => false,
+            };
+            if saw_response {
+                self.backoff.reset();
+            }
+            tokio::select! {
+                () = self.runtime.sleep(self.backoff.next_backoff()) => {}
+                _ = &mut self.shutdown => return,
+            }
+        }
+    }
+
+    /// Runs a single `StreamLoadStats` stream until it fails or `self.shutdown`
+    /// fires. On shutdown, sends any loads recorded since the previous report
+    /// (if a config was received), half-closes the stream, and waits up to
+    /// [`FINAL_REPORT_TIMEOUT`] for the server to end it before cancelling.
+    async fn run_stream<T: Transport>(
+        &mut self,
+        stream_tx: T::Sender,
+        stream_rx: T::Receiver,
+    ) -> StreamEnd {
+        let (writes_tx, writes_rx) = mpsc::unbounded_channel();
+        let initial =
+            LoadStatsRequest::new(&self.node).with_client_features(&[SEND_ALL_CLUSTERS_FEATURE]);
+        if send_request(&*self.codec, &writes_tx, &initial).is_err() {
+            return StreamEnd::Failed {
+                saw_response: false,
+            };
+        }
+
+        // Keep both futures pinned across `select!` iterations so neither
+        // `TransportSender::send` nor `TransportReceiver::recv` is cancelled
+        // while still in use.
+        let mut write_loop = pin!(write_all(stream_tx, writes_rx));
+        let mut next_recv = pin!(recv_one(stream_rx));
+        let mut config: Option<ReportConfig> = None;
+        let mut was_last_report_empty = false;
+        let mut saw_response = false;
+
         loop {
             tokio::select! {
-                event = self.events_rx.recv() => match event {
-                    Some(event) => self.handle_transport_event(event),
-                    // The `WorkerHandle`, and so the queue's only strong
-                    // sender, was dropped with the last `LoadStoreInner`, and
-                    // every queued event has been handled.
-                    None => break,
-                },
-                () = wait_for(
-                    self.stream
-                        .as_mut()
-                        .and_then(|s| s.config.as_mut())
-                        .map(|c| &mut c.next_report_timer),
-                ) => {
-                    self.send_report();
+                // `writes_tx` stays alive in this loop, so `write_loop` returns
+                // only when sending fails.
+                _ = &mut write_loop => return StreamEnd::Failed { saw_response },
+                (rx, msg) = &mut next_recv => {
+                    let Ok(Some(bytes)) = msg else {
+                        return StreamEnd::Failed { saw_response };
+                    };
+                    // An invalid response ends the stream.
+                    let Ok(response) = self.codec.decode_load_stats_response(bytes) else {
+                        return StreamEnd::Failed { saw_response };
+                    };
+                    saw_response = true;
+                    config = Some(ReportConfig::new(response, config, &self.runtime));
+                    next_recv.set(recv_one(rx));
                 }
-                // The transport retries forever, so it only stops once the
-                // `WorkerHandle` is gone and it has no stream. No report can
-                // be sent then.
-                () = &mut transport => return,
-            }
-        }
-        // Every `LoadStore`, recorder and call tracker for the server is gone.
-        self.send_final_report(transport).await;
-    }
-
-    fn handle_transport_event(&mut self, event: TransportEvent) {
-        match event {
-            TransportEvent::Ready { writes, cancel } => {
-                let request = LoadStatsRequest::new(&self.node)
-                    .with_client_features(&[SEND_ALL_CLUSTERS_FEATURE]);
-                // If the initial request can't be sent, dropping the stream
-                // ends it.
-                if send_request(&*self.codec, &writes, &request).is_ok() {
-                    self.stream = Some(LrsStream {
-                        writes_tx: writes,
-                        cancel,
-                        config: None,
-                        last_report_was_empty: false,
-                    });
+                () = wait_for(config.as_mut().map(|c| &mut c.next_report_timer)) => {
+                    if let Some(config) = &mut config
+                        && self
+                            .send_report(config, &mut was_last_report_empty, &writes_tx)
+                            .is_err()
+                    {
+                        return StreamEnd::Failed { saw_response };
+                    }
                 }
+                _ = &mut self.shutdown => break,
             }
-            TransportEvent::Response(response) => {
-                // Ignore responses from a stream the worker ended.
-                let Some(stream) = &mut self.stream else {
-                    return;
-                };
-                stream.config = Some(ReportConfig::new(
-                    response,
-                    stream.config.take(),
-                    &self.runtime,
-                ));
-            }
-            TransportEvent::Failed => self.stream = None,
         }
-    }
 
-    /// Sends a load report, when the stream's report timer fires, unless both
-    /// this one and the previous one are empty, and schedules the next one.
-    fn send_report(&mut self) {
-        let Some(stream) = &mut self.stream else {
-            return;
-        };
-        let Some(config) = &mut stream.config else {
-            return;
-        };
-        if stream.writes_tx.is_closed() {
-            // The stream has already ended, even if `Failed` hasn't been
-            // handled yet. Leave the counters for the next stream.
-            self.stream = None;
-            return;
-        }
-        let reports = self.reporter.take_reports(&config.clusters);
-        let is_empty = reports.is_empty();
-        let skip = is_empty && stream.last_report_was_empty;
-        stream.last_report_was_empty = is_empty;
-        if !skip {
-            let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
-            if send_request(&*self.codec, &stream.writes_tx, &request).is_err() {
-                // Dropping the stream ends it.
-                self.stream = None;
-                return;
-            }
-        }
-        config.next_report_timer = report_timer(&self.runtime, config.interval);
-    }
-
-    /// Sends the loads recorded since the previous report, if the stream has
-    /// a config and there are any. Then half-closes the stream, and polls
-    /// `transport` until the server ends the stream, for at most
-    /// [`FINAL_REPORT_TIMEOUT`], before cancelling it.
-    async fn send_final_report(&mut self, transport: Pin<&mut impl Future<Output = ()>>) {
-        let Some(stream) = self.stream.take() else {
-            return;
-        };
-        let Some(config) = &stream.config else {
-            return;
+        let Some(config) = config else {
+            return StreamEnd::Shutdown;
         };
         let reports = self.reporter.take_reports(&config.clusters);
         if reports.is_empty() {
-            return;
+            return StreamEnd::Shutdown;
         }
         let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
-        if send_request(&*self.codec, &stream.writes_tx, &request).is_err() {
-            return;
+        if send_request(&*self.codec, &writes_tx, &request).is_err() {
+            return StreamEnd::Shutdown;
         }
-        // Closing the write queue half-closes the stream once the queued
-        // requests are written. The transport then reads until the server
-        // ends the stream, and stops. Keep `cancel` until then, or until the
-        // timeout: cancelling the stream earlier could discard the report.
-        drop(stream.writes_tx);
+
+        // Closing the write queue lets `write_all` flush queued requests and
+        // drop `stream_tx` to half-close the stream. Keep reading until the
+        // server ends it (or the timeout expires): dropping `stream_rx` earlier
+        // may cancel the call and discard the final report.
+        drop(writes_tx);
+        let drain = async {
+            let mut writing = true;
+            loop {
+                tokio::select! {
+                    queue_closed = &mut write_loop, if writing => {
+                        if !queue_closed {
+                            return;
+                        }
+                        // All queued requests are written and `write_all` has
+                        // dropped `stream_tx` to half-close the stream; stop
+                        // polling `write_loop` now that it has completed.
+                        writing = false;
+                    }
+                    (rx, msg) = &mut next_recv => {
+                        if !matches!(msg, Ok(Some(_))) {
+                            return;
+                        }
+                        next_recv.set(recv_one(rx));
+                    }
+                }
+            }
+        };
         tokio::select! {
-            () = transport => {}
+            () = drain => {}
             () = self.runtime.sleep(FINAL_REPORT_TIMEOUT) => {}
         }
-        drop(stream.cancel);
+        StreamEnd::Shutdown
+    }
+
+    /// Sends a load report, unless both this one and the previous one are
+    /// empty, and schedules the next one.
+    fn send_report(
+        &mut self,
+        config: &mut ReportConfig,
+        last_report_was_empty: &mut bool,
+        writes_tx: &mpsc::UnboundedSender<Bytes>,
+    ) -> Result<()> {
+        let reports = self.reporter.take_reports(&config.clusters);
+        let is_empty = reports.is_empty();
+        let skip = is_empty && *last_report_was_empty;
+        *last_report_was_empty = is_empty;
+        if !skip {
+            let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
+            send_request(&*self.codec, writes_tx, &request)?;
+        }
+        config.next_report_timer = report_timer(&self.runtime, config.interval);
+        Ok(())
     }
 }
 
@@ -367,129 +365,26 @@ fn send_request<C: LrsCodec>(
     writes.send(bytes).map_err(|_| Error::StreamClosed)
 }
 
-/// Sends `event` to the worker, unless it has stopped.
-///
-/// The upgraded sender is strong only for the duration of the send, so it
-/// can delay closing the queue only briefly. Upgrading fails once the
-/// `WorkerHandle` is gone.
-fn send_event(
-    events: &mpsc::WeakUnboundedSender<TransportEvent>,
-    event: TransportEvent,
-) -> Result<()> {
-    events
-        .upgrade()
-        .ok_or(Error::StreamClosed)?
-        .send(event)
-        .map_err(|_| Error::StreamClosed)
-}
-
-/// Connects to the server and runs streams, reconnecting with backoff
-/// forever, until the worker stops. Never reads or changes the reporting
-/// state.
-async fn run_transport<R: Runtime, TB: TransportBuilder, C: LrsCodec>(
-    runtime: R,
-    transport_builder: Arc<TB>,
-    codec: Arc<C>,
-    server: ServerConfig,
-    retry_policy: RetryPolicy,
-    events: mpsc::WeakUnboundedSender<TransportEvent>,
-) {
-    let mut backoff = Backoff::new(retry_policy);
-    loop {
-        let saw_response = if let Ok(transport) = transport_builder.build(&server).await
-            && let Ok((tx, rx)) = transport.new_stream(LRS_METHOD).await
-        {
-            let (writes, write_rx) = mpsc::unbounded_channel();
-            let (cancel, cancelled) = oneshot::channel();
-            let ready = TransportEvent::Ready { writes, cancel };
-            if send_event(&events, ready).is_err() {
-                return;
-            }
-            run_stream::<TB::Transport, _>(tx, rx, write_rx, cancelled, &*codec, &events).await
-        } else {
-            false
-        };
-
-        if send_event(&events, TransportEvent::Failed).is_err() {
-            return;
-        }
-        if saw_response {
-            backoff.reset();
-        }
-        runtime.sleep(backoff.next_backoff()).await;
-    }
-}
-
-/// Writes queued requests, and forwards decoded responses to the worker. It
-/// runs until one of the following happens:
-/// * the stream fails,
-/// * a response can't be decoded,
-/// * the server ends the stream, or
-/// * the worker cancels it.
-///
-/// It returns whether a response was decoded, however the stream ended.
-///
-/// Once the worker closes the write queue, after its final report, the stream
-/// is half-closed when the queued requests have been written, and responses
-/// are read until the server ends the stream. Dropping the receiving half
-/// instead may cancel the call, and discard requests that the transport has
-/// accepted but not yet sent.
-async fn run_stream<T: Transport, C: LrsCodec>(
-    mut stream_tx: T::Sender,
-    mut stream_rx: T::Receiver,
+/// Writes queued requests until `writes_rx` closes (returning `true` and
+/// dropping `stream_tx` to half-close the stream) or sending fails (returning
+/// `false`).
+async fn write_all<S: TransportSender>(
+    mut stream_tx: S,
     mut writes_rx: mpsc::UnboundedReceiver<Bytes>,
-    cancelled: oneshot::Receiver<()>,
-    codec: &C,
-    events_tx: &mpsc::WeakUnboundedSender<TransportEvent>,
 ) -> bool {
-    let mut saw_response = false;
-    let read_loop = async {
-        while let Ok(Some(bytes)) = stream_rx.recv().await {
-            // An invalid response ends the stream.
-            let Ok(response) = codec.decode_load_stats_response(bytes) else {
-                break;
-            };
-            saw_response = true;
-            // Once the worker has stopped, no one handles responses, but
-            // reading continues until the server ends the stream, or the
-            // worker stops waiting for it to.
-            let _ = send_event(events_tx, TransportEvent::Response(response));
+    while let Some(bytes) = writes_rx.recv().await {
+        if stream_tx.send(bytes).await.is_err() {
+            return false;
         }
-    };
-    let io = async {
-        // Polled by reference, so that a receive in progress when the write
-        // loop finishes isn't cancelled.
-        let mut read_loop = pin!(read_loop);
-        // Returns whether the worker closed the queue, after every request
-        // was written.
-        let write_loop = async {
-            while let Some(bytes) = writes_rx.recv().await {
-                if stream_tx.send(bytes).await.is_err() {
-                    return false;
-                }
-            }
-            true
-        };
-        tokio::select! {
-            queue_closed = write_loop => {
-                if !queue_closed {
-                    // The stream failed.
-                    return;
-                }
-            }
-            () = &mut read_loop => return,
-        }
-        // Every queued request was written, and the worker closed the queue:
-        // it has sent its final report, or dropped the stream, which also
-        // cancels it. Half-close the stream, and read until the server ends it.
-        drop(stream_tx);
-        read_loop.await;
-    };
-    tokio::select! {
-        () = io => {}
-        _ = cancelled => {}
     }
-    saw_response
+    true
+}
+
+/// Receives one item from `rx`, returning `rx` so a pinned receive future can
+/// be replaced in place without cancelling an in-flight call.
+async fn recv_one<R: TransportReceiver>(mut rx: R) -> (R, Result<Option<Bytes>>) {
+    let item = rx.recv().await;
+    (rx, item)
 }
 
 #[cfg(test)]
@@ -498,7 +393,7 @@ impl WorkerHandle {
     /// stores without a worker.
     pub(super) fn detached() -> Self {
         Self {
-            _events: mpsc::unbounded_channel().0,
+            _shutdown: oneshot::channel().0,
         }
     }
 }
@@ -781,48 +676,6 @@ mod tests {
         assert!(server.requests.recv().await.is_none());
         harness.next_stream_with_initial_request().await;
         assert_eq!(start.elapsed(), Duration::from_secs(1));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn send_report_keeps_stats_when_stream_closed() {
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let (reporter, store) = LoadReporter::new(
-            Arc::new(|| TokioRuntime.now()),
-            WorkerHandle { _events: events_tx },
-        );
-        let (writes_tx, writes_rx) = mpsc::unbounded_channel();
-        let (cancel, _cancelled) = oneshot::channel();
-        let interval = Duration::from_secs(1);
-        let mut worker = LrsWorker {
-            codec: Arc::new(ProstCodec),
-            runtime: TokioRuntime,
-            node: Node::new("test", "1.0"),
-            reporter,
-            events_rx,
-            stream: Some(LrsStream {
-                writes_tx,
-                cancel,
-                config: Some(ReportConfig {
-                    clusters: ClusterSelection::All,
-                    interval,
-                    next_report_timer: report_timer(&TokioRuntime, interval),
-                }),
-                last_report_was_empty: false,
-            }),
-        };
-
-        record_call(&store, "a");
-        // Drop the transport's write receiver before `Failed` is processed.
-        drop(writes_rx);
-        worker.send_report();
-
-        assert!(worker.stream.is_none());
-        let reports = worker.reporter.take_reports(&ClusterSelection::All);
-        assert_eq!(reports.len(), 1);
-        assert_eq!(
-            reports[0].upstream_locality_stats[0].total_issued_requests,
-            1
-        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -98,9 +98,9 @@ pub(super) struct LoadStoreInner {
     /// `LoadStoreInner` stops the worker (via `_worker`), which still needs the
     /// registry after that, to send a final report.
     registry: Arc<Mutex<Registry>>,
-    /// Keeps the LRS worker for the server running: it holds the only strong
-    /// sender of the worker's queue, so dropping the last reference to this
-    /// `LoadStoreInner` closes the queue and stops the worker.
+    /// Keeps the LRS worker for the server running: dropping the last reference
+    /// to this `LoadStoreInner` closes the shutdown channel and stops the
+    /// worker.
     _worker: WorkerHandle,
 }
 

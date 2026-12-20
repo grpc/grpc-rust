@@ -417,7 +417,15 @@ impl Status {
 
     #[cfg(feature = "server")]
     fn code_from_h2(err: &h2::Error) -> Code {
-        // See https://github.com/grpc/grpc/blob/3977c30/doc/PROTOCOL-HTTP2.md#errors
+        // The peer did not process a stream its GOAWAY excluded, whatever the GOAWAY's
+        // error code, and the spec asks clients to treat such a stream as UNAVAILABLE:
+        // https://github.com/grpc/grpc/blob/3977c30/doc/PROTOCOL-HTTP2.md#goaway-frame
+        if err.is_go_away() && err.is_remote() {
+            return Code::Unavailable;
+        }
+
+        // The remaining codes are RST_STREAM codes; see
+        // https://github.com/grpc/grpc/blob/3977c30/doc/PROTOCOL-HTTP2.md#errors
         match err.reason() {
             // NO_ERROR on a RST_STREAM means the peer reset the stream without a gRPC status.
             // Per the spec this is still a protocol violation and must be mapped to INTERNAL.

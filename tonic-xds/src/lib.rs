@@ -361,7 +361,8 @@ pub use xds::cache::{
 };
 pub use xds::cert_provider_config::TlsChannelCredentials;
 pub use xds::cluster_discovery::GrpcMakeConnector;
-pub use xds::resource::route_config::{RouteConfigMetadata, TypedMetadata};
+pub use xds::resource::metadata::{TypedMetadata, XdsMetadata};
+pub use xds::resource::route_config::RouteConfigMetadata;
 pub use xds::uri::{XdsUri, XdsUriError};
 /// Re-export of the error type returned by
 /// [`ClusterSecurityConfig::from_cluster_bytes`], so callers can name it

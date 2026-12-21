@@ -700,7 +700,7 @@ mod tests {
             },
             TestCase {
                 name: "max_int64_string",
-                cache_size_bytes: json!("9223372036854775807"),
+                cache_size_bytes: json!(i64::MAX.to_string()),
                 want: MAX_CACHE_SIZE_BYTES,
             },
         ];

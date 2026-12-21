@@ -291,7 +291,7 @@ impl<'de> Deserialize<'de> for SerdeI64 {
             {
                 // 2^63 is exact in f64; the strict upper bound rejects
                 // i64::MAX + 1 (which i64::MAX rounds up to in f64).
-                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+                const TWO_POW_63: f64 = (1u64 << 63) as f64;
                 if v.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&v) {
                     Ok(SerdeI64(v as i64))
                 } else {
@@ -457,11 +457,11 @@ mod test {
         assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
 
         let val: TestStruct =
-            serde_json::from_value(json!({ "val": "9223372036854775807" })).unwrap();
+            serde_json::from_value(json!({ "val": i64::MAX.to_string() })).unwrap();
         assert_eq!(val.val, Some(SerdeI64::from(i64::MAX)));
 
         let val: TestStruct =
-            serde_json::from_value(json!({ "val": "-9223372036854775808" })).unwrap();
+            serde_json::from_value(json!({ "val": i64::MIN.to_string() })).unwrap();
         assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
 
         let val: TestStruct = serde_json::from_value(json!({ "val": null })).unwrap();
@@ -479,23 +479,27 @@ mod test {
         let val: TestStruct = serde_json::from_str(r#"{"val": -0}"#).unwrap();
         assert_eq!(val.val, Some(SerdeI64::from(0)));
 
-        let val: TestStruct = serde_json::from_str(r#"{"val": -9223372036854775808.0}"#).unwrap();
+        let val: TestStruct =
+            serde_json::from_str(&format!(r#"{{"val": {}.0}}"#, i64::MIN)).unwrap();
         assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
 
+        let i64_max_plus_one = i128::from(i64::MAX) + 1;
+        let i64_min_minus_one = i128::from(i64::MIN) - 1;
+        let below_i64_min_f64 = (i64::MIN as f64).next_down();
         for invalid in [
-            r#"{"val": "invalid"}"#,              // non-numeric string
-            r#"{"val": ""}"#,                     // empty string
-            r#"{"val": "+5"}"#, // leading '+' is disallowed in JSON numbers (RFC 8259 §6)
-            r#"{"val": 1.5}"#,  // non-zero fractional part
-            r#"{"val": 9223372036854775808}"#, // i64::MAX + 1 (overflows i64)
-            r#"{"val": "9223372036854775808"}"#, // i64::MAX + 1 as string (overflows i64)
-            r#"{"val": "-9223372036854775809"}"#, // i64::MIN - 1 as string (underflows i64)
-            r#"{"val": 9223372036854775808.0}"#, // 2^63 as f64 (i64::MAX + 1; exact in f64)
-            r#"{"val": -9223372036854777856.0}"#, // next f64 below -2^63 (i64::MIN)
-            r#"{"val": 1e20}"#, // exceeds i64::MAX
-            r#"{"val": -1e20}"#, // below i64::MIN
+            r#"{"val": "invalid"}"#.to_string(),         // non-numeric string
+            r#"{"val": ""}"#.to_string(),                // empty string
+            r#"{"val": "+5"}"#.to_string(), // leading '+' is disallowed in JSON numbers (RFC 8259 §6)
+            r#"{"val": 1.5}"#.to_string(),  // non-zero fractional part
+            format!(r#"{{"val": {i64_max_plus_one}}}"#), // i64::MAX + 1 (overflows i64)
+            format!(r#"{{"val": "{i64_max_plus_one}"}}"#), // i64::MAX + 1 as string (overflows i64)
+            format!(r#"{{"val": "{i64_min_minus_one}"}}"#), // i64::MIN - 1 as string (underflows i64)
+            format!(r#"{{"val": {i64_max_plus_one}.0}}"#), // 2^63 as f64 (i64::MAX + 1; exact in f64)
+            format!(r#"{{"val": {below_i64_min_f64:.1}}}"#), // next f64 below -2^63 (i64::MIN)
+            r#"{"val": 1e20}"#.to_string(),                // exceeds i64::MAX
+            r#"{"val": -1e20}"#.to_string(),               // below i64::MIN
         ] {
-            let res: Result<TestStruct, _> = serde_json::from_str(invalid);
+            let res: Result<TestStruct, _> = serde_json::from_str(&invalid);
             assert!(res.is_err(), "expected error for {invalid}");
         }
     }

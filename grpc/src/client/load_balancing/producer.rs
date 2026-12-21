@@ -62,9 +62,10 @@ use crate::rt::GrpcRuntime;
 /// subchannel is dropped.  The producer must stop any work it started in its
 /// `Drop` implementation.
 ///
-/// All methods are called synchronously while the subchannel holds a lock, so
-/// they must not block or call back into the subchannel.  Producers do their
-/// asynchronous work in tasks spawned on [`ProducerOptions::runtime`].
+/// All methods are called synchronously, possibly while the subchannel holds its
+/// internal locks, so they must not block.  Producers do their asynchronous
+/// work, including RPCs on [`ProducerOptions::invoker`], in tasks spawned on
+/// [`ProducerOptions::runtime`].
 ///
 /// `Drop` is not called under that lock.  It may run after a new producer of
 /// the same type has been created for a new watch, so the old and new
@@ -100,7 +101,7 @@ pub trait Producer: Send + Sized + 'static {
 #[non_exhaustive]
 pub struct ProducerOptions {
     /// Sends each RPC on a READY connection of the subchannel, with the same
-    /// call credentials checks as the subchannel's own RPCs.
+    /// call credentials as user-initiated RPCs.
     ///
     /// This is valid for the producer's whole lifetime.  An RPC started while
     /// the subchannel is not READY, or after it is dropped, fails immediately
@@ -188,13 +189,6 @@ impl<P: Producer> Publisher<P> {
                 data,
                 watch: Some(self.inner.clone()),
             })));
-    }
-
-    /// Returns the subchannel this watch was created on, if the policy still
-    /// holds it.  An interceptor can use this to find which of its subchannel
-    /// wrappers the watch is for.
-    pub fn subchannel(&self) -> Option<Arc<dyn Subchannel>> {
-        self.inner.subchannel.upgrade()
     }
 
     /// Returns true once the watch has ended, after which [`Publisher::send`]
@@ -395,10 +389,12 @@ impl dyn Subchannel {
         } else if let Some(producers) = self.get_attribute::<ProducerSet>().cloned() {
             producers.watch::<P>(params, publisher)
         } else {
-            eprintln!(
-                "watch for producer {} on subchannel {} which has no producers; nothing will be delivered",
-                std::any::type_name::<P>(),
-                self.address()
+            // If get_attribute_dyn forwards unknown keys properly, this
+            // condition is impossible, so only assert in debug builds.  In
+            // release builds, ignore the error by returning a noop.
+            debug_assert!(
+                false,
+                "ProducerSet not found in subchannel; get_attribute_dyn not forwarded properly"
             );
             WatchHandle::noop()
         };
@@ -1025,10 +1021,6 @@ mod tests {
         assert!(Arc::ptr_eq(u.subchannel(), &wrapper));
         assert_eq!(*u.data(), 1005);
 
-        // The publisher tells the interceptor which wrapper the watch is for.
-        let publisher_subchannel = interceptor.seen.lock().unwrap()[0].subchannel();
-        assert!(Arc::ptr_eq(&publisher_subchannel.unwrap(), &wrapper));
-
         // The interceptor can watch the real producer below itself.
         let (ws_real, rx_real) = work_scheduler();
         let _real = interceptor.delegate.watch::<CountingProducer>(7, ws_real);
@@ -1106,8 +1098,12 @@ mod tests {
         assert_eq!(other.unwrap_err().downcast::<u8>().unwrap(), 7);
     }
 
+    // A subchannel with no producers or interceptor below it means a wrapper
+    // didn't forward get_attribute_dyn: a debug assertion.
     #[test]
-    fn watch_without_host_delivers_nothing() {
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "ProducerSet not found in subchannel")]
+    fn watch_without_host_asserts() {
         let (_guard, _events) = setup();
         let sc: Arc<dyn Subchannel> = Arc::new(
             crate::client::load_balancing::test_utils::TestSubchannel::new(
@@ -1115,8 +1111,7 @@ mod tests {
                 mpsc::channel().0,
             ),
         );
-        let (ws, rx) = work_scheduler();
+        let (ws, _rx) = work_scheduler();
         let _h = sc.watch::<CountingProducer>(1, ws);
-        assert!(rx.try_recv().is_err());
     }
 }

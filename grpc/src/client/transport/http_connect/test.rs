@@ -30,8 +30,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
-use crate::client::transport::ProxyOptions;
 use crate::client::transport::http_connect::HttpConnectHandshaker;
+use crate::core::ProxyOptions;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::LocalChannelCredentials;
 use crate::credentials::client::ClientHandshakeInfo;

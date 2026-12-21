@@ -44,13 +44,14 @@ const ENDPOINT: &str = "dns:///pubsub.googleapis.com";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let project = std::env::args()
         .nth(1)
         .ok_or_else(|| "Expected a project name as the first argument.".to_string())?;
 
     let call_creds = GcpCallCredentials::new_application_default()?;
-    let tls = RustlsChannelCredentials::new(ClientTlsConfig::new())?;
+    let tls = RustlsChannelCredentials::new(ClientTlsConfig::new(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    )))?;
     let channel_creds = CompositeChannelCredentials::new(tls, Arc::new(call_creds));
 
     let channel =

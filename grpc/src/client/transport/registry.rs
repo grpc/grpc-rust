@@ -22,6 +22,7 @@
  *
  */
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -30,19 +31,20 @@ use std::sync::Mutex;
 
 use crate::client::transport::ArcTransport;
 use crate::client::transport::Transport;
+use crate::core::ArcAddress;
 
 /// A registry to store and retrieve transports.  Transports are indexed by
 /// the address type they are intended to handle.
 #[derive(Default, Clone)]
 pub(crate) struct TransportRegistry {
-    inner: Arc<Mutex<HashMap<String, ArcTransport>>>,
+    inner: Arc<Mutex<HashMap<TypeId, (&'static str, ArcTransport)>>>,
 }
 
 impl Debug for TransportRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let m = self.inner.lock().unwrap();
-        for key in m.keys() {
-            write!(f, "k: {key:?}")?;
+        for (name, _) in m.values() {
+            write!(f, "k: {name:?}")?;
         }
         Ok(())
     }
@@ -54,26 +56,29 @@ impl TransportRegistry {
         Self::default()
     }
 
-    pub(crate) fn add_transport<T>(&self, address_type: &str, transport: T)
+    /// Registers `transport` for addresses of type `T::Address`, replacing any
+    /// transport previously registered for that type.
+    pub(crate) fn add_transport<T>(&self, transport: T)
     where
         T: Transport + 'static,
     {
-        self.inner
-            .lock()
-            .unwrap()
-            .insert(address_type.to_string(), ArcTransport::new(transport));
+        self.inner.lock().unwrap().insert(
+            TypeId::of::<T::Address>(),
+            (
+                std::any::type_name::<T::Address>(),
+                ArcTransport::new(transport),
+            ),
+        );
     }
 
     /// Retrieve a name resolver from the registry, or None if not found.
-    pub(crate) fn get_transport(&self, address_type: &str) -> Result<ArcTransport, String> {
+    pub(crate) fn get_transport(&self, address: &ArcAddress) -> Result<ArcTransport, String> {
         self.inner
             .lock()
             .unwrap()
-            .get(address_type)
-            .ok_or(format!(
-                "no transport found for address type {address_type}"
-            ))
-            .cloned()
+            .get(&address.address_type_id())
+            .map(|(_, t)| t.clone())
+            .ok_or_else(|| format!("no transport found for address {address:?}"))
     }
 }
 

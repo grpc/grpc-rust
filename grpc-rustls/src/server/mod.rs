@@ -182,13 +182,23 @@ pub struct ServerTlsConfig {
     identities_provider: Receiver<IdentityList>,
     request_type: InnerClientCertificateRequestType,
     key_log_path: Option<PathBuf>,
+    crypto_provider: Arc<CryptoProvider>,
 }
 
 impl ServerTlsConfig {
     /// Creates a new rustls credentials configuration instance.  The instance
     /// is not configured to request client certificates and does not log
     /// session keys.
-    pub fn new<I>(identities_provider: I) -> Self
+    ///
+    /// `crypto_provider` supplies all cryptographic primitives used by the
+    /// resulting credentials, including the TLS handshake and certificate
+    /// verification (e.g. `rustls::crypto::aws_lc_rs::default_provider()`).
+    /// Cipher suites that do not meet gRPC's security policy (TLS 1.3, or
+    /// TLS 1.2 with ECDHE and AEAD) are removed before use.
+    ///
+    /// `identities_provider` supplies the server's certificate chains and
+    /// private keys.
+    pub fn new<I>(crypto_provider: Arc<CryptoProvider>, identities_provider: I) -> Self
     where
         I: Provider<IdentityList>,
     {
@@ -196,6 +206,7 @@ impl ServerTlsConfig {
             identities_provider: identities_provider.get_receiver(SealedToken),
             request_type: TlsClientCertificateRequestType::DontRequest.into(),
             key_log_path: None,
+            crypto_provider,
         }
     }
 
@@ -223,24 +234,8 @@ impl ServerTlsConfig {
 impl RustlsServerCredentials {
     /// Constructs a new `RustlsServerCredentials` instance from the provided
     /// configuration.
-    pub fn new(config: ServerTlsConfig) -> Result<RustlsServerCredentials, String> {
-        let provider = if let Some(p) = CryptoProvider::get_default() {
-            p.as_ref().clone()
-        } else {
-            return Err(
-                "No crypto provider installed. Enable `tls-aws-lc` feature in rustls or install one manually."
-                .to_string()
-            );
-        };
-
-        Self::new_impl(config, provider)
-    }
-
-    fn new_impl(
-        mut config: ServerTlsConfig,
-        provider: CryptoProvider,
-    ) -> Result<RustlsServerCredentials, String> {
-        let provider = sanitize_crypto_provider(provider)?;
+    pub fn new(mut config: ServerTlsConfig) -> Result<RustlsServerCredentials, String> {
+        let provider = sanitize_crypto_provider(config.crypto_provider)?;
         let id_list = config.identities_provider.borrow_and_update().clone();
         if id_list.is_empty() {
             return Err("need at least one server identity.".to_string());
@@ -259,10 +254,13 @@ impl RustlsServerCredentials {
                 for cert in certs {
                     root_store.add(cert).map_err(|e| e.to_string())?;
                 }
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-                    .allow_unauthenticated()
-                    .build()
-                    .map_err(|e| e.to_string())?
+                rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(root_store),
+                    provider.clone(),
+                )
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| e.to_string())?
             }
             InnerClientCertificateRequestType::RequestAndRequireClientCertificateAndVerify {
                 mut roots_provider,
@@ -273,13 +271,16 @@ impl RustlsServerCredentials {
                 for cert in certs {
                     root_store.add(cert).map_err(|e| e.to_string())?;
                 }
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-                    .build()
-                    .map_err(|e| e.to_string())?
+                rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(root_store),
+                    provider.clone(),
+                )
+                .build()
+                .map_err(|e| e.to_string())?
             }
         };
 
-        let builder = rustls::ServerConfig::builder_with_provider(Arc::new(provider.clone()))
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| e.to_string())?
             .with_client_cert_verifier(verifier);

@@ -176,17 +176,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Codec::Protobuf => {
             let target = format!("dns:///{host_port}");
             let channel = if matches.use_tls {
-                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-                let creds = if use_test_ca {
+                let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let mut tls_config = GrpcClientTlsConfig::new(crypto_provider);
+                if use_test_ca {
                     let root_certs = RootCertificates::from_pem(std::fs::read_to_string(ca_file)?);
-                    RustlsChannelCredentials::new(
-                        GrpcClientTlsConfig::new()
-                            .with_root_certificates_provider(StaticProvider::new(root_certs)),
-                    )?
-                } else {
-                    RustlsChannelCredentials::new(GrpcClientTlsConfig::new())?
-                };
+                    tls_config =
+                        tls_config.with_root_certificates_provider(StaticProvider::new(root_certs));
+                }
+                let creds = RustlsChannelCredentials::new(tls_config)?;
                 let mut builder = Channel::builder(&target, Arc::new(creds), grpc_tokio::runtime());
                 let authority = matches
                     .server_host_override

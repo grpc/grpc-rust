@@ -32,17 +32,16 @@
 //! # Key Concepts
 //!
 //! - **[`Server`]:** The main entry point for server-side gRPC operations.
-//! - **[`Listener`]:** A bound gRPC transport listener that accepts incoming
+//! - **[`Listener`]:** A gRPC transport listener that accepts incoming
 //!   connections for a [`Server`] to serve, e.g. [`Http2Listener`].
 //! - **[`Handle`]:** A trait implemented by services to handle incoming RPCs.
 //!
 //! # Listeners and Runtimes
 //!
-//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections) and is
-//! bound as soon as it is created, so its [`local_addr`](Listener::local_addr)
-//! is available before serving. Some listeners, like [`Http2Listener`], are
-//! built on top of a socket that the application binds and configures (e.g. a
-//! [`std::net::TcpListener`]); others need no socket at all.
+//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections). Some
+//! listeners, like [`Http2Listener`], wrap a socket that the application has
+//! already bound and configured (e.g. a [`std::net::TcpListener`]); others
+//! need no socket at all.
 //!
 //! Each listener is created with a [`GrpcRuntime`], which it uses to accept
 //! and drive its connections. A [`Server`] has no runtime of its own, so a
@@ -66,6 +65,7 @@ use std::time::Instant;
 
 use tokio::sync::watch;
 
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -81,7 +81,6 @@ pub mod builder;
 pub mod descriptor;
 pub(crate) mod http2_config;
 pub mod interceptor;
-mod listener_address;
 pub(crate) mod router;
 pub mod service;
 pub(crate) mod transport;
@@ -90,9 +89,6 @@ use boxed::ArcHandler;
 use builder::ServerBuilder;
 pub use http2_config::Http2Config;
 use interceptor::Identity;
-pub use listener_address::ListenerAddress;
-pub use listener_address::TcpAddress;
-pub use listener_address::UnixListenerAddress;
 pub use transport::hyper::Http2Listener;
 pub use transport::hyper::Http2ListenerBuilder;
 
@@ -145,10 +141,10 @@ mod sealed {
     impl Sealed for crate::server::transport::hyper::Http2Listener {}
 }
 
-/// A bound gRPC transport listener that yields incoming connections.
+/// A gRPC transport listener that yields incoming connections.
 ///
-/// A listener is bound when it is created, and carries the [`GrpcRuntime`]
-/// used to drive the connections it accepts.
+/// A listener carries the [`GrpcRuntime`] used to drive the connections it
+/// accepts.
 ///
 /// # Shutdown and drop semantics
 ///
@@ -179,7 +175,7 @@ pub trait Listener: sealed::Sealed + Send + Sync + 'static {
     fn runtime(&self, token: SealedToken) -> &GrpcRuntime;
 
     /// Returns the address this listener is bound to.
-    fn local_addr(&self) -> &dyn ListenerAddress;
+    fn local_address(&self) -> &ArcAddress;
 }
 
 /// A connection accepted by a [`Listener`] that can serve RPCs.
@@ -622,7 +618,6 @@ impl Trailers {
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -633,11 +628,12 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::core::Address;
+    use crate::core::TcpAddress;
     use crate::core::test_connection_info;
     use crate::credentials::LocalServerCredentials;
     use crate::credentials::ServerCredentials;
     use crate::rt::test_runtime;
-    use crate::server::TcpAddress;
     /// A mock connection with one RPC in flight. It finishes only when the test
     /// sends on its finish sender, even after [`graceful_shutdown`], which it
     /// reports on its shutdown receiver.
@@ -854,14 +850,16 @@ mod tests {
             .unwrap();
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, PartialEq, Eq, Hash)]
     struct MockListenerAddress;
 
-    impl ListenerAddress for MockListenerAddress {
-        fn network(&self) -> &str {
-            "mock"
+    impl std::fmt::Display for MockListenerAddress {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("mock")
         }
     }
+
+    impl Address for MockListenerAddress {}
 
     /// A mock listener that records when it is dropped via an atomic flag,
     /// and yields [`MockTransport`]s from a channel.
@@ -915,8 +913,10 @@ mod tests {
             &self.runtime
         }
 
-        fn local_addr(&self) -> &dyn ListenerAddress {
-            &MockListenerAddress
+        fn local_address(&self) -> &ArcAddress {
+            static ADDR: std::sync::LazyLock<ArcAddress> =
+                std::sync::LazyLock::new(|| ArcAddress::new(MockListenerAddress));
+            &ADDR
         }
     }
 
@@ -1171,8 +1171,10 @@ mod tests {
                 &self.0
             }
 
-            fn local_addr(&self) -> &dyn ListenerAddress {
-                &MockListenerAddress
+            fn local_address(&self) -> &ArcAddress {
+                static ADDR: std::sync::LazyLock<ArcAddress> =
+                    std::sync::LazyLock::new(|| ArcAddress::new(MockListenerAddress));
+                &ADDR
             }
         }
 
@@ -1196,10 +1198,10 @@ mod tests {
             .with_config(config)
             .build();
 
-        let local_addr = listener.local_addr();
-        let tcp_addr = (local_addr as &dyn Any)
+        let local_addr = listener.local_address();
+        let tcp_addr = local_addr
             .downcast_ref::<TcpAddress>()
             .expect("expected TcpAddress");
-        assert!(tcp_addr.0.port() > 0);
+        assert!(tcp_addr.socket_addr().port() > 0);
     }
 }

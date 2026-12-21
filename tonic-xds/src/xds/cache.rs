@@ -38,6 +38,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::client::endpoint::XdsEndpoint;
+use crate::xds::resource::route_config::RouteConfigMetadata;
 use crate::xds::resource::{ClusterResource, EndpointsResource, RouteConfigResource};
 
 /// A resolved cluster within an [`XdsConfig`]: its CDS resource is valid and
@@ -117,6 +118,8 @@ pub struct XdsConfigError(pub(crate) Arc<str>);
 /// failed.
 #[derive(Clone, Debug)]
 pub struct XdsConfig {
+    /// Metadata of the listener that supplied or selected `route_config`.
+    pub(crate) listener_metadata: Arc<RouteConfigMetadata>,
     pub(crate) route_config: Arc<RouteConfigResource>,
     /// Index into `route_config.virtual_hosts` matching the channel's target authority.
     pub(crate) virtual_host_index: usize,
@@ -139,6 +142,7 @@ impl XdsConfig {
 
     fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.route_config, &other.route_config)
+            && Arc::ptr_eq(&self.listener_metadata, &other.listener_metadata)
             && self.virtual_host_index == other.virtual_host_index
             && self.clusters.len() == other.clusters.len()
             && self
@@ -310,6 +314,14 @@ impl XdsCache {
         self.config_tx.borrow().clone()
     }
 
+    /// Keep the same listener generation across synthetic RDS/CDS/EDS updates.
+    #[cfg(test)]
+    pub(crate) fn test_listener_metadata(&self) -> Arc<RouteConfigMetadata> {
+        self.current()
+            .map(|config| Arc::clone(&config.listener_metadata))
+            .unwrap_or_default()
+    }
+
     /// Publishes `route_config` immediately for pure route-matching / mock
     /// tests, pinning virtual host `0` and populating stub CDS + empty EDS
     /// resources for every referenced cluster.
@@ -343,6 +355,7 @@ impl XdsCache {
             })
             .collect();
         self.publish(Arc::new(XdsConfig {
+            listener_metadata: self.test_listener_metadata(),
             route_config,
             virtual_host_index: 0,
             clusters,
@@ -486,6 +499,7 @@ mod tests {
         let c1 = make_cluster("cluster-1", LbPolicy::RoundRobin);
         let ep1 = make_endpoints("cluster-1");
         let cfg = Arc::new(XdsConfig {
+            listener_metadata: Default::default(),
             route_config: Arc::clone(&rc),
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -504,6 +518,7 @@ mod tests {
 
         // Identical pointer-equal snapshot must not wake watcher.
         let duplicate_cfg = Arc::new(XdsConfig {
+            listener_metadata: Arc::clone(&cfg.listener_metadata),
             route_config: rc,
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -563,6 +578,7 @@ mod tests {
             })
         };
         let config = XdsConfig {
+            listener_metadata: Default::default(),
             route_config: make_route_config("rc-1"),
             virtual_host_index: 0,
             clusters: HashMap::from([

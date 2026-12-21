@@ -477,13 +477,10 @@ impl XdsChannelBuilder {
 
     /// Registers a [`PreRouteInterceptor`] that runs before route selection.
     ///
-    /// The routing layer takes a `RouteConfiguration` snapshot for each request;
-    /// when an interceptor is registered, it is invoked inline against that
-    /// snapshot before matching, and may mutate request headers (using the
-    /// config's [`RouteConfigMetadata`](crate::RouteConfigMetadata)) so the
-    /// router matches on the result. This enables config-driven request
-    /// transformation such as computing a partition/shard key and injecting a
-    /// routing header. The interceptor and the router observe the same snapshot.
+    /// The interceptor runs once per request, with the listener and route
+    /// metadata from the same snapshot the router uses. It may change headers
+    /// before matching or attach typed extensions for downstream attempts.
+    /// See [`PreRouteContext`](crate::PreRouteContext).
     #[must_use]
     pub fn with_pre_route_interceptor(mut self, interceptor: Arc<dyn PreRouteInterceptor>) -> Self {
         self.pre_route = Some(interceptor);
@@ -1711,6 +1708,7 @@ mod tests {
         endpoints: Arc<EndpointsResource>,
     ) {
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: make_test_route_config(cluster_name),
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -2103,6 +2101,7 @@ mod tests {
         // note. Once EDS recovers, the new balancer connects every endpoint
         // again.
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: make_test_route_config(cluster_name),
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -2386,6 +2385,7 @@ mod tests {
 
         // 1. Per-cluster CDS/EDS failure surfaces UNAVAILABLE.
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: make_test_route_config(cluster_name),
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -2769,6 +2769,7 @@ mod tests {
         let cache = Arc::new(XdsCache::new());
         let publish = |max_requests| {
             cache.publish(Arc::new(XdsConfig {
+                listener_metadata: cache.test_listener_metadata(),
                 route_config: Arc::clone(&route_config),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
@@ -2932,6 +2933,117 @@ mod tests {
         ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
             Poll::Ready(self.0.take().map(|b| Ok(http_body::Frame::data(b))))
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_route_extensions_reach_grpc_and_generic_retries() {
+        use crate::{PreRouteContext, SharedBody};
+        use http::{HeaderMap, Request, Response};
+        use std::io;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        #[derive(Clone)]
+        struct Key(&'static str);
+
+        #[derive(Clone)]
+        struct CallState {
+            key: &'static str,
+            attempts: Arc<Mutex<Vec<HeaderMap>>>,
+        }
+
+        struct Prepare;
+        impl PreRouteInterceptor for Prepare {
+            fn on_request(&self, context: &mut PreRouteContext<'_>) {
+                assert_eq!(context.method(), http::Method::POST);
+                assert_eq!(context.uri(), "/pkg.Service/Call?query=1");
+                let key = context.extensions().get::<Key>().unwrap().0;
+                context.extensions_mut().insert(CallState {
+                    key,
+                    attempts: Default::default(),
+                });
+            }
+        }
+
+        struct FailFirst;
+        impl<B: Send + 'static> ClusterChannelFactory<Request<B>, Response<TonicBody>> for FailFirst {
+            fn make(
+                &self,
+                _: &str,
+                _: ClusterWatches,
+                connect: ConnectSignal,
+            ) -> ClusterChannel<Request<B>, Response<TonicBody>> {
+                let service = tower::service_fn(|mut req: Request<B>| -> BoxFuture<_> {
+                    // Consuming the extension on one attempt must not remove it
+                    // from the retry layer's copy of the request.
+                    let state = req.extensions_mut().remove::<CallState>().unwrap();
+                    assert_eq!(req.extensions().get::<Key>().unwrap().0, state.key);
+                    let first = {
+                        let mut attempts = state.attempts.lock().unwrap();
+                        attempts.push(req.into_parts().0.headers);
+                        attempts.len() == 1
+                    };
+                    Box::pin(async move {
+                        if first {
+                            return Err(io::Error::from(io::ErrorKind::ConnectionRefused).into());
+                        }
+                        let mut response = Response::new(TonicBody::empty());
+                        response.extensions_mut().insert(state);
+                        Ok(response)
+                    })
+                });
+                ClusterChannel::from_service(service, connect)
+            }
+        }
+
+        async fn check<B>(
+            channel: super::XdsTransportChannel<B, TonicBody>,
+            body: B,
+            key: &'static str,
+            grpc: bool,
+        ) {
+            let request = Request::post("/pkg.Service/Call?query=1")
+                .header("x-original", "value")
+                .extension(Key(key))
+                .body(body)
+                .unwrap();
+            let headers = request.headers().clone();
+            let response = tokio::time::timeout(Duration::from_secs(1), channel.oneshot(request))
+                .await
+                .unwrap()
+                .unwrap();
+            let state = response.extensions().get::<CallState>().unwrap();
+            assert_eq!(state.key, key);
+            let mut retry_headers = headers.clone();
+            if grpc {
+                retry_headers.insert("grpc-previous-rpc-attempts", "1".parse().unwrap());
+            }
+            assert_eq!(*state.attempts.lock().unwrap(), [headers, retry_headers]);
+        }
+
+        let cache = Arc::new(XdsCache::new());
+        cache.publish_route_config_for_test(make_test_route_config("test-cluster"));
+        let builder =
+            XdsChannelBuilder::new(test_config()).with_pre_route_interceptor(Arc::new(Prepare));
+        let grpc = builder.build_channel_with_factory(
+            test_runtime_parts(&cache),
+            Arc::new(FailFirst),
+            super::grpc_endpoint_request,
+            Arc::new(RetrySharedConfig::grpc_default()),
+            DeadlinePolicy::grpc(),
+            None,
+        );
+        check(grpc, TonicBody::empty(), "grpc", true).await;
+
+        let generic = builder.build_channel_with_factory(
+            test_runtime_parts(&cache),
+            Arc::new(FailFirst),
+            |req: Request<SharedBody<TestBody>>| req,
+            Arc::new(RetrySharedConfig::connection_default()),
+            DeadlinePolicy::headers_only(),
+            None,
+        );
+        check(generic, TestBody(None), "generic", false).await;
     }
 
     /// Endpoint that replies with a fixed `x-echo` marker header.

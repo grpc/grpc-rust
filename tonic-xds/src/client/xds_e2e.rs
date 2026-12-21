@@ -226,6 +226,83 @@ mod test {
         let _ = backend.shutdown.send(());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_route_tracks_inline_and_watched_listener_metadata() {
+        use crate::{PreRouteContext, PreRouteInterceptor, RouteConfigMetadata};
+        use envoy_types::pb::envoy::config::core::v3::Metadata;
+        use envoy_types::pb::google::protobuf::Any;
+        use std::sync::Mutex;
+
+        fn metadata(version: u32) -> Metadata {
+            let value = Any {
+                type_url: "type.googleapis.com/google.protobuf.UInt32Value".into(),
+                value: UInt32Value { value: version }.encode_to_vec(),
+            };
+            Metadata {
+                typed_filter_metadata: HashMap::from([("version".into(), value)]),
+                ..Default::default()
+            }
+        }
+
+        #[derive(Default)]
+        struct Capture(Mutex<(Option<u32>, Option<u32>)>);
+
+        impl PreRouteInterceptor for Capture {
+            fn on_request(&self, context: &mut PreRouteContext<'_>) {
+                let version = |metadata: &RouteConfigMetadata| {
+                    metadata
+                        .typed_filter_metadata("version")
+                        .map(|entry| UInt32Value::decode(entry.value).unwrap().value)
+                };
+                *self.0.lock().unwrap() = (
+                    version(context.listener_metadata()),
+                    version(context.route_metadata()),
+                );
+            }
+        }
+
+        let backend = spawn_greeter_server("backend", None, None).await.unwrap();
+        let (control_plane, cp_addr) = start_control_plane().await;
+        configure_route(control_plane.get_service(), "svc", backend.addr);
+        let mut route = config::build_route_config("rc", "svc-cluster");
+        route.metadata = Some(metadata(10));
+        serve_route_config(&control_plane, route);
+
+        let capture = Arc::new(Capture::default());
+        let channel = builder_for(cp_addr, "svc")
+            .with_pre_route_interceptor(capture.clone())
+            .build_grpc_channel()
+            .unwrap();
+        let mut client = GreeterClient::new(channel);
+        let inline = config::build_inline_listener("svc", "svc-cluster");
+        let watched = config::build_rds_listener("svc", "rc");
+        let mut previous = (None, None);
+        for (mut listener, expected) in [
+            (inline, (Some(1), None)),
+            (watched.clone(), (Some(2), Some(10))),
+            // Only LDS changes: the same RDS and cluster resources stay live.
+            (watched.clone(), (Some(3), Some(10))),
+            (watched, (None, Some(10))),
+        ] {
+            listener.metadata = expected.0.map(metadata);
+            control_plane.get_service().set_xds_config(
+                &config::AdsTypeUrl::Lds,
+                HashMap::from([("svc".into(), listener)]),
+            );
+            say_until(&mut client, "world", |reply| {
+                let seen = *capture.0.lock().unwrap();
+                assert!(
+                    seen == previous || seen == expected,
+                    "mixed snapshot: {seen:?}"
+                );
+                seen == expected && reply.as_ref().is_ok_and(|s| s == "backend: world")
+            })
+            .await;
+            previous = expected;
+        }
+        let _ = backend.shutdown.send(());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn xds_channel_e2e_uds_control_plane_routes_to_backend() {

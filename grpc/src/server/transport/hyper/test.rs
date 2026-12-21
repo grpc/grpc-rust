@@ -54,6 +54,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::Http2Listener;
+use crate::core::Address;
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -75,13 +77,9 @@ use crate::rt::StreamEndpoint;
 use crate::rt::hyper_wrapper::HyperCompatExec;
 use crate::rt::hyper_wrapper::HyperStream;
 use crate::rt::test_runtime;
-use crate::server::BoxedRecvStream;
 use crate::server::CallOptions;
-use crate::server::DynHandle;
-use crate::server::DynSendStream;
 use crate::server::Handle;
 use crate::server::Listener;
-use crate::server::ListenerAddress;
 use crate::server::RecvStream;
 use crate::server::RequestHeaders;
 use crate::server::ResponseHeaders;
@@ -91,6 +89,7 @@ use crate::server::SendStream;
 use crate::server::Server;
 use crate::server::Trailers;
 use crate::server::Transport;
+use crate::server::boxed::ArcHandler;
 use crate::server::http2_config::Http2Config;
 use crate::status::StatusCodeError;
 use crate::status::StatusError;
@@ -179,31 +178,40 @@ pub fn valid_grpc_request() -> Request<Empty<Bytes>> {
 /// Creates a connected `(server, client)` endpoint pair over an in-memory stream.
 pub fn endpoint_pair() -> (BoxEndpoint, BoxEndpoint) {
     let (server, client) = duplex(64 * 1024);
+    let server_addr = ArcAddress::new(TestEndpointAddress("server"));
+    let client_addr = ArcAddress::new(TestEndpointAddress("client"));
     (
         Box::new(StreamEndpoint::new(
             server,
-            "server".into(),
-            "client".into(),
-            "test",
+            server_addr.clone(),
+            client_addr.clone(),
         )),
-        Box::new(StreamEndpoint::new(
-            client,
-            "client".into(),
-            "server".into(),
-            "test",
-        )),
+        Box::new(StreamEndpoint::new(client, client_addr, server_addr)),
     )
 }
 
-/// Local address of an [`EndpointsListener`], which has no socket.
-#[derive(Debug)]
-struct InMemoryAddress;
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TestEndpointAddress(&'static str);
 
-impl ListenerAddress for InMemoryAddress {
-    fn network(&self) -> &str {
-        "inmemory"
+impl std::fmt::Display for TestEndpointAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
 }
+
+impl Address for TestEndpointAddress {}
+
+/// Local address of an [`EndpointsListener`], which has no socket.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct InMemoryAddress;
+
+impl std::fmt::Display for InMemoryAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inmemory")
+    }
+}
+
+impl Address for InMemoryAddress {}
 
 /// An [`EndpointListener`] that yields the endpoints sent on its channel. Once
 /// the sender is dropped, `accept` waits forever, like a real listener with no
@@ -219,8 +227,10 @@ impl EndpointListener for EndpointsListener {
         }
     }
 
-    fn local_addr(&self) -> &dyn ListenerAddress {
-        &InMemoryAddress
+    fn local_address(&self) -> &ArcAddress {
+        static ADDR: std::sync::LazyLock<ArcAddress> =
+            std::sync::LazyLock::new(|| ArcAddress::new(InMemoryAddress));
+        &ADDR
     }
 }
 
@@ -314,18 +324,17 @@ struct HangingHandler {
     dropped: mpsc::UnboundedSender<()>,
 }
 
-#[crate::async_trait]
-impl DynHandle for HangingHandler {
-    async fn dyn_handle(
+impl Handle for HangingHandler {
+    async fn handle(
         &self,
         _headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        _rx: BoxedRecvStream,
+        tx: &mut impl SendStream,
+        _rx: impl RecvStream + 'static,
     ) -> Trailers {
         let _drop_guard = NotifyOnDrop(self.dropped.clone());
         if self.send_headers {
-            tx.dyn_send(
+            tx.send(
                 ResponseStreamItem::Headers(ResponseHeaders::default()),
                 SendOptions::default(),
             )
@@ -370,7 +379,7 @@ async fn keep_alive_closes_connection_when_client_stops_responding() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(DummyHandle), SealedToken));
 
     // Send the HTTP/2 client preface and an empty SETTINGS frame, then never
     // read again, so the server's pings are never acked.
@@ -401,7 +410,7 @@ async fn keep_alive_keeps_responsive_connection_open() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
     send_req.ready().await.unwrap();
 
@@ -433,7 +442,7 @@ async fn send_message_without_headers_auto_flushes_headers_and_delivers_messages
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let handler = Arc::new(StreamMessagesWithoutHeadersHandle { count: 3 });
+    let handler = ArcHandler::new(StreamMessagesWithoutHeadersHandle { count: 3 });
     let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
@@ -488,19 +497,18 @@ async fn oversize_request_message_surfaces_recv_error_to_handler() {
     let listener = listener_with_config(accept_rx, creds, config);
 
     // Handler that reads a message from rx and returns its own status when
-    // `rx.dyn_next` yields `Some(Err(StreamError))`.
+    // `rx.recv` yields `Some(Err(StreamError))`.
     struct ReadOnceHandler;
-    #[crate::async_trait]
-    impl DynHandle for ReadOnceHandler {
-        async fn dyn_handle(
+    impl Handle for ReadOnceHandler {
+        async fn handle(
             &self,
             _headers: RequestHeaders,
             _options: CallOptions,
-            _tx: &mut dyn DynSendStream,
-            mut rx: BoxedRecvStream,
+            _tx: &mut impl SendStream,
+            mut rx: impl RecvStream + 'static,
         ) -> Trailers {
             let mut msg = BytesCapture::new();
-            match rx.dyn_next(&mut msg).await {
+            match rx.recv(&mut msg).await {
                 Some(Ok(())) => Trailers::new(Ok(())),
                 Some(Err(StreamError)) => Trailers::new(Err(StatusError::new(
                     StatusCodeError::Internal,
@@ -517,7 +525,7 @@ async fn oversize_request_message_surfaces_recv_error_to_handler() {
     let (server_ep, endpoint) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(ReadOnceHandler), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(ReadOnceHandler), SealedToken));
     let (mut sender, client_conn) = ClientHttp2Builder::new(HyperCompatExec { inner: rt.clone() })
         .handshake::<_, Full<Bytes>>(HyperStream::new(endpoint))
         .await
@@ -569,7 +577,7 @@ async fn oversize_request_message_surfaces_recv_error_to_handler() {
 async fn client_rst_stream_before_headers_cancels_handler() {
     let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
     let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel();
-    let handler = Arc::new(HangingHandler {
+    let handler = ArcHandler::new(HangingHandler {
         send_headers: false,
         entered: entered_tx,
         dropped: dropped_tx,
@@ -621,7 +629,7 @@ async fn client_rst_stream_before_headers_cancels_handler() {
 async fn client_rst_stream_after_headers_cancels_handler() {
     let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
     let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel();
-    let handler = Arc::new(HangingHandler {
+    let handler = ArcHandler::new(HangingHandler {
         send_headers: true,
         entered: entered_tx,
         dropped: dropped_tx,
@@ -669,12 +677,12 @@ async fn client_rst_stream_after_headers_cancels_handler() {
 }
 
 /// Verifies that dropping `HyperServingConnection` (e.g. when `max_connection_age_grace`
-/// expires or the server shuts down) aborts all in-flight spawned `dyn_handle` tasks.
+/// expires or the server shuts down) aborts all in-flight spawned handler tasks.
 #[tokio::test(start_paused = true)]
 async fn dropping_serving_connection_cancels_in_flight_handler() {
     let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
     let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel();
-    let handler = Arc::new(HangingHandler {
+    let handler = ArcHandler::new(HangingHandler {
         send_headers: true,
         entered: entered_tx,
         dropped: dropped_tx,
@@ -758,14 +766,13 @@ async fn dropping_serving_connection_cancels_in_flight_handler() {
 /// trailers-only error.
 struct CustomTrailersHandler;
 
-#[crate::async_trait]
-impl DynHandle for CustomTrailersHandler {
-    async fn dyn_handle(
+impl Handle for CustomTrailersHandler {
+    async fn handle(
         &self,
         headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        _rx: BoxedRecvStream,
+        tx: &mut impl SendStream,
+        _rx: impl RecvStream + 'static,
     ) -> Trailers {
         let mut trailer_meta = MetadataMap::new();
         trailer_meta.insert("x-custom-trailer", "trailer-val".parse().unwrap());
@@ -776,14 +783,14 @@ impl DynHandle for CustomTrailersHandler {
 
         match headers.method_name() {
             "/test.Service/StreamingOk" => {
-                tx.dyn_send(
+                tx.send(
                     ResponseStreamItem::Headers(ResponseHeaders::default()),
                     SendOptions::default(),
                 )
                 .await
                 .unwrap();
                 let msg = TestSendMessage::new(Bytes::from_static(b"hello"));
-                tx.dyn_send(ResponseStreamItem::Message(&msg), SendOptions::default())
+                tx.send(ResponseStreamItem::Message(&msg), SendOptions::default())
                     .await
                     .unwrap();
                 Trailers::new(Ok(())).with_metadata(trailer_meta)
@@ -806,7 +813,7 @@ async fn custom_trailer_metadata_preserved_on_streaming_response() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(CustomTrailersHandler), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -856,7 +863,7 @@ async fn custom_trailer_metadata_preserved_on_trailers_only_response() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(CustomTrailersHandler), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -907,7 +914,7 @@ async fn custom_trailer_metadata_preserved_on_error_response() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(CustomTrailersHandler), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(CustomTrailersHandler), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -963,14 +970,13 @@ async fn custom_trailer_metadata_preserved_on_error_response() {
 async fn outgoing_reserved_headers_stripped_and_messages_delivered() {
     struct ReservedHeadersHandler;
 
-    #[crate::async_trait]
-    impl DynHandle for ReservedHeadersHandler {
-        async fn dyn_handle(
+    impl Handle for ReservedHeadersHandler {
+        async fn handle(
             &self,
             _headers: RequestHeaders,
             _options: CallOptions,
-            tx: &mut dyn DynSendStream,
-            _rx: BoxedRecvStream,
+            tx: &mut impl SendStream,
+            _rx: impl RecvStream + 'static,
         ) -> Trailers {
             let mut meta = MetadataMap::new();
             meta.insert("grpc-status", "0".parse().unwrap());
@@ -980,7 +986,7 @@ async fn outgoing_reserved_headers_stripped_and_messages_delivered() {
             let mut resp_headers = ResponseHeaders::default();
             *resp_headers.metadata_mut() = meta;
 
-            tx.dyn_send(
+            tx.send(
                 ResponseStreamItem::Headers(resp_headers),
                 SendOptions::default(),
             )
@@ -989,7 +995,7 @@ async fn outgoing_reserved_headers_stripped_and_messages_delivered() {
 
             for i in 0..3 {
                 let msg = TestSendMessage::new(Bytes::from(format!("msg-{i}")));
-                tx.dyn_send(ResponseStreamItem::Message(&msg), SendOptions::default())
+                tx.send(ResponseStreamItem::Message(&msg), SendOptions::default())
                     .await
                     .unwrap();
             }
@@ -1006,7 +1012,8 @@ async fn outgoing_reserved_headers_stripped_and_messages_delivered() {
     let (server_ep, endpoint) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(ReservedHeadersHandler), SealedToken));
+    let server_task =
+        tokio::spawn(conn.serve(ArcHandler::new(ReservedHeadersHandler), SealedToken));
     let (mut sender, client_task) = connect_client(endpoint, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1294,14 +1301,13 @@ async fn malformed_bin_header_returns_internal_error_without_invoking_handler() 
     let handler_called_clone = handler_called.clone();
 
     struct TrackingHandler(Arc<AtomicBool>);
-    #[crate::async_trait]
-    impl DynHandle for TrackingHandler {
-        async fn dyn_handle(
+    impl Handle for TrackingHandler {
+        async fn handle(
             &self,
             _headers: RequestHeaders,
             _options: CallOptions,
-            _tx: &mut dyn DynSendStream,
-            _rx: BoxedRecvStream,
+            _tx: &mut impl SendStream,
+            _rx: impl RecvStream + 'static,
         ) -> Trailers {
             self.0.store(true, Ordering::SeqCst);
             Trailers::new(Ok(()))
@@ -1311,7 +1317,7 @@ async fn malformed_bin_header_returns_internal_error_without_invoking_handler() 
     let (server_ep, endpoint) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let handler = Arc::new(TrackingHandler(handler_called_clone));
+    let handler = ArcHandler::new(TrackingHandler(handler_called_clone));
     let server_task = tokio::spawn(conn.serve(handler, SealedToken));
     let (mut sender, client_task) = connect_client(endpoint, &rt).await.unwrap();
 
@@ -1386,7 +1392,7 @@ async fn request_reserved_headers_extracted_and_filtered_from_metadata() {
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
     let (headers_tx, headers_rx) = oneshot::channel();
-    let handler = Arc::new(CaptureRequestHeadersHandle {
+    let handler = ArcHandler::new(CaptureRequestHeadersHandle {
         tx: Mutex::new(Some(headers_tx)),
     });
     let server_task = tokio::spawn(conn.serve(handler, SealedToken));
@@ -1451,26 +1457,25 @@ async fn response_content_type_overwritten_when_handler_sets_it() {
     /// Sets its own `content-type` and an `x-echo` header on the response.
     struct ContentTypeOverrideHandle;
 
-    #[crate::async_trait]
-    impl DynHandle for ContentTypeOverrideHandle {
-        async fn dyn_handle(
+    impl Handle for ContentTypeOverrideHandle {
+        async fn handle(
             &self,
             _headers: RequestHeaders,
             _options: CallOptions,
-            tx: &mut dyn DynSendStream,
-            _rx: BoxedRecvStream,
+            tx: &mut impl SendStream,
+            _rx: impl RecvStream + 'static,
         ) -> Trailers {
             let mut resp_md = MetadataMap::new();
             resp_md.insert("content-type", "application/grpc+override".parse().unwrap());
             resp_md.insert("x-echo", "ok".parse().unwrap());
-            tx.dyn_send(
+            tx.send(
                 ResponseStreamItem::Headers(ResponseHeaders::default().with_metadata(resp_md)),
                 SendOptions::default(),
             )
             .await
             .unwrap();
             let msg = TestSendMessage::new(Bytes::from_static(b"reply"));
-            tx.dyn_send(ResponseStreamItem::Message(&msg), SendOptions::default())
+            tx.send(ResponseStreamItem::Message(&msg), SendOptions::default())
                 .await
                 .unwrap();
             Trailers::new(Ok(()))
@@ -1483,7 +1488,8 @@ async fn response_content_type_overwritten_when_handler_sets_it() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(ContentTypeOverrideHandle), SealedToken));
+    let server_task =
+        tokio::spawn(conn.serve(ArcHandler::new(ContentTypeOverrideHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1538,7 +1544,7 @@ async fn invalid_content_type_rejected_with_unsupported_media_type() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1573,7 +1579,7 @@ async fn invalid_method_rejected_with_method_not_allowed() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1608,7 +1614,7 @@ async fn unsupported_grpc_encoding_rejected_with_unimplemented() {
     let (server_ep, client_ep) = endpoint_pair();
     accept_tx.send(server_ep).unwrap();
     let conn = listener.accept(SealedToken).await.unwrap();
-    let server_task = tokio::spawn(conn.serve(Arc::new(DummyHandle), SealedToken));
+    let server_task = tokio::spawn(conn.serve(ArcHandler::new(DummyHandle), SealedToken));
     let (mut send_req, client_task) = connect_client(client_ep, &rt).await.unwrap();
 
     let req = Request::builder()
@@ -1664,6 +1670,8 @@ impl Handle for CaptureConnectionInfoHandle {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_listener_reports_unix_connection_info_to_handler() {
+    use crate::core::UnixAddress;
+
     let rt = test_runtime();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hyper.sock");
@@ -1676,7 +1684,7 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
     .unwrap()
     .build();
     let (info_tx, info_rx) = oneshot::channel();
-    let handler = Arc::new(CaptureConnectionInfoHandle {
+    let handler = ArcHandler::new(CaptureConnectionInfoHandle {
         tx: Mutex::new(Some(info_tx)),
     });
 
@@ -1701,10 +1709,17 @@ async fn unix_listener_reports_unix_connection_info_to_handler() {
     let info = info_rx.await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(info.local_address().network_type, "unix");
-    assert_eq!(info.remote_address().network_type, "unix");
-    assert_eq!(&*info.local_address().address, path.to_str().unwrap());
-    assert_eq!(&*info.remote_address().address, "");
+    assert_eq!(
+        info.local_address()
+            .downcast_ref::<UnixAddress>()
+            .and_then(|a| a.as_pathname()),
+        Some(path.as_path())
+    );
+    assert!(
+        info.remote_address()
+            .downcast_ref::<UnixAddress>()
+            .is_some_and(|a| a.is_unnamed())
+    );
 
     drop(resp);
     drop(send_req);

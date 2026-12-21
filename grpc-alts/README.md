@@ -1,6 +1,6 @@
 # grpc-alts
 
-[ALTS](Application Layer Transport Security) channel and server credentials
+[ALTS] (Application Layer Transport Security) channel and server credentials
 for [`grpc`](../grpc).
 
 ALTS is a mutual authentication and transport encryption system developed by

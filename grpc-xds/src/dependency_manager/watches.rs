@@ -109,11 +109,6 @@ impl Watches {
         self.dns.reconcile(&required.dns_targets);
     }
 
-    /// Triggers re-resolution on every active LogicalDNS watch (gRFC A74).
-    pub(super) fn resolve_all_dns(&mut self) {
-        self.dns.resolve_all();
-    }
-
     /// Applies one pass of DNS work and reports whether it yielded any updates.
     pub(super) fn poll_dns_updates(&mut self, cx: &mut Context<'_>) -> bool {
         self.dns.poll_updates(cx)
@@ -219,10 +214,11 @@ mod tests {
     use std::sync::Arc;
     use std::task::Waker;
 
+    use grpc::__unstable::client::name_resolution::ResolverBuilder;
     use grpc::rt::test_runtime;
 
-    use super::super::dns::test_dns::FakeDns;
     use super::*;
+    use crate::dependency_manager::FakeDns;
 
     fn names<V>(map: &HashMap<String, V>) -> Vec<&str> {
         let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
@@ -237,8 +233,8 @@ mod tests {
         }
     }
 
-    fn test_watches(dns: Option<Arc<FakeDns>>) -> Watches {
-        Watches::new(DnsWatches::with_fake(
+    fn test_watches(dns: Option<Arc<dyn ResolverBuilder>>) -> Watches {
+        Watches::new(DnsWatches::new(
             test_runtime(),
             "example.com:443".to_owned(),
             dns,
@@ -277,7 +273,7 @@ mod tests {
             ..Default::default()
         };
         let none = RequiredWatches::default();
-        let mut watches = test_watches(Some(Arc::clone(&dns)));
+        let mut watches = test_watches(Some(dns.clone()));
         let mut cx = Context::from_waker(Waker::noop());
 
         // Results scheduled synchronously on build are discarded if the watches
@@ -294,8 +290,7 @@ mod tests {
         watches.reconcile(&client, &none);
         assert!(!watches.poll_dns_updates(&mut cx));
 
-        // Dropping a FailedToStart watch before polling also drops its pending
-        // construction error.
+        // A pending construction error is discarded the same way.
         let mut watches = test_watches(None);
         watches.reconcile(&client, &two_targets);
         watches.reconcile(&client, &none);

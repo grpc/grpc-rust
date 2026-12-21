@@ -23,6 +23,7 @@ protobuf-well-known-types = { workspace = true }
 bytes = { workspace = true, default-features = true }
 grpc = { workspace = true, features = ["__internal", "__unstable"] }
 grpc-rustls = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, default-features = true }
 xds-client = { workspace = true, features = ["codegen-prost"] }
@@ -32,7 +33,6 @@ rand = { workspace = true, features = ["thread_rng"] }
 [dev-dependencies]
 grpc = { workspace = true, features = ["__internal-test-utils"] }
 grpc-tokio = { workspace = true, default-features = true }
-rustls = { workspace = true, features = ["aws_lc_rs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 xds-client = { workspace = true, features = ["test-util"] }
 xds-test-util = { workspace = true }

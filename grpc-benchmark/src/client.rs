@@ -138,7 +138,8 @@ impl BenchmarkClient {
         // Check and set security options.
         let mut authority: Option<String> = None;
         let credentials = if let Some(params) = &config.security_params {
-            let mut tls_config = ClientTlsConfig::new();
+            let mut tls_config =
+                ClientTlsConfig::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
             if params.use_test_ca {
                 tls_config = tls_config.with_root_certificates_provider(
                     StaticRootCertificatesProvider::new(RootCertificates::from_pem(CA_PEM)),

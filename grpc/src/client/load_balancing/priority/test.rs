@@ -40,9 +40,9 @@ use crate::client::load_balancing::subchannel::SubchannelUpdate;
 use crate::client::load_balancing::test_utils;
 use crate::client::load_balancing::test_utils::StubPolicyFuncs;
 use crate::client::load_balancing::test_utils::TestEnv;
+use crate::client::load_balancing::test_utils::test_address;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::ResolverUpdateAttributes;
-use crate::core::Address;
 use crate::rt::test_runtime;
 
 impl ChildData {
@@ -186,10 +186,7 @@ async fn advance_time(duration: Duration) {
 /// Helper creating an Endpoint configured with a hierarchical path.
 fn new_test_endpoint(child_name: &str, addr: &str) -> Endpoint {
     let endpoint = Endpoint {
-        addresses: vec![Address {
-            address: addr.to_string().into(),
-            ..Default::default()
-        }],
+        addresses: vec![test_address(addr)],
         ..Default::default()
     };
     endpoint_filtering::set_path_in_endpoint(endpoint, vec![child_name.to_string()])
@@ -211,7 +208,7 @@ fn reg_stub(policy_name: &'static str) {
                 .and_then(|e| e.first())
                 .and_then(|e| e.addresses.first())
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| test_address(""));
             controller.new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone());
             Ok(())
         })),
@@ -844,7 +841,7 @@ async fn work_item_filtering_drops_timer_work_and_forwards_child_work() {
                 .and_then(|e| e.first())
                 .and_then(|e| e.addresses.first())
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| test_address(""));
             controller.new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone());
             // Schedule work from the child policy!
             data.lb_policy_options.work_scheduler.schedule_work(None);
@@ -959,7 +956,7 @@ async fn exit_idle_wakes_only_current_priority() {
                     .and_then(|e| e.first())
                     .and_then(|e| e.addresses.first())
                     .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| test_address(""));
                 controller.new_subchannel(&addr, data.lb_policy_options.work_scheduler.clone());
                 Ok(())
             })),

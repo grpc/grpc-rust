@@ -36,21 +36,18 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use url::Host;
 
-use crate::byte_str::ByteStr;
 use crate::client::name_resolution::ChannelController;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use crate::client::name_resolution::Target;
-use crate::client::name_resolution::backoff::BackoffConfig;
-use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
 use crate::client::name_resolution::backoff::ExponentialBackoff;
 use crate::client::name_resolution::registry::ResolverRegistry;
-use crate::core::Address;
+use crate::core::TcpAddress;
 use crate::rt::BoxedTaskHandle;
 use crate::rt::{self};
 
@@ -114,7 +111,7 @@ pub(crate) struct Builder {}
 struct DnsOptions {
     min_resolution_interval: Duration,
     resolving_timeout: Duration,
-    backoff_config: BackoffConfig,
+    backoff: ExponentialBackoff,
     host: String,
     port: u16,
 }
@@ -138,8 +135,7 @@ impl DnsResolver {
         let runtime = options.runtime.clone();
         let work_scheduler = options.work_scheduler.clone();
         let handle = options.runtime.spawn(Box::pin(async move {
-            let mut backoff = ExponentialBackoff::new(dns_opts.backoff_config.clone())
-                .expect("default exponential config must be valid");
+            let mut backoff = dns_opts.backoff;
             let state = state_copy;
             loop {
                 let mut lookup_fut = dns_client.lookup_host_name(&dns_opts.host);
@@ -228,7 +224,7 @@ impl ResolverBuilder for Builder {
         let dns_opts = DnsOptions {
             min_resolution_interval: get_min_resolution_interval(),
             resolving_timeout: get_resolving_timeout(),
-            backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+            backoff: ExponentialBackoff::default(),
             host,
             port: endpoint.port,
         };
@@ -274,11 +270,7 @@ impl Resolver for DnsResolver {
                 let endpoints: Vec<_> = addrs
                     .iter()
                     .map(|a| Endpoint {
-                        addresses: vec![Address {
-                            network_type: TCP_IP_NETWORK_TYPE,
-                            address: ByteStr::from(a.to_string()),
-                            ..Default::default()
-                        }],
+                        addresses: vec![EndpointAddress::new(TcpAddress::new(*a))],
                         ..Default::default()
                     })
                     .collect();
@@ -376,10 +368,6 @@ fn parse_host_port(host_and_port: &str, default_port: u16) -> Result<Option<Host
 }
 
 fn nop_resolver_for_ip(ip: IpAddr, port: u16, options: ResolverOptions) -> Box<dyn Resolver> {
-    let addr = Address {
-        network_type: TCP_IP_NETWORK_TYPE,
-        address: ByteStr::from(SocketAddr::new(ip, port).to_string()),
-        ..Default::default()
-    };
+    let addr = EndpointAddress::new(TcpAddress::new(SocketAddr::new(ip, port)));
     NopResolver::new_with_addr(addr, options)
 }

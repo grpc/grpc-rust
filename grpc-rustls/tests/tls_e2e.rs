@@ -26,15 +26,12 @@
 //! talking to a TLS-enabled tonic server.
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Once;
 
 use bytes::Buf;
 use bytes::Bytes;
-use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use grpc::StatusError;
 use grpc::async_trait;
 use grpc::client::CallOptions;
@@ -49,6 +46,7 @@ use grpc::client::SendStream as _;
 use grpc::client::Trailers;
 use grpc::core::RecvMessage;
 use grpc::core::SendMessage;
+use grpc::core::TcpAddress;
 use grpc::credentials::CompositeChannelCredentials;
 use grpc::credentials::SecurityLevel;
 use grpc::credentials::call::CallCredentials;
@@ -76,14 +74,6 @@ use echo_pb::EchoRequest;
 use echo_pb::EchoResponse;
 use echo_pb::echo_server::Echo;
 use echo_pb::echo_server::EchoServer;
-
-static INIT: Once = Once::new();
-
-fn init_provider() {
-    INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
-}
 
 #[derive(Debug)]
 struct MockCallCredentials {
@@ -115,8 +105,6 @@ impl CallCredentials for MockCallCredentials {
 
 #[tokio::test]
 async fn grpc_invoke_tonic_unary_tls() {
-    init_provider();
-
     let certs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -151,7 +139,8 @@ async fn grpc_invoke_tonic_unary_tls() {
     // Create the channel.
     let root_certs = RootCertificates::from_pem(ca_cert);
     let root_provider = StaticProvider::new(root_certs);
-    let config = ClientTlsConfig::new().with_root_certificates_provider(root_provider);
+    let config = ClientTlsConfig::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_root_certificates_provider(root_provider);
     let creds = RustlsChannelCredentials::new(config).unwrap();
     let call_creds = Arc::new(MockCallCredentials {
         metadata: vec![("x-test-metadata", "test-value")],
@@ -172,19 +161,17 @@ async fn grpc_invoke_tonic_unary_tls() {
     assert_eq!(resp.message, "hello interop tls");
 
     let connection_info = headers.connection_info();
-    assert_eq!(
-        connection_info.local_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    let local_addr: SocketAddr = connection_info.local_address().address.parse().unwrap();
+    let local_addr = connection_info
+        .local_address()
+        .downcast_ref::<TcpAddress>()
+        .expect("expected TcpAddress")
+        .socket_addr();
     assert_eq!(local_addr.ip(), addr.ip());
     assert_eq!(
-        connection_info.remote_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    assert_eq!(
-        connection_info.remote_address().address.to_string(),
-        addr.to_string()
+        connection_info
+            .remote_address()
+            .downcast_ref::<TcpAddress>(),
+        Some(&TcpAddress::new(addr))
     );
     assert_eq!(connection_info.security_info().security_protocol(), "tls");
     assert_eq!(

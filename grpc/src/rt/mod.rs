@@ -199,10 +199,10 @@ pub(crate) mod unstable {
     use ::tokio::io::AsyncWrite;
     use ::tokio::io::ReadBuf;
 
+    use crate::core::ArcAddress;
     use crate::private;
     use crate::rt::BoxedTaskHandle;
     use crate::rt::Sleep;
-    use crate::server::ListenerAddress;
 
     pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
     pub type BoxEndpoint = Box<dyn GrpcEndpoint>;
@@ -218,7 +218,7 @@ pub(crate) mod unstable {
         async fn accept(&self) -> Result<Box<dyn GrpcEndpoint>, String>;
 
         /// Returns the local address this listener is bound to.
-        fn local_addr(&self) -> &dyn ListenerAddress;
+        fn local_address(&self) -> &ArcAddress;
     }
 
     /// An abstraction over an asynchronous runtime.
@@ -340,9 +340,22 @@ pub(crate) mod unstable {
     }
 
     impl TcpOptions {
+        /// Sets whether `TCP_NODELAY` should be set on the socket.
+        pub fn with_enable_nodelay(mut self, enable_nodelay: bool) -> Self {
+            self.enable_nodelay = enable_nodelay;
+            self
+        }
+
         /// Returns whether `TCP_NODELAY` should be set on the socket.
         pub fn enable_nodelay(&self) -> bool {
             self.enable_nodelay
+        }
+
+        /// Sets the TCP keepalive idle time to configure on the socket, or
+        /// `None` to disable TCP keepalives.
+        pub fn with_keepalive(mut self, keepalive: Option<Duration>) -> Self {
+            self.keepalive = keepalive;
+            self
         }
 
         /// Returns the TCP keepalive idle time to configure on the socket, or
@@ -367,13 +380,10 @@ pub(crate) mod unstable {
     // performance.
     pub trait GrpcEndpoint: Send + Unpin + 'static {
         /// Returns the local address that this stream is bound to.
-        fn get_local_address(&self) -> &str;
+        fn local_address(&self) -> &ArcAddress;
 
         /// Returns the remote address that this stream is connected to.
-        fn get_peer_address(&self) -> &str;
-
-        /// Returns the network type of the connection (e.g., "tcp", "unix").
-        fn get_network_type(&self) -> &'static str;
+        fn peer_address(&self) -> &ArcAddress;
 
         #[doc(hidden)]
         fn poll_read_private(
@@ -485,38 +495,27 @@ pub(crate) mod unstable {
     /// A wrapper that implements [GrpcEndpoint] for an asynchronous I/O stream.
     pub struct StreamEndpoint<T> {
         inner: T,
-        peer_addr: Box<str>,
-        local_addr: Box<str>,
-        network_type: &'static str,
+        peer_addr: ArcAddress,
+        local_addr: ArcAddress,
     }
 
     impl<T> StreamEndpoint<T> {
-        pub fn new(
-            inner: T,
-            local_addr: Box<str>,
-            peer_addr: Box<str>,
-            network_type: &'static str,
-        ) -> Self {
+        pub fn new(inner: T, local_addr: ArcAddress, peer_addr: ArcAddress) -> Self {
             Self {
                 inner,
                 peer_addr,
                 local_addr,
-                network_type,
             }
         }
     }
 
     impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> GrpcEndpoint for StreamEndpoint<T> {
-        fn get_local_address(&self) -> &str {
+        fn local_address(&self) -> &ArcAddress {
             &self.local_addr
         }
 
-        fn get_peer_address(&self) -> &str {
+        fn peer_address(&self) -> &ArcAddress {
             &self.peer_addr
-        }
-
-        fn get_network_type(&self) -> &'static str {
-            self.network_type
         }
 
         fn poll_read_private(
@@ -568,16 +567,12 @@ pub(crate) mod unstable {
     }
 
     impl GrpcEndpoint for Box<dyn GrpcEndpoint> {
-        fn get_local_address(&self) -> &str {
-            (**self).get_local_address()
+        fn local_address(&self) -> &ArcAddress {
+            (**self).local_address()
         }
 
-        fn get_peer_address(&self) -> &str {
-            (**self).get_peer_address()
-        }
-
-        fn get_network_type(&self) -> &'static str {
-            (**self).get_network_type()
+        fn peer_address(&self) -> &ArcAddress {
+            (**self).peer_address()
         }
 
         fn poll_read_private(

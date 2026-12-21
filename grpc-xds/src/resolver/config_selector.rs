@@ -41,6 +41,7 @@ use grpc::client::Invoke as _;
 use grpc::client::RequestHeaders;
 use grpc::client::interceptor::Intercept;
 
+use crate::resolver::ClusterRef;
 use crate::resolver::PickedCluster;
 use crate::resource::RouteMatch;
 use crate::sampling::WeightedSampler;
@@ -64,12 +65,12 @@ pub(super) struct ClusterInterceptor {
 }
 
 impl ClusterInterceptor {
-    /// Creates the interceptor for the cluster named `cluster`, which keeps
-    /// `cluster_ref` alive.
-    pub(super) fn new(cluster: &str, cluster_ref: Arc<()>) -> Self {
+    /// Creates the interceptor for the RPCs routed to the cluster manager
+    /// child named `child_name`, which keeps `cluster_ref` alive.
+    pub(super) fn new(child_name: &str, cluster_ref: Arc<ClusterRef>) -> Self {
         Self {
             picked: Arc::new(PickedCluster {
-                name: cluster.to_owned(),
+                name: child_name.to_owned(),
                 _cluster_ref: cluster_ref,
             }),
         }
@@ -146,7 +147,7 @@ impl ConfigSelector for XdsConfigSelector {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod test_utils {
     use std::sync::Mutex;
 
     use grpc::client::Invoke;
@@ -157,17 +158,9 @@ mod tests {
     use grpc::core::RecvMessage;
     use grpc::core::SendMessage;
     use grpc::core::StreamEnded;
-    use grpc::metadata::MetadataMap;
 
     use super::*;
     use crate::resolver::picked_cluster;
-    use crate::resource::HeaderMatchSpecifier;
-    use crate::resource::HeaderMatcher;
-    use crate::resource::PathSpecifier;
-    use crate::resource::StringMatcher;
-    use crate::sampling::WeightedSamplerBuilder;
-
-    const METHOD: &str = "/pkg.Service/Method";
 
     /// The streams of an RPC that ended without a response.
     struct ClosedStream;
@@ -212,10 +205,52 @@ mod tests {
         }
     }
 
+    /// Starts an RPC with `headers` as a channel would: selects its config
+    /// with `selector` and runs it through the config's interceptor. Returns
+    /// the cluster the RPC was routed to, or the status the selector failed
+    /// the RPC with.
+    pub(crate) async fn route_rpc(
+        selector: &dyn ConfigSelector,
+        headers: RequestHeaders,
+    ) -> Result<String, StatusError> {
+        let config = selector.select_config(SelectConfigOptions::new(&headers))?;
+        let interceptor = config
+            .interceptor
+            .expect("selector should set an interceptor");
+        let invoker = Arc::new(RecordingInvoker::default());
+        interceptor
+            .intercept(
+                headers,
+                CallOptions::new(),
+                &ArcInvoker::from_arc(invoker.clone()),
+            )
+            .await;
+        let picked_clusters = invoker.picked_clusters.lock().unwrap().clone();
+        match picked_clusters.as_slice() {
+            [Some(cluster)] => Ok(cluster.clone()),
+            other => panic!("expected the RPC to reach the invoker with a pick, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grpc::metadata::MetadataMap;
+
+    use super::test_utils::route_rpc;
+    use super::*;
+    use crate::resource::HeaderMatchSpecifier;
+    use crate::resource::HeaderMatcher;
+    use crate::resource::PathSpecifier;
+    use crate::resource::StringMatcher;
+    use crate::sampling::WeightedSamplerBuilder;
+
+    const METHOD: &str = "/pkg.Service/Method";
+
     /// Returns the interceptor for the cluster named `name`, with a cluster
     /// ref that nothing tracks.
     fn cluster(name: &str) -> Arc<ClusterInterceptor> {
-        Arc::new(ClusterInterceptor::new(name, Arc::new(())))
+        Arc::new(ClusterInterceptor::new(name, ClusterRef::untracked(name)))
     }
 
     /// Returns a route match for paths starting with `prefix`.
@@ -250,33 +285,6 @@ mod tests {
     /// Selects the config for an RPC to `METHOD` without metadata.
     fn select(selector: &XdsConfigSelector) -> Result<RpcConfig, StatusError> {
         selector.select_config(SelectConfigOptions::new(&headers(MetadataMap::new())))
-    }
-
-    /// Starts an RPC with `headers` as a channel would: selects its config
-    /// with `selector` and runs it through the config's interceptor. Returns
-    /// the cluster the RPC was routed to, or the status the selector failed
-    /// the RPC with.
-    async fn route_rpc(
-        selector: &XdsConfigSelector,
-        headers: RequestHeaders,
-    ) -> Result<String, StatusError> {
-        let config = selector.select_config(SelectConfigOptions::new(&headers))?;
-        let interceptor = config
-            .interceptor
-            .expect("selector should set an interceptor");
-        let invoker = Arc::new(RecordingInvoker::default());
-        interceptor
-            .intercept(
-                headers,
-                CallOptions::new(),
-                &ArcInvoker::from_arc(invoker.clone()),
-            )
-            .await;
-        let picked_clusters = invoker.picked_clusters.lock().unwrap().clone();
-        match picked_clusters.as_slice() {
-            [Some(cluster)] => Ok(cluster.clone()),
-            other => panic!("expected the RPC to reach the invoker with a pick, got {other:?}"),
-        }
     }
 
     /// Returns the cluster picked for an RPC to `METHOD` without metadata.
@@ -370,8 +378,8 @@ mod tests {
 
     #[test]
     fn rpc_holds_only_picked_cluster() {
-        let a_ref = Arc::new(());
-        let b_ref = Arc::new(());
+        let a_ref = ClusterRef::untracked("a");
+        let b_ref = ClusterRef::untracked("b");
         let a = Arc::new(ClusterInterceptor::new("a", a_ref.clone()));
         let b = Arc::new(ClusterInterceptor::new("b", b_ref.clone()));
         // Weak, so the test can count the interceptors' holders without being

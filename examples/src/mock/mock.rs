@@ -22,6 +22,11 @@
  *
  */
 
+//! In-process client/server example over `tokio::io::duplex`, exercising the
+//! full HTTP/2 transport stack. For a lighter no-I/O alternative that passes
+//! the generated server straight into the client as a `GrpcService`, see
+//! `direct.rs` (`--bin mock-direct`).
+
 use hyper_util::rt::TokioIo;
 use tokio_stream::StreamExt;
 use tonic::{

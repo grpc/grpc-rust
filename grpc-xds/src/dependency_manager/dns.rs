@@ -26,12 +26,11 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::net::Ipv6Addr;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::Weak;
 use std::task::Context;
 use std::task::Waker;
 
@@ -43,79 +42,83 @@ use grpc::__unstable::client::name_resolution::ResolverOptions;
 use grpc::__unstable::client::name_resolution::ResolverUpdate;
 use grpc::__unstable::client::name_resolution::Target;
 use grpc::__unstable::client::name_resolution::WorkScheduler;
-use grpc::__unstable::client::name_resolution::registry::global_registry;
 use grpc::__unstable::client::service_config::ParseResult;
+use grpc::core::TcpAddress;
 use grpc::rt::GrpcRuntime;
 
 use super::cluster_graph::DnsTarget;
 use super::state::WatchState;
+use crate::resolver::NopResolver;
 use crate::resource::EndpointAddress;
-
-/// Monotonic identifier for an active DNS resolver, used to filter stale
-/// `schedule_work` callbacks from dropped resolvers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct WatchId(u64);
 
 /// The active LogicalDNS watches and their cached states.
 pub(super) struct DnsWatches {
-    watches: HashMap<Arc<DnsTarget>, DnsWatch>,
-    /// Maps each [`DnsWatchKind::Active`] watch's [`WatchId`] back to its
-    /// `Arc<DnsTarget>` key, so [`DnsWorkScheduler`] only stores and queues
-    /// `WatchId` under the lock.
-    targets_by_id: HashMap<WatchId, Arc<DnsTarget>>,
+    watches: HashMap<DnsTarget, DnsWatch>,
     runtime: GrpcRuntime,
     authority: String,
     builder: Option<Arc<dyn ResolverBuilder>>,
-    wake: Arc<Mutex<DnsWakeState>>,
-    /// Reusable buffer swapped with `wake.pending_order` on each poll so
-    /// steady-state wakeups do not allocate under the mutex.
-    pending_ids: VecDeque<WatchId>,
-    /// Set when a [`DnsWatchKind::FailedToStart`] watch has an unsurfaced
-    /// construction error.
-    has_pending_errors: bool,
-    next_id: u64,
-}
-
-enum DnsWatchKind {
-    Active {
-        id: WatchId,
-        resolver: Box<dyn Resolver>,
-    },
-    /// The watch failed to construct (e.g. missing `"dns"` builder or invalid
-    /// target); `pending_error` is applied once on the next poll.
-    FailedToStart { pending_error: Option<Arc<str>> },
+    resolution_requested: Signal,
 }
 
 struct DnsWatch {
-    kind: DnsWatchKind,
+    work: Signal,
+    resolver: Box<dyn Resolver>,
     state: WatchState<[EndpointAddress]>,
 }
 
-/// Shared wakeup queue between [`DnsWatches`] and its [`DnsWorkScheduler`]s.
+/// Coalesces notifications until the actor polls. Each resolver has its own
+/// signal, so a late callback cannot schedule work on a replacement watch.
 #[derive(Default)]
-struct DnsWakeState {
-    pending_order: VecDeque<WatchId>,
-    pending_set: HashSet<WatchId>,
+struct Signal(Arc<Mutex<SignalState>>);
+
+#[derive(Default)]
+struct SignalState {
+    pending: bool,
     waker: Option<Waker>,
 }
 
-struct DnsWorkScheduler {
-    id: WatchId,
-    wake: Arc<Mutex<DnsWakeState>>,
+impl Signal {
+    fn notifier(&self) -> Notifier {
+        Notifier(Arc::downgrade(&self.0))
+    }
+
+    /// Re-arm even when work is ready: `work()` can schedule itself again.
+    fn poll_notified(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let old_waker = match &state.waker {
+            Some(waker) if waker.will_wake(cx.waker()) => None,
+            _ => state.waker.replace(cx.waker().clone()),
+        };
+        let pending = std::mem::take(&mut state.pending);
+        drop(state);
+        drop(old_waker);
+        pending
+    }
 }
 
-impl WorkScheduler for DnsWorkScheduler {
-    fn schedule_work(&self) {
+/// A callback must not keep a dropped watch or its task's waker alive.
+#[derive(Default)]
+pub(super) struct Notifier(Weak<Mutex<SignalState>>);
+
+impl Notifier {
+    pub(super) fn notify(&self) {
+        let Some(state) = self.0.upgrade() else {
+            return;
+        };
         let waker = {
-            let mut state = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.pending_set.insert(self.id) {
-                state.pending_order.push_back(self.id);
-            }
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending = true;
             state.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+}
+
+impl WorkScheduler for Notifier {
+    fn schedule_work(&self) {
+        self.notify();
     }
 }
 
@@ -162,39 +165,23 @@ impl ChannelController for DnsChannelController<'_> {
     }
 }
 
-impl Drop for DnsWatches {
-    fn drop(&mut self) {
-        let waker = self
-            .wake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .waker
-            .take();
-        drop(waker);
-    }
-}
-
 impl DnsWatches {
-    pub(super) fn new(runtime: GrpcRuntime, authority: String) -> Self {
-        Self::build(runtime, authority, global_registry().get("dns"))
-    }
-
-    fn build(
+    pub(super) fn new(
         runtime: GrpcRuntime,
         authority: String,
         builder: Option<Arc<dyn ResolverBuilder>>,
     ) -> Self {
         Self {
             watches: HashMap::new(),
-            targets_by_id: HashMap::new(),
             runtime,
             authority,
             builder,
-            wake: Arc::new(Mutex::new(DnsWakeState::default())),
-            pending_ids: VecDeque::new(),
-            has_pending_errors: false,
-            next_id: 0,
+            resolution_requested: Signal::default(),
         }
+    }
+
+    pub(super) fn resolution_requester(&self) -> Notifier {
+        self.resolution_requested.notifier()
     }
 
     pub(super) fn get(&self, target: &DnsTarget) -> Option<&WatchState<[EndpointAddress]>> {
@@ -204,167 +191,52 @@ impl DnsWatches {
     /// Makes the watched LogicalDNS set match `required`, starting new
     /// resolvers and dropping unneeded ones.
     pub(super) fn reconcile(&mut self, required: &HashSet<DnsTarget>) {
-        let mut removed_ids = Vec::new();
-        self.watches.retain(|target, watch| {
-            let keep = required.contains(target.as_ref());
-            if !keep && let DnsWatchKind::Active { id, .. } = watch.kind {
-                self.targets_by_id.remove(&id);
-                removed_ids.push(id);
-            }
-            keep
-        });
-        if self.watches.is_empty() {
-            self.has_pending_errors = false;
-        }
-
+        self.watches.retain(|target, _| required.contains(target));
         for target in required {
             if !self.watches.contains_key(target) {
-                self.start_watch(Arc::new(target.clone()));
+                let watch = self.start_watch(target);
+                self.watches.insert(target.clone(), watch);
             }
-        }
-
-        if !removed_ids.is_empty() {
-            let old_waker = {
-                let mut wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-                let DnsWakeState {
-                    pending_order,
-                    pending_set,
-                    waker,
-                } = &mut *wake;
-                for id in &removed_ids {
-                    pending_set.remove(id);
-                }
-                pending_order.retain(|id| pending_set.contains(id));
-                if self.targets_by_id.is_empty() {
-                    waker.take()
-                } else {
-                    None
-                }
-            };
-            drop(old_waker);
         }
     }
 
-    fn start_watch(&mut self, target: Arc<DnsTarget>) {
-        let Some(builder) = &self.builder else {
-            let reason: Arc<str> = format!(
-                "DNS resolution for {}: no dns resolver registered",
-                format_host_port(&target)
-            )
-            .into();
-            self.insert_failed_watch(target, reason);
-            return;
-        };
-
-        let parsed = match build_dns_target(&target) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let reason: Arc<str> = format!(
-                    "DNS resolution for {}: invalid target: {err}",
-                    format_host_port(&target)
-                )
-                .into();
-                self.insert_failed_watch(target, reason);
-                return;
-            }
-        };
-
-        let id = WatchId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1);
-
-        let work_scheduler: Arc<dyn WorkScheduler> = Arc::new(DnsWorkScheduler {
-            id,
-            wake: Arc::clone(&self.wake),
-        });
-        let options =
-            ResolverOptions::new(self.authority.clone(), self.runtime.clone(), work_scheduler);
-        let resolver = builder.build(&parsed, options);
-        self.targets_by_id.insert(id, Arc::clone(&target));
-        self.watches.insert(
-            target,
-            DnsWatch {
-                kind: DnsWatchKind::Active { id, resolver },
-                state: WatchState::Pending,
-            },
+    fn start_watch(&self, target: &DnsTarget) -> DnsWatch {
+        let work = Signal::default();
+        let options = ResolverOptions::new(
+            self.authority.clone(),
+            self.runtime.clone(),
+            Arc::new(work.notifier()),
         );
-    }
-
-    fn insert_failed_watch(&mut self, target: Arc<DnsTarget>, reason: Arc<str>) {
-        self.has_pending_errors = true;
-        self.watches.insert(
-            target,
-            DnsWatch {
-                kind: DnsWatchKind::FailedToStart {
-                    pending_error: Some(reason),
-                },
-                state: WatchState::Pending,
-            },
-        );
-    }
-
-    /// Triggers re-resolution on every active LogicalDNS watch (gRFC A74).
-    pub(super) fn resolve_all(&mut self) {
-        for watch in self.watches.values_mut() {
-            if let DnsWatchKind::Active { resolver, .. } = &mut watch.kind {
-                resolver.resolve_now();
+        let resolver = match (&self.builder, build_dns_target(target)) {
+            (Some(builder), Ok(target)) => builder.build(&target, options),
+            (None, _) => {
+                NopResolver::new_with_err("no dns resolver registered".to_owned(), options)
             }
+            (_, Err(err)) => NopResolver::new_with_err(format!("invalid target: {err}"), options),
+        };
+        DnsWatch {
+            work,
+            resolver,
+            state: WatchState::Pending,
         }
     }
 
-    /// Applies one pass of ready DNS work to the watches. Returns true only
-    /// if a resolver delivered an update or a startup error was applied.
-    ///
-    /// Work scheduled synchronously while a resolver's `work()` runs is left
-    /// for the next poll so a batch remains bounded.
+    /// Forward re-resolution requests to all active targets, then run each
+    /// ready resolver at most once. A request alone is not an update.
     pub(super) fn poll_updates(&mut self, cx: &mut Context<'_>) -> bool {
+        let requested = self.resolution_requested.poll_notified(cx);
         let mut received_update = false;
-        if std::mem::take(&mut self.has_pending_errors) {
-            for watch in self.watches.values_mut() {
-                if let DnsWatchKind::FailedToStart { pending_error } = &mut watch.kind
-                    && let Some(reason) = pending_error.take()
-                {
-                    watch.state.on_resolution_error(reason);
-                    received_update = true;
-                }
+        for (target, watch) in &mut self.watches {
+            if requested {
+                watch.resolver.resolve_now();
             }
-        }
-        if self.targets_by_id.is_empty() {
-            return received_update;
-        }
-
-        let old_waker = {
-            let mut wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-            let old_waker = if wake
-                .waker
-                .as_ref()
-                .is_none_or(|waker| !waker.will_wake(cx.waker()))
-            {
-                wake.waker.replace(cx.waker().clone())
-            } else {
-                None
-            };
-            wake.pending_set.clear();
-            std::mem::swap(&mut wake.pending_order, &mut self.pending_ids);
-            old_waker
-        };
-        drop(old_waker);
-
-        while let Some(id) = self.pending_ids.pop_front() {
-            let Some(target) = self.targets_by_id.get(&id) else {
-                continue;
-            };
-            let watch = self
-                .watches
-                .get_mut(target)
-                .expect("targets_by_id only contains keys present in watches");
-            let DnsWatchKind::Active { resolver, .. } = &mut watch.kind else {
-                unreachable!("targets_by_id only contains Active watches");
-            };
-            resolver.work(&mut DnsChannelController {
-                target,
-                state: &mut watch.state,
-                received_update: &mut received_update,
-            });
+            if watch.work.poll_notified(cx) {
+                watch.resolver.work(&mut DnsChannelController {
+                    target,
+                    state: &mut watch.state,
+                    received_update: &mut received_update,
+                });
+            }
         }
         received_update
     }
@@ -398,10 +270,10 @@ fn build_dns_target(target: &DnsTarget) -> Result<Target, String> {
 fn extract_addresses(endpoints: Vec<Endpoint>) -> Result<Vec<EndpointAddress>, String> {
     let mut addresses = Vec::new();
     for address in endpoints.into_iter().flat_map(|ep| ep.addresses) {
-        let raw = &*address.address;
-        let sock: SocketAddr = raw
-            .parse()
-            .map_err(|err| format!("invalid endpoint address {raw:?}: {err}"))?;
+        let Some(tcp) = address.address.downcast_ref::<TcpAddress>() else {
+            return Err(format!("expected a TCP endpoint address, got {address}"));
+        };
+        let sock = tcp.socket_addr();
         addresses.push(EndpointAddress {
             host: sock.ip().to_string(),
             port: sock.port(),
@@ -412,20 +284,8 @@ fn extract_addresses(endpoints: Vec<Endpoint>) -> Result<Vec<EndpointAddress>, S
 
 #[cfg(test)]
 impl DnsWatches {
-    pub(super) fn with_fake(
-        runtime: GrpcRuntime,
-        authority: String,
-        dns: Option<Arc<test_dns::FakeDns>>,
-    ) -> Self {
-        Self::build(
-            runtime,
-            authority,
-            dns.map(|dns| dns as Arc<dyn ResolverBuilder>),
-        )
-    }
-
     pub(super) fn targets(&self) -> impl Iterator<Item = &DnsTarget> {
-        self.watches.keys().map(Arc::as_ref)
+        self.watches.keys()
     }
 }
 
@@ -439,14 +299,14 @@ pub(super) mod test_dns {
 
     use grpc::__unstable::client::name_resolution::ChannelController;
     use grpc::__unstable::client::name_resolution::Endpoint;
+    use grpc::__unstable::client::name_resolution::EndpointAddress;
     use grpc::__unstable::client::name_resolution::Resolver;
     use grpc::__unstable::client::name_resolution::ResolverBuilder;
     use grpc::__unstable::client::name_resolution::ResolverOptions;
     use grpc::__unstable::client::name_resolution::ResolverUpdate;
-    use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
     use grpc::__unstable::client::name_resolution::Target;
     use grpc::__unstable::client::name_resolution::WorkScheduler;
-    use grpc::core::Address;
+    use grpc::core::TcpAddress;
 
     struct Instance {
         host_port: String,
@@ -465,7 +325,7 @@ pub(super) mod test_dns {
 
     /// Controllable in-memory DNS [`ResolverBuilder`] for unit tests.
     #[derive(Default)]
-    pub(in crate::dependency_manager) struct FakeDns {
+    pub(crate) struct FakeDns {
         state: Arc<Mutex<FakeDnsState>>,
     }
 
@@ -475,17 +335,13 @@ pub(super) mod test_dns {
     }
 
     impl FakeDns {
-        pub(in crate::dependency_manager) fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self::default())
         }
 
         /// Schedules `update` synchronously inside [`ResolverBuilder::build`]
         /// the next time a resolver is built for `host_port`.
-        pub(in crate::dependency_manager) fn schedule_on_build(
-            &self,
-            host_port: &str,
-            update: ResolverUpdate,
-        ) {
+        pub(crate) fn schedule_on_build(&self, host_port: &str, update: ResolverUpdate) {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state
                 .on_build
@@ -535,7 +391,7 @@ pub(super) mod test_dns {
             scheduler.schedule_work();
         }
 
-        pub(in crate::dependency_manager) fn resolve_now_count(&self, host_port: &str) -> usize {
+        pub(crate) fn resolve_now_count(&self, host_port: &str) -> usize {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state
                 .instances
@@ -561,18 +417,13 @@ pub(super) mod test_dns {
                 .unwrap_or_else(|| panic!("no DNS resolver built for {host_port}"))
         }
 
-        pub(in crate::dependency_manager) fn update_with_addrs(
-            addrs: &[&str],
-            note: Option<&str>,
-        ) -> ResolverUpdate {
+        pub(crate) fn update_with_addrs(addrs: &[&str], note: Option<&str>) -> ResolverUpdate {
             let endpoints = addrs
                 .iter()
                 .map(|addr| {
-                    let mut address = Address::default();
-                    address.network_type = TCP_IP_NETWORK_TYPE;
-                    address.address = (*addr).to_owned().into();
                     let mut endpoint = Endpoint::default();
-                    endpoint.addresses = vec![address];
+                    endpoint.addresses =
+                        vec![EndpointAddress::new(TcpAddress::new(addr.parse().unwrap()))];
                     endpoint
                 })
                 .collect();
@@ -684,6 +535,8 @@ mod tests {
     use std::task::Wake;
     use std::task::Waker;
 
+    use grpc::__unstable::client::name_resolution::EndpointAddress as GrpcEndpointAddress;
+    use grpc::core::UnixAddress;
     use grpc::rt::test_runtime;
 
     use super::test_dns::FakeDns;
@@ -696,8 +549,8 @@ mod tests {
         }
     }
 
-    fn test_dns_watches(dns: Option<Arc<FakeDns>>) -> DnsWatches {
-        DnsWatches::with_fake(test_runtime(), "example.com:443".to_owned(), dns)
+    fn test_dns_watches(dns: Option<Arc<dyn ResolverBuilder>>) -> DnsWatches {
+        DnsWatches::new(test_runtime(), "example.com:443".to_owned(), dns)
     }
 
     #[derive(Default)]
@@ -729,11 +582,27 @@ mod tests {
         let err = controller
             .update(FakeDns::update_with_error("SERVFAIL"))
             .unwrap_err();
-        assert!(err.contains("SERVFAIL"));
-        let err = controller
-            .update(FakeDns::update_with_addrs(&["not-a-sockaddr"], None))
-            .unwrap_err();
-        assert!(err.contains("invalid endpoint address"));
+        assert_eq!(err, "DNS resolution for example.com:443: SERVFAIL");
+
+        let mut update = FakeDns::update_with_addrs(&["10.0.0.2:443"], None);
+        update.endpoints.as_mut().unwrap()[0]
+            .addresses
+            .push(GrpcEndpointAddress::new(UnixAddress::unnamed()));
+        let err = controller.update(update).unwrap_err();
+        assert_eq!(
+            err,
+            "DNS resolution for example.com:443: expected a TCP endpoint address, got <unnamed>"
+        );
+        assert_eq!(
+            *controller.state,
+            WatchState::Ready {
+                value: Arc::from([EndpointAddress {
+                    host: "10.0.0.1".to_owned(),
+                    port: 443,
+                }]),
+                note: Some(err.into()),
+            }
+        );
 
         for (note, expected) in [
             (Some("no records"), "no records"),
@@ -777,23 +646,28 @@ mod tests {
     fn stale_wakeup_from_dropped_watch_is_ignored() {
         let dns = FakeDns::new();
         let required = HashSet::from([dns_target("example.com")]);
-        let mut watches = test_dns_watches(Some(Arc::clone(&dns)));
-        let mut cx = Context::from_waker(Waker::noop());
+        let mut watches = test_dns_watches(Some(dns.clone()));
+        let wakes = Arc::new(CountingWaker::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
 
         // Start instance 0, drop it, then re-add the same target as instance 1.
         watches.reconcile(&required);
+        assert!(!watches.poll_updates(&mut cx));
         watches.reconcile(&HashSet::new());
         watches.reconcile(&required);
+        assert!(!watches.poll_updates(&mut cx));
 
-        // A late schedule_work() from dropped instance 0 must not invoke work()
-        // on replacement instance 1.
+        // A late callback neither wakes the actor nor schedules the replacement.
         dns.schedule_instance(0);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
         assert!(!watches.poll_updates(&mut cx));
         assert_eq!(dns.work_calls(0), 0);
         assert_eq!(dns.work_calls(1), 0);
 
         // The replacement can run work() without delivering an update.
         dns.schedule_instance(1);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(!watches.poll_updates(&mut cx));
         assert_eq!(dns.work_calls(1), 1);
     }
@@ -802,7 +676,7 @@ mod tests {
     fn self_rescheduling_resolver_is_bounded_to_one_pass_and_wakes() {
         let dns = FakeDns::new();
         let target = dns_target("example.com");
-        let mut watches = test_dns_watches(Some(Arc::clone(&dns)));
+        let mut watches = test_dns_watches(Some(dns.clone()));
         watches.reconcile(&HashSet::from([target.clone()]));
 
         // First update reschedules work synchronously inside work(); second
@@ -850,22 +724,20 @@ mod tests {
     }
 
     #[test]
-    fn waker_is_registered_only_while_resolvers_are_active() {
-        let mut watches = test_dns_watches(Some(FakeDns::new()));
+    fn work_is_coalesced_per_resolver() {
+        let dns = FakeDns::new();
+        let mut watches = test_dns_watches(Some(dns.clone()));
+        watches.reconcile(&HashSet::from([
+            dns_target("a.example.com"),
+            dns_target("b.example.com"),
+        ]));
         let mut cx = Context::from_waker(Waker::noop());
-
         assert!(!watches.poll_updates(&mut cx));
-        assert!(watches.wake.lock().unwrap().waker.is_none());
 
-        let target = dns_target("example.com");
-        watches.reconcile(&HashSet::from([target.clone()]));
-        assert_eq!(watches.get(&target), Some(&WatchState::Pending));
+        dns.schedule_instance(0);
+        dns.schedule_instance(0);
         assert!(!watches.poll_updates(&mut cx));
-        assert!(watches.wake.lock().unwrap().waker.is_some());
-
-        watches.reconcile(&HashSet::new());
-        assert!(watches.watches.is_empty());
-        assert!(watches.targets_by_id.is_empty());
-        assert!(watches.wake.lock().unwrap().waker.is_none());
+        assert_eq!(dns.work_calls(0), 1);
+        assert_eq!(dns.work_calls(1), 0);
     }
 }

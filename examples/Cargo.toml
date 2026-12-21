@@ -176,6 +176,10 @@ path = "src/mock/mock.rs"
 required-features = ["mock"]
 
 [[bin]]
+name = "mock-direct"
+path = "src/mock/direct.rs"
+
+[[bin]]
 name = "grpc-web-server"
 path = "src/grpc-web/server.rs"
 required-features = ["grpc-web"]
@@ -337,8 +341,8 @@ hyper-util = { workspace = true, optional = true }
 listenfd = { workspace = true, optional = true }
 bytes = { workspace = true, default-features = true, optional = true }
 h2 = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, features = ["ring", "tls12"], optional = true }
-hyper-rustls = { workspace = true, features = ["http2", "ring", "tls12"], optional = true }
+tokio-rustls = { workspace = true, features = ["aws-lc-rs", "tls12"], optional = true }
+hyper-rustls = { workspace = true, features = ["http2", "aws-lc-rs", "tls12"], optional = true }
 tower-http = { workspace = true, optional = true }
 grpc-google-cloud-auth = { workspace = true, optional = true }
 grpc-protobuf = { workspace = true, optional = true }

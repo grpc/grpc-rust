@@ -128,17 +128,17 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             );
 
             let server = GrpcServer::builder()
-                .interceptor(server_protobuf::EchoHeaders::new())
+                .with_interceptor(server_protobuf::EchoHeaders::new())
                 .add_service(test_service)
                 .build();
 
             let creds: Arc<dyn ServerCredentials> = if matches.use_tls {
-                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
                 let cert = std::fs::read("interop/data/server1.pem")?;
                 let key = std::fs::read("interop/data/server1.key")?;
                 let identity = GrpcIdentity::from_pem(cert, key);
-                let provider = StaticProvider::new(vec![identity]);
-                let tls_config = GrpcServerTlsConfig::new(provider);
+                let identity_provider = StaticProvider::new(vec![identity]);
+                let tls_config = GrpcServerTlsConfig::new(crypto_provider, identity_provider);
                 Arc::new(RustlsServerCredentials::new(tls_config)?)
             } else {
                 Arc::new(LocalServerCredentials::new())

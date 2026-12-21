@@ -33,7 +33,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use grpc::__unstable::UnstableTrait;
-use grpc::__unstable::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use grpc::__unstable::rt::BoxEndpoint;
 use grpc::__unstable::rt::BoxFuture;
 use grpc::__unstable::rt::DnsResolver;
@@ -45,11 +44,11 @@ use grpc::__unstable::rt::StreamEndpoint;
 use grpc::__unstable::rt::TcpOptions;
 #[cfg(unix)]
 use grpc::__unstable::rt::UnixSocketOptions;
+use grpc::core::ArcAddress;
+use grpc::core::TcpAddress;
 use grpc::rt::BoxedTaskHandle;
 use grpc::rt::Sleep;
 use grpc::rt::TaskHandle;
-use grpc::server::ListenerAddress;
-use grpc::server::TcpAddress;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -272,7 +271,9 @@ impl Runtime for TokioRuntime {
             let _guard = self.handle.enter();
             tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?
         };
-        let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
+        let local_addr = ArcAddress::new(TcpAddress::new(
+            listener.local_addr().map_err(|e| e.to_string())?,
+        ));
         Ok(Box::new(TokioTcpListener {
             listener,
             local_addr,
@@ -285,8 +286,7 @@ impl Runtime for TokioRuntime {
         &self,
         listener: std::os::unix::net::UnixListener,
     ) -> Result<Box<dyn EndpointListener>, String> {
-        use grpc::__unstable::UnstableToken;
-        use grpc::server::UnixListenerAddress;
+        use grpc::core::UnixAddress;
 
         ensure_stream_socket(socket2::SockRef::from(&listener))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -296,7 +296,7 @@ impl Runtime for TokioRuntime {
             tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?
         };
         let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let local_addr = UnixListenerAddress::new(unix::address_string(&local_addr), UnstableToken);
+        let local_addr = ArcAddress::new(UnixAddress::from_socket_addr(&local_addr.into()));
         Ok(Box::new(unix::TokioUnixListener {
             listener,
             local_addr,
@@ -307,21 +307,12 @@ impl Runtime for TokioRuntime {
 
 /// Creates an endpoint for a connected TCP stream.
 fn tcp_endpoint(stream: TcpStream) -> Result<StreamEndpoint<TcpStream>, String> {
-    let local_addr = stream
-        .local_addr()
-        .map_err(|err| err.to_string())?
-        .to_string()
-        .into_boxed_str();
-    let peer_addr = stream
-        .peer_addr()
-        .map_err(|err| err.to_string())?
-        .to_string()
-        .into_boxed_str();
+    let local_addr = stream.local_addr().map_err(|err| err.to_string())?;
+    let peer_addr = stream.peer_addr().map_err(|err| err.to_string())?;
     Ok(StreamEndpoint::new(
         stream,
-        local_addr,
-        peer_addr,
-        TCP_IP_NETWORK_TYPE,
+        ArcAddress::new(TcpAddress::new(local_addr)),
+        ArcAddress::new(TcpAddress::new(peer_addr)),
     ))
 }
 
@@ -451,7 +442,7 @@ where
 struct TokioTcpListener {
     listener: tokio::net::TcpListener,
     /// Determined when adopting the listener, so that fails if it can't be read.
-    local_addr: TcpAddress,
+    local_addr: ArcAddress,
     /// The runtime that `accept` runs within.
     handle: Handle,
 }
@@ -477,13 +468,12 @@ impl EndpointListener for TokioTcpListener {
         let (stream, local_addr, peer_addr) = InRuntime::new(self.handle.clone(), accept).await;
         Ok(Box::new(StreamEndpoint::new(
             stream,
-            local_addr.to_string().into_boxed_str(),
-            peer_addr.to_string().into_boxed_str(),
-            TCP_IP_NETWORK_TYPE,
+            ArcAddress::new(TcpAddress::new(local_addr)),
+            ArcAddress::new(TcpAddress::new(peer_addr)),
         )))
     }
 
-    fn local_addr(&self) -> &dyn ListenerAddress {
+    fn local_address(&self) -> &ArcAddress {
         &self.local_addr
     }
 }
@@ -499,6 +489,7 @@ mod tests {
     use std::time::Duration;
 
     use grpc::__unstable::rt::TcpOptions;
+    use grpc::core::TcpAddress;
     use tokio::runtime::Handle;
 
     use super::AcceptErrorKind;
@@ -772,7 +763,10 @@ mod tests {
 
         let endpoint =
             futures_executor::block_on(runtime.tcp_stream(addr, TcpOptions::default())).unwrap();
-        assert_eq!(endpoint.get_peer_address(), addr.to_string());
+        assert_eq!(
+            endpoint.peer_address().downcast_ref::<TcpAddress>(),
+            Some(&TcpAddress::new(addr))
+        );
     }
 
     /// Verifies that a std TCP listener can be adopted and accepted on from a
@@ -798,8 +792,8 @@ mod tests {
         let client = std::net::TcpStream::connect(addr).unwrap();
         let endpoint = futures_executor::block_on(listener.accept()).unwrap();
         assert_eq!(
-            endpoint.get_peer_address(),
-            client.local_addr().unwrap().to_string()
+            endpoint.peer_address().downcast_ref::<TcpAddress>(),
+            Some(&TcpAddress::new(client.local_addr().unwrap()))
         );
     }
 
@@ -809,6 +803,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_listener_from_std_outside_runtime() {
+        use grpc::core::UnixAddress;
+
         let rt = multi_thread_runtime();
         let runtime = TokioRuntime::new(rt.handle().clone());
         let path = std::env::temp_dir().join(format!(
@@ -822,7 +818,13 @@ mod tests {
         let listener = runtime.unix_listener_from_std(socket).unwrap();
         let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
         let endpoint = futures_executor::block_on(listener.accept()).unwrap();
-        assert_eq!(endpoint.get_local_address(), path.to_string_lossy());
+        assert_eq!(
+            endpoint
+                .local_address()
+                .downcast_ref::<UnixAddress>()
+                .and_then(|addr| addr.as_pathname()),
+            Some(path.as_path())
+        );
         let _ = std::fs::remove_file(&path);
     }
 

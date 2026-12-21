@@ -36,6 +36,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use url::Host;
 
+use crate::backoff::ExponentialBackoff;
 use crate::client::name_resolution::ChannelController;
 use crate::client::name_resolution::Endpoint;
 use crate::client::name_resolution::EndpointAddress;
@@ -45,7 +46,6 @@ use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
-use crate::client::name_resolution::backoff::ExponentialBackoff;
 use crate::client::name_resolution::registry::ResolverRegistry;
 use crate::core::TcpAddress;
 use crate::rt::BoxedTaskHandle;

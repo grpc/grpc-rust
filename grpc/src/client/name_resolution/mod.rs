@@ -48,7 +48,6 @@ use crate::client::service_config::ServiceConfig;
 use crate::core::ArcAddress;
 use crate::rt::GrpcRuntime;
 
-pub(crate) mod backoff;
 pub(crate) mod config_selector;
 pub mod registry;
 

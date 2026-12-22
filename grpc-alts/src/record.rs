@@ -28,9 +28,9 @@
 //! Each frame has the following layout:
 //!
 //! ```text
-//! +----------------+----------------+-----------------------+---------+
-//! | length (4, LE) | type (4, LE)   | ciphertext            | tag(16) |
-//! +----------------+----------------+-----------------------+---------+
+//! +----------------+----------------+-----------------------+
+//! | length (4, LE) | type (4, LE)   | protected payload     |
+//! +----------------+----------------+-----------------------+
 //! ```
 //!
 //! `length` covers everything after the length field itself and `type` is
@@ -74,7 +74,6 @@ use crate::crypt::CryptError;
 use crate::crypt::Crypter;
 use crate::crypt::Direction;
 use crate::crypt::KEY_LEN;
-use crate::crypt::TAG_LEN;
 
 const LENGTH_FIELD_LEN: usize = 4;
 const TYPE_FIELD_LEN: usize = 4;
@@ -133,7 +132,7 @@ fn parse_header(bytes: &[u8]) -> io::Result<Option<usize>> {
         return Ok(None);
     }
     let len = u32::from_le_bytes(bytes[..LENGTH_FIELD_LEN].try_into().unwrap()) as usize;
-    if len < TYPE_FIELD_LEN + TAG_LEN {
+    if len < TYPE_FIELD_LEN {
         return Err(invalid_data("ALTS frame too small"));
     }
     if len > MAX_ALLOWED_FRAME_SIZE {
@@ -206,12 +205,14 @@ impl<T> AltsRecordStream<T> {
         } else {
             (Direction::ServerToClient, Direction::ClientToServer)
         };
+        let encrypter = Crypter::new(key, out_dir);
         let frame_size = frame_size.min(MAX_ALLOWED_FRAME_SIZE);
-        assert!(frame_size > HEADER_LEN + TAG_LEN);
+        assert!(frame_size > HEADER_LEN + encrypter.overhead());
+        let max_plaintext_per_frame = frame_size - HEADER_LEN - encrypter.overhead();
         Self {
             inner,
-            encrypter: Crypter::new(key, out_dir),
-            max_plaintext_per_frame: frame_size - HEADER_LEN - TAG_LEN,
+            encrypter,
+            max_plaintext_per_frame,
             write_buf: Vec::new(),
             write_pos: 0,
             write_failed: false,
@@ -436,7 +437,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
         }
         ready!(this.poll_drain(cx))?;
         let frame_plaintext = total.min(this.max_plaintext_per_frame);
-        let frame_len = TYPE_FIELD_LEN + frame_plaintext + TAG_LEN;
+        let overhead = this.encrypter.overhead();
+        let frame_len = TYPE_FIELD_LEN + frame_plaintext + overhead;
         let wire_len = LENGTH_FIELD_LEN + frame_len;
         if wire_len <= STACK_WRITE_BUF_SIZE {
             // Fast path: encrypt on the stack and write directly to `inner`,
@@ -447,14 +449,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             out.put_slice(&(frame_len as u32).to_le_bytes());
             out.put_slice(&FRAME_TYPE.to_le_bytes());
             copy_slices(bufs, frame_plaintext, |s| out.put_slice(s));
-            let tag = this
-                .encrypter
-                .encrypt(&mut out.filled_mut()[HEADER_LEN..])
+            out.initialize_unfilled_to(overhead);
+            out.advance(overhead);
+            this.encrypter
+                .encrypt(&mut out.filled_mut()[HEADER_LEN..], frame_plaintext)
                 .map_err(|e| {
                     this.write_failed = true;
                     crypt_err(e)
                 })?;
-            out.put_slice(&tag);
             let frame = out.filled();
             match Pin::new(&mut this.inner).poll_write(cx, frame) {
                 Poll::Ready(Ok(0)) => {
@@ -488,14 +490,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             buf.extend_from_slice(&(frame_len as u32).to_le_bytes());
             buf.extend_from_slice(&FRAME_TYPE.to_le_bytes());
             copy_slices(bufs, frame_plaintext, |s| buf.extend_from_slice(s));
-            let tag = this
-                .encrypter
-                .encrypt(&mut buf[HEADER_LEN..])
+            buf.resize(wire_len, 0);
+            this.encrypter
+                .encrypt(&mut buf[HEADER_LEN..], frame_plaintext)
                 .map_err(|e| {
                     this.write_failed = true;
                     crypt_err(e)
                 })?;
-            buf.extend_from_slice(&tag);
             this.write_buf = buf;
             // Opportunistically write the frame now; if `inner` cannot accept
             // it all yet, the remainder stays buffered for the next write or
@@ -573,6 +574,7 @@ mod tests {
     async fn frames_respect_frame_size() {
         let (a, mut b) = duplex(1 << 20);
         let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
+        let overhead = client.encrypter.overhead();
         let data = vec![1u8; 3 * MIN_FRAME_SIZE];
         client.write_all(&data).await.unwrap();
         client.flush().await.unwrap();
@@ -586,7 +588,7 @@ mod tests {
             let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
             assert!(LENGTH_FIELD_LEN + len <= MIN_FRAME_SIZE);
             assert_eq!(u32::from_le_bytes(rest[4..8].try_into().unwrap()), 6);
-            total_plaintext += len - TYPE_FIELD_LEN - TAG_LEN;
+            total_plaintext += len - TYPE_FIELD_LEN - overhead;
             rest = &rest[LENGTH_FIELD_LEN + len..];
         }
         assert_eq!(total_plaintext, data.len());
@@ -666,11 +668,24 @@ mod tests {
             server.read_to_end(&mut Vec::new()).await.unwrap_err()
         }
 
-        // Too small to contain a type and tag.
+        // Too small to contain the type field (rejected by `parse_header`).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&[0; 3]);
+        assert_eq!(read_raw(&raw).await.kind(), io::ErrorKind::InvalidData);
+
+        // Valid type, but payload is too small for the crypter (rejected by
+        // `Crypter::decrypt`).
         let mut raw = Vec::new();
         raw.extend_from_slice(&19u32.to_le_bytes());
-        raw.extend_from_slice(&[0; 19]);
-        assert_eq!(read_raw(&raw).await.kind(), io::ErrorKind::InvalidData);
+        raw.extend_from_slice(&FRAME_TYPE.to_le_bytes());
+        raw.extend_from_slice(&[0; 15]);
+        let err = read_raw(&raw).await;
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.get_ref().and_then(|e| e.downcast_ref::<CryptError>()),
+            Some(&CryptError::TooShort)
+        );
 
         // Too large.
         let raw = ((MAX_ALLOWED_FRAME_SIZE + 1) as u32).to_le_bytes();

@@ -35,7 +35,7 @@ use aws_lc_rs::aead;
 use aws_lc_rs::hmac;
 
 /// Length of the AES-GCM authentication tag appended to every record.
-pub const TAG_LEN: usize = 16;
+const TAG_LEN: usize = 16;
 /// Length of the AEAD nonce and the record counter.
 const NONCE_LEN: usize = 12;
 /// Length of the HKDF key used to derive the AES-GCM keys.
@@ -214,14 +214,31 @@ impl Crypter {
         }
     }
 
-    /// Encrypts `in_out` in place and returns the tag to append.
-    pub fn encrypt(&mut self, in_out: &mut [u8]) -> Result<[u8; TAG_LEN], CryptError> {
-        let nonce = self.counter.next()?;
-        Ok(self.aead.seal(&nonce, &[], in_out))
+    /// Returns the number of overhead bytes added when encrypting a record.
+    pub fn overhead(&self) -> usize {
+        TAG_LEN
     }
 
-    /// Decrypts `in_out`, which contains the ciphertext followed by the tag,
-    /// in place. Returns the length of the plaintext at the start of `in_out`.
+    /// Encrypts `in_out[..plaintext_len]` in place, writing the protected
+    /// record (ciphertext and authentication tag) into `in_out`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `in_out.len() != plaintext_len + self.overhead()`.
+    pub fn encrypt(&mut self, in_out: &mut [u8], plaintext_len: usize) -> Result<(), CryptError> {
+        let total = plaintext_len
+            .checked_add(TAG_LEN)
+            .expect("plaintext_len overflow");
+        assert_eq!(in_out.len(), total);
+        let nonce = self.counter.next()?;
+        let (data, tag_out) = in_out.split_at_mut(plaintext_len);
+        let tag = self.aead.seal(&nonce, &[], data);
+        tag_out.copy_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Decrypts `in_out`, which contains the protected record, in place.
+    /// Returns the length of the plaintext at the start of `in_out`.
     pub fn decrypt(&mut self, in_out: &mut [u8]) -> Result<usize, CryptError> {
         let nonce = self.counter.next()?;
         self.aead.open(&nonce, &[], in_out)
@@ -440,14 +457,14 @@ mod tests {
             let msg = vec![i; 100 + i as usize];
 
             let mut buf = msg.clone();
-            let tag = client_out.encrypt(&mut buf).unwrap();
-            buf.extend_from_slice(&tag);
+            buf.resize(msg.len() + client_out.overhead(), 0);
+            client_out.encrypt(&mut buf, msg.len()).unwrap();
             let len = server_in.decrypt(&mut buf).unwrap();
             assert_eq!(&buf[..len], &msg[..]);
 
             let mut buf = msg.clone();
-            let tag = server_out.encrypt(&mut buf).unwrap();
-            buf.extend_from_slice(&tag);
+            buf.resize(msg.len() + server_out.overhead(), 0);
+            server_out.encrypt(&mut buf, msg.len()).unwrap();
             let len = client_in.decrypt(&mut buf).unwrap();
             assert_eq!(&buf[..len], &msg[..]);
         }
@@ -459,8 +476,9 @@ mod tests {
         let mut client_out = Crypter::new(&key, Direction::ClientToServer);
         let mut client_in = Crypter::new(&key, Direction::ServerToClient);
         let mut buf = b"hello".to_vec();
-        let tag = client_out.encrypt(&mut buf).unwrap();
-        buf.extend_from_slice(&tag);
+        let plaintext_len = buf.len();
+        buf.resize(plaintext_len + client_out.overhead(), 0);
+        client_out.encrypt(&mut buf, plaintext_len).unwrap();
         // A reflected record must not be accepted.
         assert_eq!(client_in.decrypt(&mut buf), Err(CryptError::Decrypt));
     }

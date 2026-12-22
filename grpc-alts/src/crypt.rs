@@ -35,13 +35,13 @@ use aws_lc_rs::aead;
 use aws_lc_rs::hmac;
 
 /// Length of the AES-GCM authentication tag appended to every record.
-pub(crate) const TAG_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
 /// Length of the AEAD nonce and the record counter.
 const NONCE_LEN: usize = 12;
 /// Length of the HKDF key used to derive the AES-GCM keys.
 const KDF_KEY_LEN: usize = 32;
 /// Length of the key material the handshake must produce.
-pub(crate) const KEY_LEN: usize = KDF_KEY_LEN + NONCE_LEN;
+pub const KEY_LEN: usize = KDF_KEY_LEN + NONCE_LEN;
 /// The AES-GCM key is derived from `counter[KDF_COUNTER_OFFSET..][..KDF_COUNTER_LEN]`,
 /// i.e., the key changes every 2^16 records.
 const KDF_COUNTER_OFFSET: usize = 2;
@@ -53,7 +53,7 @@ const AES_KEY_LEN: usize = 16;
 
 /// The direction a [`Crypter`] protects records for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Direction {
+pub enum Direction {
     ClientToServer,
     ServerToClient,
 }
@@ -101,7 +101,7 @@ impl Counter {
 
 /// Errors produced while protecting or unprotecting records.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CryptError {
+pub enum CryptError {
     /// The record counter overflowed; the connection may no longer be used.
     CounterOverflow,
     /// The record failed authentication.
@@ -200,14 +200,14 @@ impl RekeyingAead {
 }
 
 /// Protects the records sent in one direction of an ALTS connection.
-pub(crate) struct Crypter {
+pub struct Crypter {
     aead: RekeyingAead,
     counter: Counter,
 }
 
 impl Crypter {
     /// Creates a crypter for records flowing in `direction`.
-    pub(crate) fn new(key: &[u8; KEY_LEN], direction: Direction) -> Self {
+    pub fn new(key: &[u8; KEY_LEN], direction: Direction) -> Self {
         Self {
             aead: RekeyingAead::new(key),
             counter: Counter::new(direction),
@@ -215,20 +215,20 @@ impl Crypter {
     }
 
     /// Encrypts `in_out` in place and returns the tag to append.
-    pub(crate) fn encrypt(&mut self, in_out: &mut [u8]) -> Result<[u8; TAG_LEN], CryptError> {
+    pub fn encrypt(&mut self, in_out: &mut [u8]) -> Result<[u8; TAG_LEN], CryptError> {
         let nonce = self.counter.next()?;
         Ok(self.aead.seal(&nonce, &[], in_out))
     }
 
     /// Decrypts `in_out`, which contains the ciphertext followed by the tag,
     /// in place. Returns the length of the plaintext at the start of `in_out`.
-    pub(crate) fn decrypt(&mut self, in_out: &mut [u8]) -> Result<usize, CryptError> {
+    pub fn decrypt(&mut self, in_out: &mut [u8]) -> Result<usize, CryptError> {
         let nonce = self.counter.next()?;
         self.aead.open(&nonce, &[], in_out)
     }
 
     #[cfg(test)]
-    pub(crate) fn set_counter_before_overflow(&mut self) {
+    pub fn set_counter_before_overflow(&mut self) {
         self.counter.value[..COUNTER_OVERFLOW_LEN].fill(0xff);
     }
 }

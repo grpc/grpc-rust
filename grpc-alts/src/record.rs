@@ -78,14 +78,14 @@ use crate::crypt::TAG_LEN;
 
 const LENGTH_FIELD_LEN: usize = 4;
 const TYPE_FIELD_LEN: usize = 4;
-pub(crate) const HEADER_LEN: usize = LENGTH_FIELD_LEN + TYPE_FIELD_LEN;
+const HEADER_LEN: usize = LENGTH_FIELD_LEN + TYPE_FIELD_LEN;
 const FRAME_TYPE: u32 = 6;
 
 /// The largest frame accepted from the peer, excluding the 4-byte length field.
 const MAX_ALLOWED_FRAME_SIZE: usize = 1024 * 1024;
 /// The smallest frame size that may be negotiated, and the frame size used
 /// when the peer does not advertise one.
-pub(crate) const MIN_FRAME_SIZE: usize = 16 * 1024;
+const MIN_FRAME_SIZE: usize = 16 * 1024;
 /// The largest frame size this implementation advertises to the peer.
 ///
 /// Kept at 16 KiB rather than C++/Java's 128 KiB because `aws-lc-rs`'s
@@ -93,7 +93,7 @@ pub(crate) const MIN_FRAME_SIZE: usize = 16 * 1024;
 /// require a contiguous buffer per frame rather than scatter/gather I/O, so
 /// larger frames increase per-frame memory usage. Frame size negotiation is
 /// still performed so this cap can easily be tuned later.
-pub(crate) const MAX_FRAME_SIZE: usize = 16 * 1024;
+pub const MAX_FRAME_SIZE: usize = 16 * 1024;
 
 /// Stack buffer size for encrypting outgoing frames without heap allocation.
 const STACK_WRITE_BUF_SIZE: usize = MAX_FRAME_SIZE;
@@ -108,7 +108,7 @@ const MIN_READ_SIZE: usize = 8 * 1024;
 
 /// Determines the size of the frames to send given the peer's advertised
 /// maximum (`0` if the peer did not advertise one).
-pub(crate) fn negotiated_frame_size(peer_max_frame_size: u32) -> usize {
+pub fn negotiated_frame_size(peer_max_frame_size: u32) -> usize {
     if peer_max_frame_size == 0 {
         // Frame size negotiation is not performed if the peer does not send a
         // max frame size (e.g. older peers).
@@ -162,7 +162,7 @@ fn copy_slices(bufs: &[IoSlice<'_>], mut needed: usize, mut push: impl FnMut(&[u
 
 /// An [`AsyncRead`] + [`AsyncWrite`] stream that protects data written to and
 /// read from `T` using the ALTS record protocol.
-pub(crate) struct AltsRecordStream<T> {
+pub struct AltsRecordStream<T> {
     inner: T,
 
     encrypter: Crypter,
@@ -194,7 +194,7 @@ impl<T> AltsRecordStream<T> {
     ///   header.
     /// * `leftover` - bytes received from the peer after the handshake that
     ///   belong to the record protocol.
-    pub(crate) fn new(
+    pub fn new(
         inner: T,
         key: &[u8; KEY_LEN],
         is_client: bool,

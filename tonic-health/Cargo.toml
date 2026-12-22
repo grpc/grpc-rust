@@ -24,8 +24,17 @@ tonic-prost = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 prost-types = { workspace = true, default-features = true }
 
-[lints]
-workspace = true
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+uninlined_format_args = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [

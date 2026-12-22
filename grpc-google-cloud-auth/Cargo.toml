@@ -21,3 +21,4 @@ trait-variant = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
+workspace = true

@@ -65,7 +65,7 @@ pub(crate) mod unix;
 pub(crate) mod unix_abstract;
 
 /// Target represents a target for gRPC, as specified in:
-/// https://github.com/grpc/grpc/blob/master/doc/naming.md.
+/// <https://github.com/grpc/grpc/blob/master/doc/naming.md>.
 /// It is parsed from the target string that gets passed during channel creation
 /// by the user. gRPC passes it to the resolver and the balancer.
 ///
@@ -168,7 +168,7 @@ pub trait ResolverBuilder: Send + Sync {
     ///
     /// By default, this method returns the path portion of the target URI,
     /// with the leading prefix removed and percent-encoded based on
-    /// https://datatracker.ietf.org/doc/html/rfc3986#section-3.2.
+    /// <https://datatracker.ietf.org/doc/html/rfc3986#section-3.2>.
     fn default_authority(&self, target: &Target) -> String {
         static CUSTOM_AUTHORITY_SET: &AsciiSet = &NON_ALPHANUMERIC
             // Unreserved characters
@@ -309,7 +309,7 @@ pub struct ResolverUpdate {
     /// RPC failure status messages in cases where neither endpoints nor
     /// service_config has a non-OK status.  For example, a resolver that
     /// returns an empty endpoint list but a valid service config may set
-    /// to this to something like "no DNS entries found for <name>".
+    /// to this to something like "no DNS entries found for example.com".
     pub resolution_note: Option<String>,
 }
 

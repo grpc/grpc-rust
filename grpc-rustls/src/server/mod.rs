@@ -67,7 +67,7 @@ struct SniResolver {
 }
 
 impl ResolvesServerCert for SniResolver {
-    fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         if self.keys.len() == 1 {
             return Some(self.keys[0].clone());
         }

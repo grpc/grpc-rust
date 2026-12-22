@@ -360,3 +360,4 @@ protoc-gen-grpc-rust = { workspace = true, optional = true }
 protobuf-well-known-types = { workspace = true }
 
 [lints]
+workspace = true

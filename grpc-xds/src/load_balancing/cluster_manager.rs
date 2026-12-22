@@ -31,7 +31,7 @@
 //!
 //! Clusters removed from the configuration are shut down immediately.
 //!
-//! TODO(https://github.com/grpc/grpc-rust/issues/2890): gRFC A31 does not
+//! TODO(<https://github.com/grpc/grpc-rust/issues/2890>): gRFC A31 does not
 //! specify retention behaviour for removed clusters, and existing
 //! implementations in other languages disagree. Revisit once there is
 //! cross-language agreement on the intended behaviour or we implement

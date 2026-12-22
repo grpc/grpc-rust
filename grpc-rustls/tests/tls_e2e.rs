@@ -65,7 +65,7 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
-#[allow(unreachable_pub, missing_docs, missing_debug_implementations)]
+#[allow(missing_docs, missing_debug_implementations)]
 mod echo_pb {
     include!("generated/grpc_examples_echo.rs");
 }

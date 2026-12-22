@@ -41,6 +41,7 @@ use crate::client::name_resolution::ResolverUpdate;
 use crate::metadata::MetadataMap;
 use crate::rt::GrpcRuntime;
 
+pub(crate) mod producer;
 pub(crate) mod subchannel_sharing;
 pub(crate) mod weighted_target;
 

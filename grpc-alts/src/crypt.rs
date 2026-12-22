@@ -480,6 +480,9 @@ mod tests {
         buf.resize(plaintext_len + client_out.overhead(), 0);
         client_out.encrypt(&mut buf, plaintext_len).unwrap();
         // A reflected record must not be accepted.
-        assert_eq!(client_in.decrypt(&mut buf), Err(CryptError::AuthenticationFailure));
+        assert_eq!(
+            client_in.decrypt(&mut buf),
+            Err(CryptError::AuthenticationFailure)
+        );
     }
 }

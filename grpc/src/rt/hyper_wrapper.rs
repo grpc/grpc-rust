@@ -32,6 +32,7 @@ use std::time::Instant;
 use hyper::rt::Executor;
 use hyper::rt::Timer;
 use pin_project_lite::pin_project;
+use tokio::sync::oneshot;
 
 use crate::private;
 use crate::rt::GrpcEndpoint;
@@ -103,13 +104,83 @@ pin_project! {
     pub(crate) struct HyperStream {
         #[pin]
         inner: Box<dyn GrpcEndpoint>,
+        // Present until the peer's initial SETTINGS frame has been read, if
+        // requested.
+        initial_settings: Option<InitialSettingsDetector>,
     }
 }
 
 impl HyperStream {
     /// Creates a new `HyperStream` from a type implementing `TcpStream`.
     pub fn new(stream: Box<dyn GrpcEndpoint>) -> Self {
-        Self { inner: stream }
+        Self {
+            inner: stream,
+            initial_settings: None,
+        }
+    }
+
+    /// Creates a new `HyperStream` for the client side of an HTTP/2 connection,
+    /// and a receiver for the outcome of reading the server's initial SETTINGS
+    /// frame, which hyper does not report.
+    ///
+    /// The receiver gets `Ok` once the whole frame has been read, or an error if
+    /// the server sent anything else first.  It is closed if the stream is
+    /// dropped before either happens, e.g. because the connection was lost.
+    pub fn with_initial_settings(
+        stream: Box<dyn GrpcEndpoint>,
+    ) -> (Self, oneshot::Receiver<Result<(), String>>) {
+        let (tx, rx) = oneshot::channel();
+        let stream = Self {
+            inner: stream,
+            initial_settings: Some(InitialSettingsDetector {
+                header: [0; FRAME_HEADER_LEN],
+                bytes_read: 0,
+                tx,
+            }),
+        };
+        (stream, rx)
+    }
+}
+
+/// The length of an HTTP/2 frame header (RFC 9113, section 4.1).
+const FRAME_HEADER_LEN: usize = 9;
+
+/// Finds the end of the SETTINGS frame that must be the first frame sent by an
+/// HTTP/2 server (RFC 9113, section 3.4).
+///
+/// TODO: H2 and hyper have open upstream PRs to add this functionality there;
+/// swap to it when it's available.
+struct InitialSettingsDetector {
+    header: [u8; FRAME_HEADER_LEN],
+    /// The number of bytes read so far, including the header.
+    bytes_read: usize,
+    tx: oneshot::Sender<Result<(), String>>,
+}
+
+impl InitialSettingsDetector {
+    /// Processes the next bytes read from the server.  Returns the outcome once
+    /// it is known.
+    fn read(&mut self, data: &[u8]) -> Option<Result<(), String>> {
+        const SETTINGS: u8 = 0x4;
+        const ACK: u8 = 0x1;
+
+        if self.bytes_read < FRAME_HEADER_LEN {
+            let n = data.len().min(FRAME_HEADER_LEN - self.bytes_read);
+            self.header[self.bytes_read..][..n].copy_from_slice(&data[..n]);
+        }
+        self.bytes_read += data.len();
+        if self.bytes_read < FRAME_HEADER_LEN {
+            return None;
+        }
+
+        let [len0, len1, len2, frame_type, flags, ..] = self.header;
+        if frame_type != SETTINGS || flags & ACK != 0 {
+            return Some(Err(
+                "the server did not start the HTTP/2 connection with a SETTINGS frame".to_string(),
+            ));
+        }
+        let payload_len = u32::from_be_bytes([0, len0, len1, len2]) as usize;
+        (self.bytes_read >= FRAME_HEADER_LEN + payload_len).then_some(Ok(()))
     }
 }
 
@@ -119,14 +190,22 @@ impl hyper::rt::Read for HyperStream {
         cx: &mut Context<'_>,
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<Result<(), io::Error>> {
+        let this = self.project();
         let n = unsafe {
             let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
-            match self
-                .project()
+            match this
                 .inner
                 .poll_read_private(cx, &mut tbuf, private::SealedToken)
             {
-                Poll::Ready(Ok(())) => tbuf.filled().len(),
+                Poll::Ready(Ok(())) => {
+                    if let Some(detector) = this.initial_settings
+                        && let Some(outcome) = detector.read(tbuf.filled())
+                        && let Some(detector) = this.initial_settings.take()
+                    {
+                        let _ = detector.tx.send(outcome);
+                    }
+                    tbuf.filled().len()
+                }
                 other => return other,
             }
         };

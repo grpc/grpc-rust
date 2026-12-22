@@ -66,7 +66,7 @@ pub mod metadata;
 pub mod rt;
 pub mod server;
 
-mod byte_str;
+mod backoff;
 mod inmemory;
 mod macros;
 mod send_future;
@@ -87,6 +87,24 @@ pub mod __unstable {
 
     pub mod rt {
         pub use crate::rt::unstable::*;
+
+        /// Establishes a TCP connection using the given runtime.
+        pub fn grpc_runtime_tcp_stream(
+            runtime: &crate::rt::GrpcRuntime,
+            target: std::net::SocketAddr,
+            opts: TcpOptions,
+        ) -> BoxFuture<Result<Box<dyn GrpcEndpoint>, String>> {
+            runtime.tcp_stream(target, opts)
+        }
+
+        /// Establishes a Unix domain socket connection using the given runtime.
+        pub fn grpc_runtime_unix_stream(
+            runtime: &crate::rt::GrpcRuntime,
+            path: std::path::PathBuf,
+            opts: UnixSocketOptions,
+        ) -> BoxFuture<Result<Box<dyn GrpcEndpoint>, String>> {
+            runtime.unix_stream(path, opts)
+        }
     }
     pub mod client {
         pub mod boxed {
@@ -100,6 +118,9 @@ pub mod __unstable {
         }
         pub mod service_config {
             pub use crate::client::service_config::*;
+        }
+        pub mod transport {
+            pub use crate::client::transport::*;
         }
     }
     pub mod credentials {
@@ -119,6 +140,19 @@ pub mod __unstable {
             crate::credentials::ProtocolInfo::new(security_protocol)
         }
     }
+    pub mod metadata {
+        /// Converts an HTTP [`http::HeaderMap`] into a [`crate::metadata::MetadataMap`].
+        pub fn metadata_map_from_headers(
+            headers: &http::HeaderMap,
+        ) -> Result<crate::metadata::MetadataMap, String> {
+            crate::metadata::MetadataMap::from_headers(headers)
+        }
+
+        /// Converts a [`crate::metadata::MetadataMap`] into an HTTP [`http::HeaderMap`].
+        pub fn metadata_map_into_headers(map: crate::metadata::MetadataMap) -> http::HeaderMap {
+            map.into_headers()
+        }
+    }
 }
 
 #[cfg(feature = "__internal")]
@@ -127,12 +161,11 @@ pub mod __internal {
     pub use crate::private::InternalToken;
     pub use crate::private::InternalTrait;
 
+    pub mod backoff {
+        pub use crate::backoff::*;
+    }
     pub mod client {
         pub mod name_resolution {
-            // TODO: Move `backoff` outside of `name_resolution`.
-            pub mod backoff {
-                pub use crate::client::name_resolution::backoff::*;
-            }
             pub mod config_selector {
                 pub use crate::client::name_resolution::config_selector::*;
             }
@@ -143,6 +176,10 @@ pub mod __internal {
             pub mod producer {
                 pub use crate::client::load_balancing::producer::*;
             }
+        }
+        pub mod service_config {
+            pub use crate::client::service_config::duration::GrpcDuration;
+            pub use crate::client::service_config::serde_bindings::SerdeI64;
         }
     }
 }

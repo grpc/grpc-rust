@@ -52,7 +52,7 @@ use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::WorkScheduler;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
-use crate::core::Address;
+use crate::client::name_resolution::EndpointAddress;
 use crate::rt::GrpcRuntime;
 
 /// A type that runs on a subchannel and publishes data to the watches on it.
@@ -113,7 +113,7 @@ pub struct ProducerOptions {
     /// The subchannel's state when the producer is created.
     pub state: SubchannelState,
     /// The subchannel's address.
-    pub address: Address,
+    pub address: EndpointAddress,
     /// The runtime for spawning tasks and timers.
     pub runtime: GrpcRuntime,
     /// The channel's configured health check service name.  Only grpc's own
@@ -424,7 +424,7 @@ struct ProducerSetInner {
     producers: HashMap<TypeId, Box<dyn DynProducer>>,
     next_id: u64,
     invoker: ArcInvoker,
-    address: Address,
+    address: EndpointAddress,
     runtime: GrpcRuntime,
     health_service_name: watch::Receiver<Option<String>>,
 }
@@ -464,7 +464,7 @@ impl ProducerSet {
     pub(crate) fn new(
         state: SubchannelState,
         invoker: ArcInvoker,
-        address: Address,
+        address: EndpointAddress,
         runtime: GrpcRuntime,
         health_service_name: watch::Receiver<Option<String>>,
     ) -> Self {
@@ -582,7 +582,7 @@ pub(crate) mod test_utils {
         ProducerSet::new(
             state,
             invoker,
-            Address::default(),
+            crate::client::load_balancing::test_utils::test_address("test"),
             crate::rt::test_runtime(),
             health_service_name,
         )
@@ -646,8 +646,8 @@ mod tests {
         fn delegate(&self) -> &Arc<dyn Subchannel> {
             panic!("no delegate")
         }
-        fn address(&self) -> Address {
-            Address::default()
+        fn address(&self) -> EndpointAddress {
+            crate::client::load_balancing::test_utils::test_address("test")
         }
         fn get_attribute_dyn(&self, id: TypeId) -> Option<&dyn Any> {
             (id == TypeId::of::<ProducerSet>()).then_some(&self.producers as &dyn Any)
@@ -1107,7 +1107,7 @@ mod tests {
         let (_guard, _events) = setup();
         let sc: Arc<dyn Subchannel> = Arc::new(
             crate::client::load_balancing::test_utils::TestSubchannel::new(
-                Address::default(),
+                crate::client::load_balancing::test_utils::test_address("test"),
                 mpsc::channel().0,
             ),
         );

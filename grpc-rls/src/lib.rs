@@ -47,7 +47,16 @@ mod cache;
     not(test),
     expect(
         dead_code,
-        reason = "no caller until the RLS LB policy config and picker are implemented."
+        reason = "no caller until the RLS LB policy is implemented."
+    )
+)]
+mod config;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the RLS LB policy picker is implemented."
     )
 )]
 mod keys;

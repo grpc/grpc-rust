@@ -22,14 +22,13 @@
  *
  */
 
-use grpc::async_trait;
 use grpc::server::CallOptions;
-use grpc::server::DynHandle;
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::server::Handle;
+use grpc::server::RecvStream;
 use grpc::server::RequestHeaders;
 use grpc::server::ResponseStreamItem;
 use grpc::server::SendOptions;
+use grpc::server::SendStream;
 use grpc::server::Trailers;
 use protobuf::AsMut;
 use protobuf::AsView;
@@ -80,24 +79,23 @@ impl<M> UnaryAdapter<M> {
     }
 }
 
-#[async_trait]
-impl<M> DynHandle for UnaryAdapter<M>
+impl<M> Handle for UnaryAdapter<M>
 where
     M: UnaryMethod,
 {
-    async fn dyn_handle(
+    async fn handle(
         &self,
         _headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        mut rx: Box<dyn DynRecvStream>,
+        tx: &mut impl SendStream,
+        mut rx: impl RecvStream + 'static,
     ) -> Trailers {
         // TODO: Allocate both the request and response messages together in an
         // arena.
         let mut req = <M::Request as Default>::default();
         let mut resp = <M::Response as Default>::default();
 
-        match rx.dyn_recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
+        match rx.recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
             None => {
                 return trailers_from_status(Err(ServerStatusError::new(
                     StatusCodeError::Internal,
@@ -113,7 +111,7 @@ where
             Some(Ok(_)) => {}
         }
 
-        match rx.dyn_recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
+        match rx.recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
             None => {}
             Some(Err(_)) => {
                 return trailers_from_status(Err(ServerStatusError::new(
@@ -140,9 +138,7 @@ where
             let mut options = SendOptions::default();
             options.final_msg = true;
 
-            let _ = tx
-                .dyn_send(ResponseStreamItem::Message(&send), options)
-                .await;
+            let _ = tx.send(ResponseStreamItem::Message(&send), options).await;
         }
 
         trailers_from_status(status)
@@ -156,11 +152,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use grpc::core::Address;
+    use grpc::core::ArcAddress;
     use grpc::core::ConnectionInfo;
     use grpc::core::RecvMessage;
     use grpc::core::StreamEnded;
     use grpc::core::StreamError;
+    use grpc::core::UnixAddress;
     use grpc::credentials::SecurityInfo;
     use grpc::server::RecvStream;
     use grpc::server::SendStream;
@@ -225,17 +222,17 @@ mod tests {
         });
 
         let connection_info = ConnectionInfo::new(
-            Address::default(),
-            Address::default(),
+            ArcAddress::new(UnixAddress::unnamed()),
+            ArcAddress::new(UnixAddress::unnamed()),
             SecurityInfo::new(""),
         );
         let headers = RequestHeaders::new("/test.TestService/TestMethod", connection_info);
 
         let mut tx = MockSendStream;
-        let rx: Box<dyn DynRecvStream> = Box::new(MockRecvStream::new(items));
+        let rx = MockRecvStream::new(items);
 
         adapter
-            .dyn_handle(headers, CallOptions::default(), &mut tx, rx)
+            .handle(headers, CallOptions::default(), &mut tx, rx)
             .await
     }
 

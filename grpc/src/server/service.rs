@@ -22,10 +22,7 @@
  *
  */
 
-use std::sync::Arc;
-
-use crate::server::DynHandle;
-use crate::server::DynHandleWrapper;
+use crate::server::boxed::ArcHandler;
 use crate::server::descriptor::ServiceDescriptor;
 use crate::server::interceptor::HandleExt;
 use crate::server::interceptor::Intercept;
@@ -41,9 +38,9 @@ pub trait Service: Send + 'static {
     /// enabling use cases like server reflection and service listing.
     fn descriptor(&self) -> ServiceDescriptor;
 
-    /// Produces all method handlers for this service as type-erased dynamic handlers
+    /// Produces all method handlers for this service as type-erased handlers
     /// paired with their full method path (e.g. `"/mypackage.Echo/UnaryEcho"`).
-    fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)>;
+    fn register_methods(self) -> Vec<(String, ArcHandler)>;
 }
 
 /// A service wrapped with an interceptor that applies to all its methods.
@@ -64,14 +61,13 @@ where
         self.service.descriptor()
     }
 
-    fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+    fn register_methods(self) -> Vec<(String, ArcHandler)> {
         let methods = self.service.register_methods();
         methods
             .into_iter()
             .map(|(path, handler)| {
-                let intercepted =
-                    DynHandleWrapper(handler).with_interceptor(self.interceptor.clone());
-                (path, Arc::new(intercepted) as Arc<dyn DynHandle>)
+                let intercepted = handler.with_interceptor(self.interceptor.clone());
+                (path, ArcHandler::new(intercepted))
             })
             .collect()
     }
@@ -189,10 +185,10 @@ mod tests {
             )
         }
 
-        fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+        fn register_methods(self) -> Vec<(String, ArcHandler)> {
             vec![(
                 "/test.MockService/Method".to_string(),
-                Arc::new(TrackingHandler { order: self.order }),
+                ArcHandler::new(TrackingHandler { order: self.order }),
             )]
         }
     }

@@ -59,16 +59,16 @@ use crate::client::SendStream as _;
 use crate::client::Trailers;
 use crate::client::boxed::BoxInvoker;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
 use crate::client::name_resolution::test_utils::FakeResolverBuilder;
 use crate::client::transport::SecurityOpts;
-use crate::client::transport::Transport as _;
 use crate::client::transport::TransportOptions;
 use crate::client::transport::registry::GLOBAL_TRANSPORT_REGISTRY;
-use crate::core::Address;
+use crate::core::ArcAddress;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
+use crate::core::TcpAddress;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::CompositeChannelCredentials;
 use crate::credentials::LocalChannelCredentials;
@@ -139,7 +139,7 @@ pub(crate) async fn tonic_transport_rpc() {
     println!("EchoServer listening on: {addr}");
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(TCP_IP_NETWORK_TYPE)
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -147,11 +147,7 @@ pub(crate) async fn tonic_transport_rpc() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = Address {
-        network_type: TCP_IP_NETWORK_TYPE,
-        address: addr.to_string().into(),
-        attributes: Attributes::new(),
-    };
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, mut disconnection_listener) = builder
         .connect(
             &address,
@@ -242,19 +238,17 @@ async fn grpc_invoke_tonic_unary() {
     assert_eq!(resp.message, "hello interop");
 
     let connection_info = headers.connection_info();
-    assert_eq!(
-        connection_info.local_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    let local_addr: SocketAddr = connection_info.local_address().address.parse().unwrap();
+    let local_addr = connection_info
+        .local_address()
+        .downcast_ref::<TcpAddress>()
+        .unwrap()
+        .socket_addr();
     assert_eq!(local_addr.ip(), addr.ip());
     assert_eq!(
-        connection_info.remote_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    assert_eq!(
-        connection_info.remote_address().address.to_string(),
-        addr.to_string()
+        connection_info
+            .remote_address()
+            .downcast_ref::<TcpAddress>(),
+        Some(&TcpAddress::new(addr))
     );
     assert_eq!(connection_info.security_info().security_protocol(), "local");
 
@@ -284,11 +278,12 @@ mod unix_tests {
     use tokio_stream::wrappers::UnixListenerStream;
 
     use super::*;
-    use crate::client::name_resolution::UNIX_NETWORK_TYPE;
+    use crate::core::UnixAddress;
 
     async fn run_unix_test(bind_path: &PathBuf, target: &str) {
         let listener = UnixListener::bind(bind_path).unwrap();
-        let expected_remote_addr = bind_path.to_string_lossy().into_owned();
+        let listener_addr = listener.local_addr().unwrap();
+        let expected_remote_addr = UnixAddress::from_socket_addr(&listener_addr.into());
         let channel =
             Channel::builder(target, LocalChannelCredentials::new_arc(), test_runtime()).build();
 
@@ -300,19 +295,18 @@ mod unix_tests {
         assert!(trailers.status().is_ok());
 
         let connection_info = headers.connection_info();
-        assert_eq!(
-            connection_info.local_address().network_type,
-            UNIX_NETWORK_TYPE
-        );
         // The client end of a Unix connection is unnamed.
-        assert_eq!(&*connection_info.local_address().address, "");
-        assert_eq!(
-            connection_info.remote_address().network_type,
-            UNIX_NETWORK_TYPE
+        assert!(
+            connection_info
+                .local_address()
+                .downcast_ref::<UnixAddress>()
+                .is_some_and(|a| a.is_unnamed())
         );
         assert_eq!(
-            connection_info.remote_address().address.to_string(),
-            expected_remote_addr
+            connection_info
+                .remote_address()
+                .downcast_ref::<UnixAddress>(),
+            Some(&expected_remote_addr)
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
         assert!(
@@ -437,12 +431,10 @@ async fn grpc_invoke_failure_cases() {
             .as_ref()
             .expect("connection_info should be present in trailers");
         assert_eq!(
-            connection_info.remote_address().network_type,
-            TCP_IP_NETWORK_TYPE
-        );
-        assert_eq!(
-            connection_info.remote_address().address.to_string(),
-            addr.to_string()
+            connection_info
+                .remote_address()
+                .downcast_ref::<TcpAddress>(),
+            Some(&TcpAddress::new(addr))
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
     }
@@ -479,12 +471,10 @@ async fn grpc_invoke_failure_cases() {
             .as_ref()
             .expect("connection_info should be present in trailers");
         assert_eq!(
-            connection_info.remote_address().network_type,
-            TCP_IP_NETWORK_TYPE
-        );
-        assert_eq!(
-            connection_info.remote_address().address.to_string(),
-            addr.to_string()
+            connection_info
+                .remote_address()
+                .downcast_ref::<TcpAddress>(),
+            Some(&TcpAddress::new(addr))
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
     }
@@ -521,12 +511,10 @@ async fn grpc_invoke_failure_cases() {
             .as_ref()
             .expect("connection_info should be present in trailers");
         assert_eq!(
-            connection_info.remote_address().network_type,
-            TCP_IP_NETWORK_TYPE
-        );
-        assert_eq!(
-            connection_info.remote_address().address.to_string(),
-            addr.to_string()
+            connection_info
+                .remote_address()
+                .downcast_ref::<TcpAddress>(),
+            Some(&TcpAddress::new(addr))
         );
         assert_eq!(connection_info.security_info().security_protocol(), "local");
     }
@@ -621,7 +609,7 @@ async fn tonic_transport_invalid_base64_headers() {
     let addr = server.addr();
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(TCP_IP_NETWORK_TYPE)
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -629,11 +617,7 @@ async fn tonic_transport_invalid_base64_headers() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = Address {
-        network_type: TCP_IP_NETWORK_TYPE,
-        address: addr.to_string().into(),
-        attributes: Attributes::new(),
-    };
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
@@ -684,7 +668,7 @@ async fn tonic_transport_recv_drop_cancels_send() {
     let addr = server.addr();
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(TCP_IP_NETWORK_TYPE)
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -692,11 +676,7 @@ async fn tonic_transport_recv_drop_cancels_send() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = Address {
-        network_type: TCP_IP_NETWORK_TYPE,
-        address: addr.to_string().into(),
-        attributes: Attributes::new(),
-    };
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
             &address,
@@ -884,9 +864,8 @@ async fn address_attributes_passed_to_credentials() {
     resolver
         .update(ResolverUpdate {
             endpoints: Ok(vec![Endpoint {
-                addresses: vec![Address {
-                    network_type: TCP_IP_NETWORK_TYPE,
-                    address: addr.to_string().into(),
+                addresses: vec![EndpointAddress {
+                    address: ArcAddress::new(TcpAddress::new(addr)),
                     attributes: Attributes::new().add(TestAddressAttribute(42)),
                 }],
                 ..Default::default()
@@ -959,12 +938,10 @@ async fn trailers_only_metadata() {
         .as_ref()
         .expect("trailers should contain connection_info in trailers-only response");
     assert_eq!(
-        connection_info.remote_address().network_type,
-        TCP_IP_NETWORK_TYPE
-    );
-    assert_eq!(
-        connection_info.remote_address().address.to_string(),
-        addr.to_string()
+        connection_info
+            .remote_address()
+            .downcast_ref::<TcpAddress>(),
+        Some(&TcpAddress::new(addr))
     );
 
     server.stop().await;
@@ -1102,7 +1079,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
     });
 
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(TCP_IP_NETWORK_TYPE)
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let config = Arc::new(TransportOptions::default());
     let securty_opts = SecurityOpts {
@@ -1110,11 +1087,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = Address {
-        network_type: TCP_IP_NETWORK_TYPE,
-        address: addr.to_string().into(),
-        attributes: Attributes::new(),
-    };
+    let address = ArcAddress::new(TcpAddress::new(addr));
 
     let (conn, _sec_info, _disconnection_listener) = builder
         .connect(
@@ -1155,18 +1128,14 @@ async fn connect_transport(
     addr: SocketAddr,
 ) -> (BoxInvoker, oneshot::Receiver<Result<(), String>>) {
     let builder = GLOBAL_TRANSPORT_REGISTRY
-        .get_transport(TCP_IP_NETWORK_TYPE)
+        .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
     let security_opts = SecurityOpts {
         credentials: LocalChannelCredentials::new_arc(),
         authority: Authority::new("localhost".to_string(), None),
         handshake_info: ClientHandshakeInfo::default(),
     };
-    let address = Address {
-        network_type: TCP_IP_NETWORK_TYPE,
-        address: addr.to_string().into(),
-        attributes: Attributes::new(),
-    };
+    let address = ArcAddress::new(TcpAddress::new(addr));
     let (conn, _sec_info, disconnection_listener) = builder
         .connect(
             &address,
@@ -1222,8 +1191,8 @@ type RawH2Request = (
 /// stream directly.
 ///
 /// It accepts a single connection and responds successfully to the first RPC on
-/// it, which is expected to be from [`warm_up`].  Later requests are delivered
-/// via [`RawH2Server::next_request`].
+/// it, which is expected to be from [`warm_up_unpaused`].  Later requests are
+/// delivered via [`RawH2Server::next_request`].
 struct RawH2Server {
     addr: SocketAddr,
     requests: mpsc::UnboundedReceiver<RawH2Request>,
@@ -1257,12 +1226,14 @@ impl RawH2Server {
 }
 
 /// Performs an RPC without a deadline to ensure `channel` is connected, so that
-/// RPCs later in a test do not race with connection establishment.  (With a
-/// paused clock, tokio may advance time to the RPC's deadline while waiting on
-/// real I/O.)
+/// RPCs later in a test do not race with connection establishment.
+///
+/// The caller must ensure the clock is not paused when calling this.  With a
+/// paused clock, tokio may auto-advance time to a pending timer (e.g. the
+/// subchannel's connect timeout) while waiting on real I/O, failing the RPC.
 ///
 /// The server must respond to the RPC successfully.
-async fn warm_up(channel: &Channel) {
+async fn warm_up_unpaused(channel: &Channel) {
     let (_tx, mut rx) = channel
         .invoke(
             RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),
@@ -1313,6 +1284,30 @@ async fn read_request_stream_end(mut body: h2::RecvStream) -> RequestStreamEnd {
             }
         }
     }
+}
+
+/// Runs `f` with tokio's clock unpaused, then pauses the clock again, so that
+/// `f` can wait on real I/O without tokio auto-advancing the clock to pending
+/// timers.  The clock must be paused when this is called.
+///
+/// tokio's timers have millisecond granularity, and auto-advancing a paused
+/// clock preserves its sub-millisecond offset from the timer wheel's
+/// boundaries.  Running in real time leaves that offset arbitrary, which would
+/// make every later sleep overshoot by 1ms, so this restores the offset the
+/// clock had before `f` was called.
+// TODO: clean up the above when switching to a tokio version that includes the
+// fix to https://github.com/tokio-rs/tokio/issues/8678, and sleep(1ms) after
+// re-pausing the clock instead of manually advancing time.
+async fn with_unpaused_clock<T>(f: impl Future<Output = T>) -> T {
+    let paused_at = now();
+    tokio::time::resume();
+    let result = f.await;
+    tokio::time::pause();
+    let sub_ms = ((now() - paused_at).as_nanos() % 1_000_000) as u64;
+    if sub_ms != 0 {
+        tokio::time::advance(Duration::from_nanos(1_000_000 - sub_ms)).await;
+    }
+    result
 }
 
 /// Returns the current time according to the runtime's clock, which follows
@@ -1411,7 +1406,7 @@ async fn deadline_exceeded_during_recv() {
     let target = format!("dns:///{}", server.addr);
     let channel = Channel::builder(&target, Arc::new(composite_creds), test_runtime()).build();
     // Connect first, so that only the call credentials delay the RPC below.
-    warm_up(&channel).await;
+    with_unpaused_clock(warm_up_unpaused(&channel)).await;
 
     let (mut tx, mut rx) = channel
         .invoke(
@@ -1460,7 +1455,7 @@ async fn deadline_exceeded_during_send_resets_instead_of_half_closing() {
     let target = format!("dns:///{}", server.addr);
     let channel =
         Channel::builder(&target, LocalChannelCredentials::new_arc(), test_runtime()).build();
-    warm_up(&channel).await;
+    with_unpaused_clock(warm_up_unpaused(&channel)).await;
 
     let (mut tx, mut rx) = channel
         .invoke(
@@ -1521,7 +1516,7 @@ async fn request_scheme(credentials: Arc<dyn ChannelCredentials>) -> Option<Stri
     let mut server = RawH2Server::start().await;
     let target = format!("dns:///{}", server.addr);
     let channel = Channel::builder(&target, credentials, test_runtime()).build();
-    warm_up(&channel).await;
+    warm_up_unpaused(&channel).await;
     let (_tx, _rx) = channel
         .invoke(
             RequestHeaders::new().with_method_name("/grpc.examples.echo.Echo/UnaryEcho"),

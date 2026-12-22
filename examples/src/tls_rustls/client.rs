@@ -33,6 +33,7 @@ use hyper::Uri;
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioExecutor};
 use pb::{EchoRequest, echo_client::EchoClient};
 use tokio_rustls::rustls::{
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, pem::PemObject as _},
     {ClientConfig, RootCertStore},
 };
@@ -48,7 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let certs = CertificateDer::pem_reader_iter(&mut buf).collect::<Result<Vec<_>, _>>()?;
     roots.add_parsable_certificates(certs.into_iter());
 
-    let tls = ClientConfig::builder()
+    let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
 

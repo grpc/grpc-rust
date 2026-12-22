@@ -32,17 +32,16 @@
 //! # Key Concepts
 //!
 //! - **[`Server`]:** The main entry point for server-side gRPC operations.
-//! - **[`Listener`]:** A bound gRPC transport listener that accepts incoming
+//! - **[`Listener`]:** A gRPC transport listener that accepts incoming
 //!   connections for a [`Server`] to serve, e.g. [`Http2Listener`].
 //! - **[`Handle`]:** A trait implemented by services to handle incoming RPCs.
 //!
 //! # Listeners and Runtimes
 //!
-//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections) and is
-//! bound as soon as it is created, so its [`local_addr`](Listener::local_addr)
-//! is available before serving. Some listeners, like [`Http2Listener`], are
-//! built on top of a socket that the application binds and configures (e.g. a
-//! [`std::net::TcpListener`]); others need no socket at all.
+//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections). Some
+//! listeners, like [`Http2Listener`], wrap a socket that the application has
+//! already bound and configured (e.g. a [`std::net::TcpListener`]); others
+//! need no socket at all.
 //!
 //! Each listener is created with a [`GrpcRuntime`], which it uses to accept
 //! and drive its connections. A [`Server`] has no runtime of its own, so a
@@ -56,15 +55,17 @@
 //!   initiate a request.
 //! - **[`ResponseHeaders`] / [`Trailers`]:** Represent gRPC headers and
 //!   trailers sent to the client during the server's response.
+//! - **[`ArcHandler`]:** A type-erased [`Handle`], used by
+//!   [`Service`](service::Service) implementations to register their methods.
+//!   See the [`boxed`] module for this and other type-erased wrappers.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::watch;
 
-use crate::async_trait;
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
@@ -74,23 +75,20 @@ use crate::metadata::AsciiMetadataValue;
 use crate::metadata::MetadataMap;
 use crate::private::SealedToken;
 use crate::rt::GrpcRuntime;
-use crate::send_future::SendFuture;
 
+pub mod boxed;
 pub mod builder;
 pub mod descriptor;
 pub(crate) mod http2_config;
 pub mod interceptor;
-mod listener_address;
 pub(crate) mod router;
 pub mod service;
 pub(crate) mod transport;
 
+use boxed::ArcHandler;
 use builder::ServerBuilder;
 pub use http2_config::Http2Config;
 use interceptor::Identity;
-pub use listener_address::ListenerAddress;
-pub use listener_address::TcpAddress;
-pub use listener_address::UnixListenerAddress;
 pub use transport::hyper::Http2Listener;
 pub use transport::hyper::Http2ListenerBuilder;
 
@@ -134,7 +132,7 @@ pub trait GracefulConnection: Future<Output = Result<(), String>> + Send + 'stat
 /// Create one with [`Server::builder`], then call [`Server::serve`] with one
 /// or more [`Listener`]s.
 pub struct Server {
-    handler: Option<Arc<dyn DynHandle>>,
+    handler: Option<ArcHandler>,
 }
 
 mod sealed {
@@ -143,10 +141,10 @@ mod sealed {
     impl Sealed for crate::server::transport::hyper::Http2Listener {}
 }
 
-/// A bound gRPC transport listener that yields incoming connections.
+/// A gRPC transport listener that yields incoming connections.
 ///
-/// A listener is bound when it is created, and carries the [`GrpcRuntime`]
-/// used to drive the connections it accepts.
+/// A listener carries the [`GrpcRuntime`] used to drive the connections it
+/// accepts.
 ///
 /// # Shutdown and drop semantics
 ///
@@ -177,7 +175,7 @@ pub trait Listener: sealed::Sealed + Send + Sync + 'static {
     fn runtime(&self, token: SealedToken) -> &GrpcRuntime;
 
     /// Returns the address this listener is bound to.
-    fn local_addr(&self) -> &dyn ListenerAddress;
+    fn local_address(&self) -> &ArcAddress;
 }
 
 /// A connection accepted by a [`Listener`] that can serve RPCs.
@@ -191,7 +189,7 @@ pub trait Transport: Send + 'static {
     ///
     /// The transport uses the runtime provided by the [`Listener`] that
     /// created it.
-    fn serve(self, handler: Arc<dyn DynHandle>, token: SealedToken) -> Self::Connection;
+    fn serve(self, handler: ArcHandler, token: SealedToken) -> Self::Connection;
 }
 
 /// Coordinates graceful shutdown across all spawned connections.
@@ -252,7 +250,7 @@ impl Server {
     /// Creates a new server with the given handler.
     pub(crate) fn new(handler: impl Handle + 'static) -> Self {
         Self {
-            handler: Some(Arc::new(handler)),
+            handler: Some(ArcHandler::new(handler)),
         }
     }
 
@@ -262,9 +260,9 @@ impl Server {
     /// multiple listeners concurrently by calling this method once per
     /// listener.
     ///
-    /// After the accept loop ends, the listener is dropped, all open HTTP/2
-    /// connections receive a GOAWAY frame, and the server waits for in-flight
-    /// RPCs to finish before returning.
+    /// After the accept loop ends, the server drains as described in
+    /// [`Server::serve_with_shutdown`] before returning. To also stop serving
+    /// gracefully on demand, use [`Server::serve_with_shutdown`].
     ///
     /// # Errors
     ///
@@ -282,17 +280,22 @@ impl Server {
     /// When `signal` completes:
     /// 1. The server stops accepting new connections and drops the listener,
     ///    immediately closing the listening socket.
-    /// 2. All open HTTP/2 connections receive a GOAWAY frame.
+    /// 2. Every open connection is drained (e.g. for HTTP/2, by sending a
+    ///    GOAWAY frame).
     /// 3. In-flight RPCs continue to completion.
-    /// 4. This method returns once all connections are closed.
+    /// 4. This method returns `Ok(())` once all connections are closed.
     ///
-    /// If the listener fails to accept, the server drains the same way and
-    /// then returns the listener's error.
+    /// If the listener fails to accept, the server drains the same way and then
+    /// returns the listener's error.
     ///
     /// Draining has no time limit. To bound it, drop the returned future, for
     /// example by racing it against a timer; dropping it closes all remaining
     /// connections.
-    pub(crate) async fn serve_with_shutdown(
+    ///
+    /// To stop multiple listeners with one signal, give each call its own clone
+    /// of a shared signal, e.g. `token.clone().cancelled_owned()` from a
+    /// `tokio_util::sync::CancellationToken`.
+    pub async fn serve_with_shutdown(
         &self,
         listener: impl Listener,
         signal: impl Future<Output = ()>,
@@ -357,33 +360,6 @@ pub trait Handle: Send + Sync {
     ) -> Trailers;
 }
 
-#[doc(hidden)]
-#[async_trait]
-pub trait DynHandle: Send + Sync {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers;
-}
-
-#[async_trait]
-impl<T: Handle> DynHandle for T {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        mut tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers {
-        self.handle(headers, options, &mut tx, rx).make_send().await
-    }
-}
-
-pub(crate) type BoxedRecvStream = Box<dyn DynRecvStream>;
-
 /// An item in a response stream from the server's view.
 ///
 /// These items are sent to the client via a [`SendStream`], using references to
@@ -395,21 +371,6 @@ pub enum ResponseStreamItem<'a> {
     Message(&'a dyn SendMessage),
 }
 
-/// Bridges [`DynHandle`] (object-safe) back to [`Handle`] (generic),
-/// enabling interceptor composition on top of a dynamic handler.
-pub(crate) struct DynHandleWrapper(pub Arc<dyn DynHandle>);
-
-impl Handle for DynHandleWrapper {
-    async fn handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut impl SendStream,
-        rx: impl RecvStream + 'static,
-    ) -> Trailers {
-        self.0.dyn_handle(headers, options, tx, Box::new(rx)).await
-    }
-}
 /// Represents the sending side of a server stream.  See `ResponseStream`
 /// documentation for information about the different types of items and the
 /// order in which they must be sent.
@@ -429,47 +390,6 @@ pub trait SendStream {
         item: ResponseStreamItem<'_>,
         options: SendOptions,
     ) -> Result<(), StreamEnded>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynSendStream: Send {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded>;
-}
-
-#[async_trait]
-impl<T: SendStream> DynSendStream for T {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        self.send(item, options).await
-    }
-}
-
-impl SendStream for &mut (dyn DynSendStream + '_) {
-    async fn send(
-        &mut self,
-        item: ResponseStreamItem<'_>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        (**self).dyn_send(item, options).await
-    }
-}
-
-impl SendStream for Box<dyn DynSendStream + '_> {
-    async fn send(
-        &mut self,
-        item: ResponseStreamItem<'_>,
-        options: SendOptions,
-    ) -> Result<(), StreamEnded> {
-        (**self).dyn_send(item, options).await
-    }
 }
 
 /// Contains settings to configure a send operation on a SendStream.
@@ -502,25 +422,6 @@ pub trait RecvStream {
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the RecvStream are undefined and data may be lost.
     async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynRecvStream: Send {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
-}
-
-#[async_trait]
-impl<T: RecvStream> DynRecvStream for T {
-    async fn dyn_recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        self.recv(msg).await
-    }
-}
-
-impl RecvStream for Box<dyn DynRecvStream + '_> {
-    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        (**self).dyn_recv(msg).await
-    }
 }
 
 /// Contains all information transmitted in the response headers of an RPC.
@@ -717,7 +618,6 @@ impl Trailers {
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -728,11 +628,12 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::core::Address;
+    use crate::core::TcpAddress;
     use crate::core::test_connection_info;
     use crate::credentials::LocalServerCredentials;
     use crate::credentials::ServerCredentials;
     use crate::rt::test_runtime;
-    use crate::server::TcpAddress;
     /// A mock connection with one RPC in flight. It finishes only when the test
     /// sends on its finish sender, even after [`graceful_shutdown`], which it
     /// reports on its shutdown receiver.
@@ -949,14 +850,16 @@ mod tests {
             .unwrap();
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, PartialEq, Eq, Hash)]
     struct MockListenerAddress;
 
-    impl ListenerAddress for MockListenerAddress {
-        fn network(&self) -> &str {
-            "mock"
+    impl std::fmt::Display for MockListenerAddress {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("mock")
         }
     }
+
+    impl Address for MockListenerAddress {}
 
     /// A mock listener that records when it is dropped via an atomic flag,
     /// and yields [`MockTransport`]s from a channel.
@@ -1010,8 +913,10 @@ mod tests {
             &self.runtime
         }
 
-        fn local_addr(&self) -> &dyn ListenerAddress {
-            &MockListenerAddress
+        fn local_address(&self) -> &ArcAddress {
+            static ADDR: std::sync::LazyLock<ArcAddress> =
+                std::sync::LazyLock::new(|| ArcAddress::new(MockListenerAddress));
+            &ADDR
         }
     }
 
@@ -1058,12 +963,12 @@ mod tests {
     impl Transport for MockTransport {
         type Connection = MockServingConnection;
 
-        fn serve(self, handler: Arc<dyn DynHandle>, _token: SealedToken) -> Self::Connection {
+        fn serve(self, handler: ArcHandler, _token: SealedToken) -> Self::Connection {
             let inner = Box::pin(async move {
                 let mut tx = NopSendStream;
-                let rx = Box::new(NopRecvStream);
+                let rx = NopRecvStream;
                 let _ = handler
-                    .dyn_handle(
+                    .handle(
                         RequestHeaders::new("/test.Draining/Method", test_connection_info()),
                         CallOptions::new(),
                         &mut tx,
@@ -1161,10 +1066,10 @@ mod tests {
                 )
             }
 
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![(
                     "/test.Draining/Method".to_string(),
-                    Arc::new(DrainingHandler {
+                    ArcHandler::new(DrainingHandler {
                         started: self.started,
                         unblock: self.unblock,
                     }),
@@ -1266,8 +1171,10 @@ mod tests {
                 &self.0
             }
 
-            fn local_addr(&self) -> &dyn ListenerAddress {
-                &MockListenerAddress
+            fn local_address(&self) -> &ArcAddress {
+                static ADDR: std::sync::LazyLock<ArcAddress> =
+                    std::sync::LazyLock::new(|| ArcAddress::new(MockListenerAddress));
+                &ADDR
             }
         }
 
@@ -1291,10 +1198,10 @@ mod tests {
             .with_config(config)
             .build();
 
-        let local_addr = listener.local_addr();
-        let tcp_addr = (local_addr as &dyn Any)
+        let local_addr = listener.local_address();
+        let tcp_addr = local_addr
             .downcast_ref::<TcpAddress>()
             .expect("expected TcpAddress");
-        assert!(tcp_addr.0.port() > 0);
+        assert!(tcp_addr.socket_addr().port() > 0);
     }
 }

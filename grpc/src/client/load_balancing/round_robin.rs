@@ -234,7 +234,9 @@ mod test {
     use crate::client::load_balancing::subchannel::SubchannelState;
     use crate::client::load_balancing::test_utils;
     use crate::client::load_balancing::test_utils::TestEnv;
-    use crate::core::Address;
+    use crate::client::load_balancing::test_utils::test_address;
+    use crate::client::name_resolution::EndpointAddress;
+    use crate::core::TcpAddress;
     use crate::rt::test_runtime;
 
     // Constructs the test environment for RoundRobinPolicy tests.
@@ -247,10 +249,11 @@ mod test {
     fn create_endpoints(num_endpoints: usize) -> Vec<Endpoint> {
         let mut endpoints = Vec::with_capacity(num_endpoints);
         for i in 0..num_endpoints {
-            let addresses = vec![Address {
-                address: format!("{}.{}.{}.{}:{}", i + 1, i + 1, i + 1, i + 1, 1).into(),
-                ..Default::default()
-            }];
+            let addresses = vec![EndpointAddress::new(TcpAddress::new(
+                format!("{}.{}.{}.{}:{}", i + 1, i + 1, i + 1, i + 1, 1)
+                    .parse()
+                    .unwrap(),
+            ))];
             endpoints.push(Endpoint {
                 addresses,
                 ..Default::default()
@@ -263,10 +266,9 @@ mod test {
     fn create_endpoint(num_addresses: usize) -> Endpoint {
         let mut addresses = Vec::with_capacity(num_addresses);
         for i in 0..num_addresses {
-            addresses.push(Address {
-                address: format!("{}.{}.{}.{}:{}", i, i, i, i, i).into(),
-                ..Default::default()
-            });
+            addresses.push(EndpointAddress::new(TcpAddress::new(
+                format!("{}.{}.{}.{}:{}", i, i, i, i, i).parse().unwrap(),
+            )));
         }
         Endpoint {
             addresses,
@@ -546,14 +548,8 @@ mod test {
         let mut env = new_env();
 
         // Two initial endpoints: subchannel_one, subchannel_two
-        let addr_one = Address {
-            address: "subchannel_one".to_string().into(),
-            ..Default::default()
-        };
-        let addr_two = Address {
-            address: "subchannel_two".to_string().into(),
-            ..Default::default()
-        };
+        let addr_one = test_address("subchannel_one");
+        let addr_two = test_address("subchannel_two");
         let endpoint_one = Endpoint {
             addresses: vec![addr_one],
             ..Default::default()
@@ -571,11 +567,11 @@ mod test {
         env.expect_queuing_picker();
         let subchannel_one = all_subchannels
             .iter()
-            .find(|sc| sc.address().address == "subchannel_one".to_string().into())
+            .find(|sc| sc.address().to_string() == "subchannel_one")
             .unwrap();
         let subchannel_two = all_subchannels
             .iter()
-            .find(|sc| sc.address().address == "subchannel_two".to_string().into())
+            .find(|sc| sc.address().to_string() == "subchannel_two")
             .unwrap();
 
         env.send_subchannel_update(subchannel_one, &SubchannelState::ready());
@@ -595,10 +591,7 @@ mod test {
         assert!(picked.contains(subchannel_two));
 
         // Resolver update removes subchannel_one and adds "new"
-        let new_addr = Address {
-            address: "new".to_string().into(),
-            ..Default::default()
-        };
+        let new_addr = test_address("new");
         let new_endpoint = Endpoint {
             addresses: vec![new_addr],
             ..Default::default()

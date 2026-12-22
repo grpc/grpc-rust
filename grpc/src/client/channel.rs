@@ -37,6 +37,7 @@ use tokio::sync::SetOnce;
 use tokio::sync::mpsc;
 
 use crate::StatusError;
+use crate::backoff::ExponentialBackoff;
 use crate::client::CallOptions;
 use crate::client::ConnectivityState;
 use crate::client::Invoke;
@@ -86,7 +87,6 @@ use crate::client::service_config::ServiceConfig;
 use crate::client::stream_util::CompletionRecvStream;
 use crate::client::stream_util::FailingRecvStream;
 use crate::client::subchannel::InternalSubchannel;
-use crate::client::subchannel::NopBackoff;
 use crate::client::transport::ArcTransport;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
@@ -698,9 +698,7 @@ impl load_balancing::ChannelController for LbChannelController {
             InternalSubchannel::new_arc(
                 address.clone(),
                 transport,
-                Arc::new(NopBackoff {
-                    runtime: self.runtime.clone(),
-                }),
+                ExponentialBackoff::default(),
                 self.runtime.clone(),
                 self.security_opts.clone(),
                 work_scheduler,

@@ -22,7 +22,7 @@
  *
  */
 
-#[allow(unused, clippy::all)]
+#[allow(unused, clippy::all, rustdoc::bare_urls)]
 mod generated {
     pub mod api {
         grpc::include_proto!("google/pubsub/v1", "pubsub");

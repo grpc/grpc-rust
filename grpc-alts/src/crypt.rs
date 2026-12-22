@@ -105,7 +105,7 @@ pub enum CryptError {
     /// The record counter overflowed; the connection may no longer be used.
     CounterOverflow,
     /// The record failed authentication.
-    Decrypt,
+    AuthenticationFailure,
     /// The ciphertext is too short to contain a tag.
     TooShort,
 }
@@ -114,7 +114,7 @@ impl std::fmt::Display for CryptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CryptError::CounterOverflow => write!(f, "ALTS record counter overflowed"),
-            CryptError::Decrypt => write!(f, "ALTS record failed authentication"),
+            CryptError::AuthenticationFailure => write!(f, "ALTS record failed authentication"),
             CryptError::TooShort => write!(f, "ALTS record too short"),
         }
     }
@@ -195,7 +195,7 @@ impl RekeyingAead {
         let (key, nonce) = self.prepare(nonce);
         key.open_in_place(nonce, aead::Aad::from(aad), in_out)
             .map(|plaintext| plaintext.len())
-            .map_err(|_| CryptError::Decrypt)
+            .map_err(|_| CryptError::AuthenticationFailure)
     }
 }
 
@@ -401,7 +401,7 @@ mod tests {
         buf[0] ^= 1;
         assert_eq!(
             aead.open(&nonce, &unhex(v.aad), &mut buf),
-            Err(CryptError::Decrypt)
+            Err(CryptError::AuthenticationFailure)
         );
         let mut short = vec![0; TAG_LEN - 1];
         assert_eq!(
@@ -480,6 +480,6 @@ mod tests {
         buf.resize(plaintext_len + client_out.overhead(), 0);
         client_out.encrypt(&mut buf, plaintext_len).unwrap();
         // A reflected record must not be accepted.
-        assert_eq!(client_in.decrypt(&mut buf), Err(CryptError::Decrypt));
+        assert_eq!(client_in.decrypt(&mut buf), Err(CryptError::AuthenticationFailure));
     }
 }

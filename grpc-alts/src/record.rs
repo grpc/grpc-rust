@@ -82,9 +82,6 @@ const FRAME_TYPE: u32 = 6;
 
 /// The largest frame accepted from the peer, excluding the 4-byte length field.
 const MAX_ALLOWED_FRAME_SIZE: usize = 1024 * 1024;
-/// The smallest frame size that may be negotiated, and the frame size used
-/// when the peer does not advertise one.
-const MIN_FRAME_SIZE: usize = 16 * 1024;
 /// The largest frame size this implementation advertises to the peer.
 ///
 /// Kept at 16 KiB rather than C++/Java's 128 KiB because `aws-lc-rs`'s
@@ -104,17 +101,6 @@ const INITIAL_READ_CAPACITY: usize = MAX_FRAME_SIZE + LENGTH_FIELD_LEN;
 /// (capped at the remaining bytes of the current frame, so this mainly governs
 /// growth for frames larger than `INITIAL_READ_CAPACITY`).
 const MIN_READ_SIZE: usize = 8 * 1024;
-
-/// Determines the size of the frames to send given the peer's advertised
-/// maximum (`0` if the peer did not advertise one).
-pub fn negotiated_frame_size(peer_max_frame_size: u32) -> usize {
-    if peer_max_frame_size == 0 {
-        // Frame size negotiation is not performed if the peer does not send a
-        // max frame size (e.g. older peers).
-        return MIN_FRAME_SIZE;
-    }
-    (peer_max_frame_size as usize).clamp(MIN_FRAME_SIZE, MAX_FRAME_SIZE)
-}
 
 fn crypt_err(e: CryptError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
@@ -482,7 +468,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             }
         } else {
             // Heap fallback for frames larger than `STACK_WRITE_BUF_SIZE`. In
-            // production `negotiated_frame_size` caps outgoing frames at
+            // production, frame size negotiation caps outgoing frames at
             // `MAX_FRAME_SIZE == STACK_WRITE_BUF_SIZE`, so this path is
             // currently only exercised by tests (or if `MAX_FRAME_SIZE` is
             // raised above `STACK_WRITE_BUF_SIZE`).
@@ -533,22 +519,11 @@ mod tests {
 
     const KEY: [u8; KEY_LEN] = [0x42; KEY_LEN];
 
-    #[test]
-    fn frame_size_negotiation() {
-        assert_eq!(negotiated_frame_size(0), MIN_FRAME_SIZE);
-        assert_eq!(negotiated_frame_size(1), MIN_FRAME_SIZE);
-        assert_eq!(
-            negotiated_frame_size(64 * 1024),
-            (64 * 1024).clamp(MIN_FRAME_SIZE, MAX_FRAME_SIZE)
-        );
-        assert_eq!(negotiated_frame_size(u32::MAX), MAX_FRAME_SIZE);
-    }
-
     #[tokio::test]
     async fn roundtrip_both_directions() {
         let (a, b) = duplex(4096);
-        let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
-        let mut server = AltsRecordStream::new(b, &KEY, false, MIN_FRAME_SIZE, &[]);
+        let mut client = AltsRecordStream::new(a, &KEY, true, MAX_FRAME_SIZE, &[]);
+        let mut server = AltsRecordStream::new(b, &KEY, false, MAX_FRAME_SIZE, &[]);
 
         // Large enough to span many frames and exceed the duplex buffer.
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
@@ -573,9 +548,9 @@ mod tests {
     #[tokio::test]
     async fn frames_respect_frame_size() {
         let (a, mut b) = duplex(1 << 20);
-        let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
+        let mut client = AltsRecordStream::new(a, &KEY, true, MAX_FRAME_SIZE, &[]);
         let overhead = client.encrypter.overhead();
-        let data = vec![1u8; 3 * MIN_FRAME_SIZE];
+        let data = vec![1u8; 3 * MAX_FRAME_SIZE];
         client.write_all(&data).await.unwrap();
         client.flush().await.unwrap();
         drop(client);
@@ -586,7 +561,7 @@ mod tests {
         let mut rest = &raw[..];
         while !rest.is_empty() {
             let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            assert!(LENGTH_FIELD_LEN + len <= MIN_FRAME_SIZE);
+            assert!(LENGTH_FIELD_LEN + len <= MAX_FRAME_SIZE);
             assert_eq!(u32::from_le_bytes(rest[4..8].try_into().unwrap()), 6);
             total_plaintext += len - TYPE_FIELD_LEN - overhead;
             rest = &rest[LENGTH_FIELD_LEN + len..];
@@ -597,8 +572,8 @@ mod tests {
     #[tokio::test]
     async fn vectored_writes() {
         let (a, b) = duplex(1 << 20);
-        let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
-        let mut server = AltsRecordStream::new(b, &KEY, false, MIN_FRAME_SIZE, &[]);
+        let mut client = AltsRecordStream::new(a, &KEY, true, MAX_FRAME_SIZE, &[]);
+        let mut server = AltsRecordStream::new(b, &KEY, false, MAX_FRAME_SIZE, &[]);
         let bufs = [
             IoSlice::new(b"hello "),
             IoSlice::new(b""),
@@ -618,7 +593,7 @@ mod tests {
         // Produce protected bytes with a client, then hand some of them to the
         // server as handshake leftovers and the rest via the transport.
         let (a, mut b) = duplex(1 << 20);
-        let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
+        let mut client = AltsRecordStream::new(a, &KEY, true, MAX_FRAME_SIZE, &[]);
         client.write_all(b"first").await.unwrap();
         client.write_all(b"second").await.unwrap();
         client.flush().await.unwrap();
@@ -630,7 +605,7 @@ mod tests {
         let (mut tx, rx) = duplex(1 << 20);
         tx.write_all(&raw[split..]).await.unwrap();
         drop(tx);
-        let mut server = AltsRecordStream::new(rx, &KEY, false, MIN_FRAME_SIZE, &raw[..split]);
+        let mut server = AltsRecordStream::new(rx, &KEY, false, MAX_FRAME_SIZE, &raw[..split]);
         let mut got = Vec::new();
         server.read_to_end(&mut got).await.unwrap();
         assert_eq!(&got, b"firstsecond");
@@ -639,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_corrupted_frame() {
         let (a, mut b) = duplex(1 << 20);
-        let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
+        let mut client = AltsRecordStream::new(a, &KEY, true, MAX_FRAME_SIZE, &[]);
         client.write_all(b"secret").await.unwrap();
         client.flush().await.unwrap();
         drop(client);
@@ -650,7 +625,7 @@ mod tests {
         let (mut tx, rx) = duplex(1 << 20);
         tx.write_all(&raw).await.unwrap();
         drop(tx);
-        let mut server = AltsRecordStream::new(rx, &KEY, false, MIN_FRAME_SIZE, &[]);
+        let mut server = AltsRecordStream::new(rx, &KEY, false, MAX_FRAME_SIZE, &[]);
         let mut got = Vec::new();
         let err = server.read_to_end(&mut got).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -664,7 +639,7 @@ mod tests {
             let (mut tx, rx) = duplex(1 << 20);
             tx.write_all(raw).await.unwrap();
             drop(tx);
-            let mut server = AltsRecordStream::new(rx, &KEY, false, MIN_FRAME_SIZE, &[]);
+            let mut server = AltsRecordStream::new(rx, &KEY, false, MAX_FRAME_SIZE, &[]);
             server.read_to_end(&mut Vec::new()).await.unwrap_err()
         }
 
@@ -709,7 +684,7 @@ mod tests {
     async fn clean_eof() {
         let (tx, rx) = duplex(16);
         drop(tx);
-        let mut server = AltsRecordStream::new(rx, &KEY, false, MIN_FRAME_SIZE, &[]);
+        let mut server = AltsRecordStream::new(rx, &KEY, false, MAX_FRAME_SIZE, &[]);
         let mut got = Vec::new();
         assert_eq!(server.read_to_end(&mut got).await.unwrap(), 0);
     }
@@ -717,8 +692,8 @@ mod tests {
     #[tokio::test]
     async fn counter_overflow_fails_writes_persistently() {
         let (a, b) = duplex(1 << 20);
-        let mut client = AltsRecordStream::new(a, &KEY, true, MIN_FRAME_SIZE, &[]);
-        let mut server = AltsRecordStream::new(b, &KEY, false, MIN_FRAME_SIZE, &[]);
+        let mut client = AltsRecordStream::new(a, &KEY, true, MAX_FRAME_SIZE, &[]);
+        let mut server = AltsRecordStream::new(b, &KEY, false, MAX_FRAME_SIZE, &[]);
         client.encrypter.set_counter_before_overflow();
         server.decrypter.set_counter_before_overflow();
 

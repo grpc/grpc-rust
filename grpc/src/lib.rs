@@ -66,6 +66,7 @@ pub mod metadata;
 pub mod rt;
 pub mod server;
 
+mod backoff;
 mod inmemory;
 mod macros;
 mod send_future;
@@ -160,12 +161,11 @@ pub mod __internal {
     pub use crate::private::InternalToken;
     pub use crate::private::InternalTrait;
 
+    pub mod backoff {
+        pub use crate::backoff::*;
+    }
     pub mod client {
         pub mod name_resolution {
-            // TODO: Move `backoff` outside of `name_resolution`.
-            pub mod backoff {
-                pub use crate::client::name_resolution::backoff::*;
-            }
             pub mod config_selector {
                 pub use crate::client::name_resolution::config_selector::*;
             }

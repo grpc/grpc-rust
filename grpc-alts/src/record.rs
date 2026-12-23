@@ -422,9 +422,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             return Poll::Ready(Ok(0));
         }
         ready!(this.poll_drain(cx))?;
-        let frame_plaintext = total.min(this.max_plaintext_per_frame);
+        let plaintext_len = total.min(this.max_plaintext_per_frame);
         let overhead = this.encrypter.overhead();
-        let frame_len = TYPE_FIELD_LEN + frame_plaintext + overhead;
+        let frame_len = TYPE_FIELD_LEN + plaintext_len + overhead;
         let wire_len = LENGTH_FIELD_LEN + frame_len;
         if wire_len <= STACK_WRITE_BUF_SIZE {
             // Fast path: encrypt on the stack and write directly to `inner`,
@@ -434,11 +434,11 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             let mut out = ReadBuf::uninit(&mut stack);
             out.put_slice(&(frame_len as u32).to_le_bytes());
             out.put_slice(&FRAME_TYPE.to_le_bytes());
-            copy_slices(bufs, frame_plaintext, |s| out.put_slice(s));
+            copy_slices(bufs, plaintext_len, |s| out.put_slice(s));
             out.initialize_unfilled_to(overhead);
             out.advance(overhead);
             this.encrypter
-                .encrypt(&mut out.filled_mut()[HEADER_LEN..], frame_plaintext)
+                .encrypt(&mut out.filled_mut()[HEADER_LEN..], plaintext_len)
                 .map_err(|e| {
                     this.write_failed = true;
                     crypt_err(e)
@@ -454,7 +454,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
                         this.write_buf = frame[written..].to_vec();
                         this.write_pos = 0;
                     }
-                    Poll::Ready(Ok(frame_plaintext))
+                    Poll::Ready(Ok(plaintext_len))
                 }
                 Poll::Ready(Err(e)) => {
                     this.write_failed = true;
@@ -463,7 +463,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
                 Poll::Pending => {
                     this.write_buf = frame.to_vec();
                     this.write_pos = 0;
-                    Poll::Ready(Ok(frame_plaintext))
+                    Poll::Ready(Ok(plaintext_len))
                 }
             }
         } else {
@@ -475,10 +475,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             let mut buf = Vec::with_capacity(wire_len);
             buf.extend_from_slice(&(frame_len as u32).to_le_bytes());
             buf.extend_from_slice(&FRAME_TYPE.to_le_bytes());
-            copy_slices(bufs, frame_plaintext, |s| buf.extend_from_slice(s));
+            copy_slices(bufs, plaintext_len, |s| buf.extend_from_slice(s));
             buf.resize(wire_len, 0);
             this.encrypter
-                .encrypt(&mut buf[HEADER_LEN..], frame_plaintext)
+                .encrypt(&mut buf[HEADER_LEN..], plaintext_len)
                 .map_err(|e| {
                     this.write_failed = true;
                     crypt_err(e)
@@ -488,7 +488,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AltsRecordStream<T> {
             // it all yet, the remainder stays buffered for the next write or
             // flush.
             let _ = this.poll_drain(cx)?;
-            Poll::Ready(Ok(frame_plaintext))
+            Poll::Ready(Ok(plaintext_len))
         }
     }
 

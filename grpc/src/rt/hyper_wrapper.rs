@@ -161,15 +161,15 @@ struct InitialSettingsDetector {
 
 impl InitialSettingsDetector {
     /// Processes the next bytes read from the server, where empty `data` means
-    /// the server closed the connection.  Returns the outcome once it is known.
-    fn read(&mut self, data: &[u8]) -> Option<Result<(), String>> {
+    /// the server closed the connection.  Reports the outcome if it is known;
+    /// otherwise returns the detector to process later reads.
+    fn read(mut self, data: &[u8]) -> Option<Self> {
         const SETTINGS: u8 = 0x4;
         const ACK: u8 = 0x1;
 
         if data.is_empty() {
-            return Some(Err(
-                "connection closed before receiving the server's HTTP/2 SETTINGS".to_string(),
-            ));
+            self.fail("connection closed before receiving the server's HTTP/2 SETTINGS");
+            return None;
         }
         if self.bytes_read < FRAME_HEADER_LEN {
             let n = data.len().min(FRAME_HEADER_LEN - self.bytes_read);
@@ -177,17 +177,31 @@ impl InitialSettingsDetector {
         }
         self.bytes_read += data.len();
         if self.bytes_read < FRAME_HEADER_LEN {
-            return None;
+            return Some(self);
         }
 
         let [len0, len1, len2, frame_type, flags, ..] = self.header;
         if frame_type != SETTINGS || flags & ACK != 0 {
-            return Some(Err(
-                "the server did not start the HTTP/2 connection with a SETTINGS frame".to_string(),
-            ));
+            self.fail("the server did not start the HTTP/2 connection with a SETTINGS frame");
+            return None;
         }
         let payload_len = u32::from_be_bytes([0, len0, len1, len2]) as usize;
-        (self.bytes_read >= FRAME_HEADER_LEN + payload_len).then_some(Ok(()))
+        if self.bytes_read < FRAME_HEADER_LEN + payload_len {
+            return Some(self);
+        }
+        let _ = self.tx.send(Ok(()));
+        None
+    }
+
+    /// Reports that a read failed before the SETTINGS frame was received.
+    fn read_failed(self, err: &io::Error) {
+        self.fail(format!(
+            "connection failed before receiving the server's HTTP/2 SETTINGS: {err}"
+        ));
+    }
+
+    fn fail(self, err: impl Into<String>) {
+        let _ = self.tx.send(Err(err.into()));
     }
 }
 
@@ -208,19 +222,15 @@ impl hyper::rt::Read for HyperStream {
                     // A read into a full buffer returns nothing, but that
                     // doesn't mean EOF, so the detector shouldn't be updated.
                     if tbuf.capacity() > 0
-                        && let Some(detector) = this.initial_settings
-                        && let Some(outcome) = detector.read(tbuf.filled())
                         && let Some(detector) = this.initial_settings.take()
                     {
-                        let _ = detector.tx.send(outcome);
+                        *this.initial_settings = detector.read(tbuf.filled());
                     }
                     tbuf.filled().len()
                 }
                 Poll::Ready(Err(err)) => {
                     if let Some(detector) = this.initial_settings.take() {
-                        let _ = detector.tx.send(Err(format!(
-                            "connection failed before receiving the server's HTTP/2 SETTINGS: {err}"
-                        )));
+                        detector.read_failed(&err);
                     }
                     return Poll::Ready(Err(err));
                 }

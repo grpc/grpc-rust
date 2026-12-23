@@ -111,7 +111,7 @@ struct PriorityConfig {
 
     /// Map from child balancer names to their configurations.
     ///
-    /// Names correspond to entries in [`priorities`]. Decoupling names from
+    /// Names correspond to entries in [`Self::priorities`]. Decoupling names from
     /// priority positions allows existing children to be moved between
     /// priorities without recreating the child policy and its subchannels.
     children: HashMap<String, PriorityChildConfig>,
@@ -587,11 +587,11 @@ impl PriorityPolicy {
     /// This is the central event handler invoked after resolver updates,
     /// subchannel state changes, or timer expirations. It executes three
     /// sequential steps:
-    /// 1. [`handle_deactivation_timer`]: Prunes deactivated children whose
+    /// 1. [`Self::handle_deactivation_timer`]: Prunes deactivated children whose
     ///    15-minute timer has expired.
-    /// 2. [`update_child_data`]: Synchronizes each child's [`ChildState`]
+    /// 2. [`Self::update_child_data`]: Synchronizes each child's [`ChildState`]
     ///    with the state reported by its child policy and its failover timer.
-    /// 3. [`choose_priority`]: Executes the idempotent priority selection
+    /// 3. [`Self::choose_priority`]: Executes the idempotent priority selection
     ///    algorithm ([gRFC A56]).
     ///
     /// [gRFC A56]:
@@ -636,7 +636,7 @@ impl PriorityPolicy {
     ///
     /// Implements the idempotent selection algorithm defined in
     /// [gRFC A56 (Section Algorithm for Choosing a Priority)]:
-    ///   https://github.com/grpc/proposal/blob/master/A56-priority-lb-policy.md#algorithm-for-choosing-a-priority
+    ///   <https://github.com/grpc/proposal/blob/master/A56-priority-lb-policy.md#algorithm-for-choosing-a-priority>
     fn choose_priority(&mut self, channel_controller: &mut dyn ChannelController) {
         // If priority list is empty, report TRANSIENT_FAILURE with
         // FailingPicker.

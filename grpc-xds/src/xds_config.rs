@@ -22,7 +22,7 @@
  *
  */
 
-//! [`XdsConfig`]: the atomic xDS configuration snapshot for a channel.
+//! [`xds_config::XdsConfig`]: the atomic xDS configuration snapshot for a channel.
 //!
 //! Per gRFC A74, it bundles everything needed to route and load balance a
 //! single RPC -- a Listener, its RouteConfiguration, and every reachable

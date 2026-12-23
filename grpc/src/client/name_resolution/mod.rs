@@ -94,7 +94,7 @@ impl FromStr for Target {
 }
 
 /// Target represents a target for gRPC, as specified in:
-/// https://github.com/grpc/grpc/blob/master/doc/naming.md.
+/// <https://github.com/grpc/grpc/blob/master/doc/naming.md>.
 /// It is parsed from the target string that gets passed during channel creation
 /// by the user. gRPC passes it to the resolver and the balancer.
 ///

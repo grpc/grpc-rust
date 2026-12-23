@@ -438,7 +438,7 @@ where
     }
 }
 
-/// Wraps `tokio::net::TcpListener` as an [`EndpointListener`](EndpointListener).
+/// Wraps `tokio::net::TcpListener` as an [`EndpointListener`].
 struct TokioTcpListener {
     listener: tokio::net::TcpListener,
     /// Determined when adopting the listener, so that fails if it can't be read.

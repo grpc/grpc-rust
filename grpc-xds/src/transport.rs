@@ -24,7 +24,7 @@
 
 //! `grpc` crate based transport implementation for `xds-client`.
 //!
-//! This transport uses the `grpc` crate's [`Channel`] and low-level streams
+//! This transport uses [`grpc::client::Channel`] and low-level streams
 //! to send and receive raw bytes.
 
 use std::sync::Arc;

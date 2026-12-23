@@ -124,8 +124,10 @@ impl HyperStream {
     /// frame, which hyper does not report.
     ///
     /// The receiver gets `Ok` once the whole frame has been read, or an error if
-    /// the server sent anything else first.  It is closed if the stream is
-    /// dropped before either happens, e.g. because the connection was lost.
+    /// the server sent anything else first, a read fails, or the server closes
+    /// the connection.  It is closed without a value if the returned
+    /// `HyperStream` is dropped before any of these happen, e.g. because the
+    /// connection attempt was cancelled.
     pub fn with_initial_settings(
         stream: Box<dyn GrpcEndpoint>,
     ) -> (Self, oneshot::Receiver<Result<(), String>>) {
@@ -158,12 +160,17 @@ struct InitialSettingsDetector {
 }
 
 impl InitialSettingsDetector {
-    /// Processes the next bytes read from the server.  Returns the outcome once
-    /// it is known.
+    /// Processes the next bytes read from the server, where empty `data` means
+    /// the server closed the connection.  Returns the outcome once it is known.
     fn read(&mut self, data: &[u8]) -> Option<Result<(), String>> {
         const SETTINGS: u8 = 0x4;
         const ACK: u8 = 0x1;
 
+        if data.is_empty() {
+            return Some(Err(
+                "connection closed before receiving the server's HTTP/2 SETTINGS".to_string(),
+            ));
+        }
         if self.bytes_read < FRAME_HEADER_LEN {
             let n = data.len().min(FRAME_HEADER_LEN - self.bytes_read);
             self.header[self.bytes_read..][..n].copy_from_slice(&data[..n]);
@@ -198,7 +205,10 @@ impl hyper::rt::Read for HyperStream {
                 .poll_read_private(cx, &mut tbuf, private::SealedToken)
             {
                 Poll::Ready(Ok(())) => {
-                    if let Some(detector) = this.initial_settings
+                    // A read into a full buffer returns nothing, but that
+                    // doesn't mean EOF, so the detector shouldn't be updated.
+                    if tbuf.capacity() > 0
+                        && let Some(detector) = this.initial_settings
                         && let Some(outcome) = detector.read(tbuf.filled())
                         && let Some(detector) = this.initial_settings.take()
                     {
@@ -206,7 +216,15 @@ impl hyper::rt::Read for HyperStream {
                     }
                     tbuf.filled().len()
                 }
-                other => return other,
+                Poll::Ready(Err(err)) => {
+                    if let Some(detector) = this.initial_settings.take() {
+                        let _ = detector.tx.send(Err(format!(
+                            "connection failed before receiving the server's HTTP/2 SETTINGS: {err}"
+                        )));
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => return Poll::Pending,
             }
         };
 

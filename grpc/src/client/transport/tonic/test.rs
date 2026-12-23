@@ -1575,9 +1575,6 @@ impl ChannelCredentials for PassthroughChannelCredentials {
     }
 }
 
-/// How long tests wait for something that should happen.
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Starts connecting the tonic transport to a server that sends nothing by
 /// itself.  Returns the connection attempt and the server's end of the stream.
 async fn connect_to_silent_server() -> (
@@ -1590,21 +1587,10 @@ async fn connect_to_silent_server() -> (
     let (stream, _) = listener.accept().await.unwrap();
     // Set NODELAY to prevent small writes from being combined.
     stream.set_nodelay(true).unwrap();
+    // `try_write` fails until the runtime has observed that the stream is
+    // writable.
+    stream.writable().await.unwrap();
     (connecting, stream)
-}
-
-/// Reads from `stream` until it is closed.
-async fn read_until_closed(stream: &TcpStream) {
-    let mut buf = [0; 1024];
-    loop {
-        stream.readable().await.unwrap();
-        match stream.try_read(&mut buf) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => return,
-        }
-    }
 }
 
 #[tokio::test]
@@ -1627,7 +1613,7 @@ async fn connect_waits_for_initial_settings_frame() {
     }
     assert_eq!(server.try_write(&settings[12..]).unwrap(), 3);
     test_runtime()
-        .timeout(TEST_TIMEOUT, connecting)
+        .timeout(DEFAULT_TEST_DURATION, connecting)
         .await
         .expect("timed out connecting")
         .unwrap()
@@ -1639,14 +1625,19 @@ async fn connect_fails_if_server_closes_before_settings() {
     let (connecting, server) = connect_to_silent_server().await;
     drop(server);
     let result = test_runtime()
-        .timeout(TEST_TIMEOUT, connecting)
+        .timeout(DEFAULT_TEST_DURATION, connecting)
         .await
         .expect("timed out connecting")
         .unwrap();
     let Err(err) = result else {
         panic!("connected without SETTINGS");
     };
-    assert!(err.contains("closed before"), "unexpected error: {err}");
+    // Depending on timing, the client sees either a clean close or a read
+    // error (e.g. a reset caused by writing its preface to a closed socket).
+    assert!(
+        err.contains("before receiving the server's HTTP/2 SETTINGS"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]
@@ -1655,7 +1646,7 @@ async fn connect_fails_if_server_does_not_speak_http2() {
     let response = b"HTTP/1.1 400 Bad Request\r\n\r\n";
     assert_eq!(server.try_write(response).unwrap(), response.len());
     let result = test_runtime()
-        .timeout(TEST_TIMEOUT, connecting)
+        .timeout(DEFAULT_TEST_DURATION, connecting)
         .await
         .expect("timed out connecting")
         .unwrap();
@@ -1667,14 +1658,18 @@ async fn connect_fails_if_server_does_not_speak_http2() {
 
 #[tokio::test]
 async fn cancelled_connect_closes_connection() {
-    let (connecting, server) = connect_to_silent_server().await;
+    let (connecting, mut server) = connect_to_silent_server().await;
     // Wait for the client's preface, so that the attempt is cancelled while it
     // is waiting for SETTINGS.
     server.readable().await.unwrap();
     test_runtime().sleep(Duration::from_millis(50)).await;
     connecting.abort();
-    test_runtime()
-        .timeout(TEST_TIMEOUT, read_until_closed(&server))
+    // A read error (e.g. a reset) also means the connection was closed.
+    let _ = test_runtime()
+        .timeout(
+            DEFAULT_TEST_DURATION,
+            tokio::io::copy(&mut server, &mut tokio::io::sink()),
+        )
         .await
         .expect("connection was not closed");
 }

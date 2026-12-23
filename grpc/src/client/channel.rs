@@ -35,8 +35,10 @@ use arc_swap::ArcSwap;
 use tokio::sync::Notify;
 use tokio::sync::SetOnce;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::StatusError;
+use crate::backoff::ExponentialBackoff;
 use crate::client::CallOptions;
 use crate::client::ConnectivityState;
 use crate::client::Invoke;
@@ -86,7 +88,6 @@ use crate::client::service_config::ServiceConfig;
 use crate::client::stream_util::CompletionRecvStream;
 use crate::client::stream_util::FailingRecvStream;
 use crate::client::subchannel::InternalSubchannel;
-use crate::client::subchannel::NopBackoff;
 use crate::client::transport::ArcTransport;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
@@ -607,6 +608,9 @@ struct ResolverChannelController {
     lb_work_scheduler: Arc<LbWorkScheduler>,
     lb_channel_controller: LbChannelController,
     config_selector: SharedConfigSelector,
+    /// The health checking service name from the service config.  Subchannels
+    /// are given receivers for their health check providers.
+    health_service_name_tx: watch::Sender<Option<String>>,
 }
 
 impl ResolverChannelController {
@@ -618,12 +622,14 @@ impl ResolverChannelController {
         config_selector: SharedConfigSelector,
     ) -> Self {
         let lb_work_scheduler = Arc::new(LbWorkScheduler { wqtx: wqtx.clone() });
+        let (health_service_name_tx, health_service_name_rx) = watch::channel(None);
         let lb_channel_controller = LbChannelController {
             lb_work_scheduler: lb_work_scheduler.clone(),
             transport_registry: GLOBAL_TRANSPORT_REGISTRY.clone(),
             lb_watcher,
             runtime: runtime.clone(),
             security_opts,
+            health_service_name_rx,
         };
         Self {
             lb_policy: SubchannelSharing::new(
@@ -635,6 +641,7 @@ impl ResolverChannelController {
             wqtx: wqtx.clone(),
             runtime: runtime.clone(),
             config_selector,
+            health_service_name_tx,
         }
     }
 }
@@ -682,6 +689,7 @@ struct LbChannelController {
     lb_watcher: Arc<Watcher<LbState>>,
     runtime: GrpcRuntime, // For creating subchannels
     security_opts: SecurityOpts,
+    health_service_name_rx: watch::Receiver<Option<String>>, // For creating subchannels
 }
 
 impl load_balancing::ChannelController for LbChannelController {
@@ -698,12 +706,11 @@ impl load_balancing::ChannelController for LbChannelController {
             InternalSubchannel::new_arc(
                 address.clone(),
                 transport,
-                Arc::new(NopBackoff {
-                    runtime: self.runtime.clone(),
-                }),
+                ExponentialBackoff::default(),
                 self.runtime.clone(),
                 self.security_opts.clone(),
                 work_scheduler,
+                self.health_service_name_rx.clone(),
             ),
             SubchannelState::idle(),
         )

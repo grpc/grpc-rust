@@ -16,7 +16,6 @@ edition = "2024"
 publish = false
 
 [lints]
-workspace = true
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [
@@ -24,9 +23,14 @@ allowed_external_types = [
 ]
 
 [dependencies]
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
 grpc = { workspace = true }
 grpc-protobuf = { workspace = true }
 protobuf = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
 
 [build-dependencies]
 grpc-protobuf-build = { workspace = true }

@@ -71,7 +71,7 @@ use crate::private;
 use crate::rt::GrpcRuntime;
 
 /// The minimum connection time allowed for connection attempts; defined in
-/// https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md.
+/// <https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md>.
 const MIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct ReadyState {

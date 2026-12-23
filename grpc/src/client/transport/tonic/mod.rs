@@ -496,6 +496,14 @@ impl<A: StreamAddress> Transport for TransportBuilder<A> {
         .initial_connection_window_size(opts.init_connection_window_size)
         .adaptive_window(opts.http2_adaptive_window)
         .keep_alive_interval(opts.http2_keep_alive_interval)
+        // Start with 0 send streams to prevent a race where the server uses
+        // zero or a low value in its initial settings and hyper/h2 can't
+        // process it before we start using the connection.
+        //
+        // This value is always updated when hyper/h2 receives the initial
+        // SETTINGS frame.  If the initial SETTINGS does not include
+        // MAX_CONCURRENT_STREAMS, then it raises the limit to usize::MAX
+        .initial_max_send_streams(0)
         .clone();
 
         if let Some(val) = opts.http2_keep_alive_timeout {
@@ -526,7 +534,8 @@ impl<A: StreamAddress> Transport for TransportBuilder<A> {
         let local_address = handshake_output.endpoint.local_address().clone();
         let remote_address = handshake_output.endpoint.peer_address().clone();
 
-        let transport = HyperStream::new(handshake_output.endpoint);
+        let (transport, initial_settings) =
+            HyperStream::with_initial_settings(handshake_output.endpoint);
 
         let (sender, connection) = settings
             .handshake(transport)
@@ -559,6 +568,14 @@ impl<A: StreamAddress> Transport for TransportBuilder<A> {
             runtime,
             connection_info: connection_info.clone(),
         };
+
+        // Wait until the initial SETTINGS frame is received.  Without this, the
+        // connection is considered usable even if the server is not an HTTP/2
+        // server, and the reconnect backoff would be reset immediately.  This
+        // operation is time-bounded only by the subchannel's connect timeout.
+        initial_settings.await.unwrap_or_else(|_| {
+            Err("connection closed before receiving the server's HTTP/2 SETTINGS".to_string())
+        })?;
         Ok((service, connection_info, rx))
     }
 }

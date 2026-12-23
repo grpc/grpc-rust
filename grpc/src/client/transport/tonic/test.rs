@@ -35,6 +35,7 @@ use http::HeaderMap;
 use http::HeaderName;
 use http::HeaderValue;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tonic::Response;
@@ -1126,7 +1127,7 @@ async fn tonic_transport_recv_drop_sends_rst_stream() {
 /// Returns the connection and its disconnection listener.
 async fn connect_transport(
     addr: SocketAddr,
-) -> (BoxInvoker, oneshot::Receiver<Result<(), String>>) {
+) -> Result<(BoxInvoker, oneshot::Receiver<Result<(), String>>), String> {
     let builder = GLOBAL_TRANSPORT_REGISTRY
         .get_transport(&ArcAddress::new(TcpAddress::new(addr)))
         .unwrap();
@@ -1143,9 +1144,8 @@ async fn connect_transport(
             &security_opts,
             &TransportOptions::default(),
         )
-        .await
-        .unwrap();
-    (conn, disconnection_listener)
+        .await?;
+    Ok((conn, disconnection_listener))
 }
 
 /// Call credentials that take `delay` to produce metadata.
@@ -1372,7 +1372,7 @@ async fn deadline_exceeded_waiting_for_connection() {
 #[tokio::test]
 async fn tonic_transport_deadline_already_expired() {
     let server = StubServer::new().start().await;
-    let (conn, _disconnection_listener) = connect_transport(server.addr()).await;
+    let (conn, _disconnection_listener) = connect_transport(server.addr()).await.unwrap();
 
     let (mut tx, mut rx) = conn
         .invoke(
@@ -1573,4 +1573,103 @@ impl ChannelCredentials for PassthroughChannelCredentials {
     fn get_call_credentials(&self, _: private::UnstableToken) -> Option<&Arc<dyn CallCredentials>> {
         None
     }
+}
+
+/// Starts connecting the tonic transport to a server that sends nothing by
+/// itself.  Returns the connection attempt and the server's end of the stream.
+async fn connect_to_silent_server() -> (
+    tokio::task::JoinHandle<Result<(BoxInvoker, oneshot::Receiver<Result<(), String>>), String>>,
+    TcpStream,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connecting = tokio::spawn(connect_transport(addr));
+    let (stream, _) = listener.accept().await.unwrap();
+    // Set NODELAY to prevent small writes from being combined.
+    stream.set_nodelay(true).unwrap();
+    // `try_write` fails until the runtime has observed that the stream is
+    // writable.
+    stream.writable().await.unwrap();
+    (connecting, stream)
+}
+
+#[tokio::test]
+async fn connect_waits_for_initial_settings_frame() {
+    let (mut connecting, server) = connect_to_silent_server().await;
+    // MAX_CONCURRENT_STREAMS = 100.
+    let settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100];
+    // Split within the header, after it, and within the payload.
+    for part in [
+        &settings[..0],
+        &settings[..4],
+        &settings[4..9],
+        &settings[9..12],
+    ] {
+        assert_eq!(server.try_write(part).unwrap(), part.len());
+        let result = test_runtime()
+            .timeout(Duration::from_millis(10), &mut connecting)
+            .await;
+        assert!(result.is_err(), "connected before receiving SETTINGS");
+    }
+    assert_eq!(server.try_write(&settings[12..]).unwrap(), 3);
+    test_runtime()
+        .timeout(DEFAULT_TEST_DURATION, connecting)
+        .await
+        .expect("timed out connecting")
+        .unwrap()
+        .expect("failed to connect");
+}
+
+#[tokio::test]
+async fn connect_fails_if_server_closes_before_settings() {
+    let (connecting, server) = connect_to_silent_server().await;
+    drop(server);
+    let result = test_runtime()
+        .timeout(DEFAULT_TEST_DURATION, connecting)
+        .await
+        .expect("timed out connecting")
+        .unwrap();
+    let Err(err) = result else {
+        panic!("connected without SETTINGS");
+    };
+    // Depending on timing, the client sees either a clean close or a read
+    // error (e.g. a reset caused by writing its preface to a closed socket).
+    assert!(
+        err.contains("before receiving the server's HTTP/2 SETTINGS"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn connect_fails_if_server_does_not_speak_http2() {
+    let (connecting, server) = connect_to_silent_server().await;
+    let response = b"HTTP/1.1 400 Bad Request\r\n\r\n";
+    assert_eq!(server.try_write(response).unwrap(), response.len());
+    let result = test_runtime()
+        .timeout(DEFAULT_TEST_DURATION, connecting)
+        .await
+        .expect("timed out connecting")
+        .unwrap();
+    let Err(err) = result else {
+        panic!("connected without SETTINGS");
+    };
+    assert!(err.contains("SETTINGS frame"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn cancelled_connect_closes_connection() {
+    let (connecting, mut server) = connect_to_silent_server().await;
+    // Wait for the client's preface, so that the attempt is cancelled while it
+    // is waiting for SETTINGS.
+    server.readable().await.unwrap();
+    test_runtime().sleep(Duration::from_millis(50)).await;
+    connecting.abort();
+    // A read error (e.g. a reset) also means the connection was closed.
+    let _ = test_runtime()
+        .timeout(
+            DEFAULT_TEST_DURATION,
+            tokio::io::copy(&mut server, &mut tokio::io::sink()),
+        )
+        .await
+        .expect("connection was not closed");
 }

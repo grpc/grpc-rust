@@ -635,8 +635,7 @@ impl PriorityPolicy {
     /// route traffic.
     ///
     /// Implements the idempotent selection algorithm defined in
-    /// [gRFC A56 (Section Algorithm for Choosing a Priority)]:
-    ///   <https://github.com/grpc/proposal/blob/master/A56-priority-lb-policy.md#algorithm-for-choosing-a-priority>
+    /// [gRFC A56 (Section Algorithm for Choosing a Priority)](https://github.com/grpc/proposal/blob/master/A56-priority-lb-policy.md#algorithm-for-choosing-a-priority).
     fn choose_priority(&mut self, channel_controller: &mut dyn ChannelController) {
         // If priority list is empty, report TRANSIENT_FAILURE with
         // FailingPicker.

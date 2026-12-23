@@ -35,6 +35,7 @@ use std::time::Instant;
 
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use crate::StatusCodeError;
 use crate::StatusError;
@@ -44,11 +45,13 @@ use crate::client::ConnectivityState;
 use crate::client::Invoke;
 use crate::client::InvokeOnce;
 use crate::client::RequestHeaders;
+use crate::client::boxed::ArcInvoker;
 use crate::client::boxed::BoxInvoker;
 use crate::client::boxed::BoxRecvStream;
 use crate::client::boxed::BoxSendStream;
 use crate::client::load_balancing::WorkData;
 use crate::client::load_balancing::WorkScheduler;
+use crate::client::load_balancing::producer::ProducerSet;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel::SubchannelUpdate;
@@ -244,6 +247,9 @@ pub(crate) struct InternalSubchannel {
     address: EndpointAddress,
     data: Arc<Mutex<InternalSubchannelData>>,
     on_drop: Arc<Notify>,
+    /// Holds all active producers on the subchannel.  Provided on get_attribute
+    /// calls asking for its type.
+    producer_set: ProducerSet,
 }
 
 struct InternalSubchannelData {
@@ -257,6 +263,7 @@ struct InternalSubchannelData {
     transport_options: TransportOptions,
     security_opts: SecurityOpts,
     weak_self: Weak<InternalSubchannel>,
+    producer_set: ProducerSet,
 }
 
 impl InternalSubchannelData {
@@ -271,8 +278,46 @@ impl InternalSubchannelData {
         // Send the update directly to the subchannel's work scheduler.
         self.work_scheduler
             .schedule_work(Some(WorkData::new(SubchannelUpdate::new(
-                subchannel, state,
+                subchannel,
+                state.clone(),
             ))));
+
+        // Update the subchannel state for the producers while the lock on this
+        // data is held so that their updates are scheduled in order but after
+        // the state change update.
+        //
+        // TODO: the above SubchannelUpdate actually travels through the work
+        // queue twice because of SubchannelSharing, but producer data goes to
+        // the policy directly.  So a policy can currently see producer data
+        // sent after this change (e.g. health updates transitioning to
+        // TRANSIENT_FAILURE) before the SubchannelUpdate for it (e.g. a
+        // disconnection going IDLE).
+        self.producer_set.subchannel_state(&state);
+    }
+}
+
+/// The invoker given to producers.  Holds a weak subchannel reference to avoid
+/// a cycle.
+struct ProducerInvoker {
+    subchannel: Weak<InternalSubchannel>,
+}
+
+impl Invoke for ProducerInvoker {
+    type SendStream = BoxSendStream;
+    type RecvStream = BoxRecvStream;
+
+    async fn invoke(
+        &self,
+        headers: RequestHeaders,
+        options: CallOptions,
+    ) -> (Self::SendStream, Self::RecvStream) {
+        let Some(subchannel) = self.subchannel.upgrade() else {
+            return FailingRecvStream::new_stream_pair(
+                StatusError::new(StatusCodeError::Unavailable, "subchannel was shut down"),
+                None,
+            );
+        };
+        subchannel.invoke(headers, options).await
     }
 }
 
@@ -283,7 +328,10 @@ impl Subchannel for InternalSubchannel {
         self.address.clone()
     }
 
-    fn get_attribute_dyn(&self, _id: std::any::TypeId) -> Option<&dyn std::any::Any> {
+    fn get_attribute_dyn(&self, id: std::any::TypeId) -> Option<&dyn std::any::Any> {
+        if id == std::any::TypeId::of::<ProducerSet>() {
+            return Some(&self.producer_set);
+        }
         None
     }
 
@@ -331,27 +379,41 @@ impl InternalSubchannel {
         runtime: GrpcRuntime,
         mut security_opts: SecurityOpts,
         work_scheduler: Arc<dyn WorkScheduler>,
+        health_service_name: watch::Receiver<Option<String>>,
     ) -> Arc<dyn Subchannel> {
         let on_drop = Arc::new(Notify::new());
         // Make the address's attributes available to the credentials during
         // the handshake, e.g. so they can decide how to secure the connection
         // based on data attached by the resolver or LB policies.
         security_opts.handshake_info = ClientHandshakeInfo::new(address.attributes.clone());
-        let this = Arc::new_cyclic(|weak_self| Self {
-            address: address.clone(),
-            on_drop: on_drop.clone(),
-            data: Arc::new(Mutex::new(InternalSubchannelData {
-                address,
-                transport_builder: transport,
-                backoff,
-                weak_self: weak_self.clone(),
-                runtime,
-                state: InternalSubchannelState::Idle,
-                work_scheduler,
-                on_drop,
-                transport_options: TransportOptions::default(), // TODO: should be configurable
-                security_opts,
-            })),
+        let this = Arc::new_cyclic(|weak_self: &Weak<Self>| {
+            let producer_set = ProducerSet::new(
+                SubchannelState::idle(),
+                ArcInvoker::new(ProducerInvoker {
+                    subchannel: weak_self.clone(),
+                }),
+                address.clone(),
+                runtime.clone(),
+                health_service_name,
+            );
+            Self {
+                address: address.clone(),
+                on_drop: on_drop.clone(),
+                producer_set: producer_set.clone(),
+                data: Arc::new(Mutex::new(InternalSubchannelData {
+                    address,
+                    transport_builder: transport,
+                    backoff,
+                    weak_self: weak_self.clone(),
+                    runtime,
+                    state: InternalSubchannelState::Idle,
+                    work_scheduler,
+                    on_drop,
+                    transport_options: TransportOptions::default(), // TODO: should be configurable
+                    security_opts,
+                    producer_set,
+                })),
+            }
         });
         // Do not report the initial state; the initial state is returned
         // synchronously.
@@ -620,6 +682,7 @@ mod tests {
                 handshake_info: ClientHandshakeInfo::default(),
             },
             Arc::new(ReconnectingWorkScheduler),
+            watch::channel(None).1,
         );
         subchannel.connect();
 

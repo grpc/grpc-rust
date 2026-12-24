@@ -57,13 +57,27 @@ pub struct ClusterSnapshot {
 
 impl ClusterSnapshot {
     /// The healthy endpoints the cluster's load balancer connects to, once
-    /// per address, in EDS order.
+    /// per primary address, in EDS order. The first healthy entry for each
+    /// address wins. See [`logical_endpoints`](Self::logical_endpoints) for
+    /// the unfiltered entries.
     ///
     /// `None` if the EDS resource failed; see
     /// [`resolution_note`](Self::resolution_note).
     pub fn endpoints(&self) -> Option<impl Iterator<Item = &XdsEndpoint>> {
         let endpoints = self.endpoints.as_ref()?;
         Some(endpoints.unique_healthy_endpoints().map(|ep| &**ep))
+    }
+
+    /// Every validated `LbEndpoint` in EDS order, first by locality and then
+    /// within each locality. Unlike [`endpoints`](Self::endpoints), this
+    /// includes unhealthy entries and preserves distinct entries that share
+    /// a primary address.
+    ///
+    /// `None` if the EDS resource failed; see
+    /// [`resolution_note`](Self::resolution_note).
+    pub fn logical_endpoints(&self) -> Option<impl Iterator<Item = &XdsEndpoint>> {
+        let endpoints = self.endpoints.as_ref()?;
+        Some(endpoints.logical_endpoints().map(|ep| ep.endpoint.as_ref()))
     }
 
     /// Why [`endpoints`](Self::endpoints) is `None`, and any ambient errors
@@ -591,8 +605,59 @@ mod tests {
 
         let no_eds = clusters["no-eds"].unwrap();
         assert!(no_eds.endpoints().is_none());
+        assert!(no_eds.logical_endpoints().is_none());
         assert_eq!(no_eds.resolution_note(), Some("eds failed"));
 
         assert_eq!(clusters["no-cds"].unwrap_err().to_string(), "cds failed");
+    }
+
+    #[test]
+    fn logical_endpoints_preserve_eds_order_before_filtering_and_deduplication() {
+        use crate::EndpointAddress;
+        use envoy_types::pb::envoy::config::core::v3::HealthStatus;
+        use envoy_types::pb::google::protobuf::UInt32Value;
+        use xds_client::Resource;
+        use xds_test_util::config::build_cla;
+
+        let mut cla = build_cla(
+            "c1",
+            &[("10.0.0.2".into(), 8080), ("10.0.0.1".into(), 8080)],
+        );
+        let mut second = cla.endpoints[0].clone();
+        second.priority = 1;
+        cla.endpoints[0].lb_endpoints[1].health_status = HealthStatus::Timeout as i32;
+        second.lb_endpoints[0].health_status = HealthStatus::Healthy as i32;
+        second.lb_endpoints[0].load_balancing_weight = Some(UInt32Value { value: 1 });
+        second.lb_endpoints[1].load_balancing_weight = Some(UInt32Value { value: 7 });
+        cla.endpoints.push(second);
+
+        let snapshot = ClusterSnapshot {
+            cluster: make_cluster("c1", LbPolicy::RoundRobin),
+            endpoints: Some(Arc::new(EndpointsResource::validate(cla).unwrap())),
+            resolution_note: None,
+        };
+        let a = EndpointAddress::new("10.0.0.2", 8080);
+        let b = EndpointAddress::new("10.0.0.1", 8080);
+        let entries: Vec<_> = snapshot
+            .logical_endpoints()
+            .unwrap()
+            .map(|ep| (ep.address(), ep.weight(), ep.health_status()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (&a, None, HealthStatus::Unknown as i32),
+                (&b, None, HealthStatus::Timeout as i32),
+                (&a, Some(1), HealthStatus::Healthy as i32),
+                (&b, Some(7), HealthStatus::Unknown as i32),
+            ]
+        );
+
+        let connectable: Vec<_> = snapshot
+            .endpoints()
+            .unwrap()
+            .map(|ep| (ep.address(), ep.weight()))
+            .collect();
+        assert_eq!(connectable, [(&a, None), (&b, Some(7))]);
     }
 }

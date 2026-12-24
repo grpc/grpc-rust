@@ -38,6 +38,7 @@ use prost::Message;
 use xds_client::resource::TypeUrl;
 use xds_client::{Error, Resource};
 
+use super::metadata::XdsMetadata;
 use crate::client::endpoint::{EndpointAddress, XdsEndpoint};
 
 /// Validated ClusterLoadAssignment (EDS resource).
@@ -67,11 +68,11 @@ pub(crate) struct Locality {
 /// A single validated endpoint.
 #[derive(Debug)]
 pub(crate) struct ResolvedEndpoint {
-    /// The addresses (including gRFC A61 additional addresses) and hostname,
-    /// as handed to a [`Connector`](crate::client::endpoint::Connector).
-    /// Shared with the load balancer, so an EDS update does not copy it.
+    /// The original entry, shared with the load balancer.
     pub endpoint: Arc<XdsEndpoint>,
+    /// Health as interpreted for endpoint selection.
     pub health_status: HealthStatus,
+    /// Effective endpoint weight, including the default when omitted.
     pub load_balancing_weight: u32,
 }
 
@@ -157,8 +158,6 @@ impl Resource for EndpointsResource {
 }
 
 fn validate_lb_endpoint(lb_ep: LbEndpoint) -> xds_client::Result<Option<ResolvedEndpoint>> {
-    let health_status = HealthStatus::from(lb_ep.health_status);
-
     let host_identifier = match lb_ep.host_identifier {
         Some(lb_endpoint::HostIdentifier::Endpoint(ep)) => ep,
         // Skip unsupported or missing host_identifier variants (e.g. named
@@ -183,16 +182,23 @@ fn validate_lb_endpoint(lb_ep: LbEndpoint) -> xds_client::Result<Option<Resolved
         })
         .collect::<xds_client::Result<Vec<_>>>()?;
 
-    let weight = lb_ep.load_balancing_weight.map(|w| w.value).unwrap_or(1);
     // `with_hostname` reads an empty `Endpoint.hostname` as unset.
     let endpoint = XdsEndpoint::new(address)
         .with_additional_addresses(additional_addresses)
-        .with_hostname(host_identifier.hostname);
+        .with_hostname(host_identifier.hostname)
+        .with_lb_attributes(
+            lb_ep
+                .metadata
+                .map(XdsMetadata::from_proto)
+                .unwrap_or_default(),
+            lb_ep.load_balancing_weight.map(|w| w.value),
+            lb_ep.health_status,
+        );
 
     Ok(Some(ResolvedEndpoint {
+        health_status: HealthStatus::from(endpoint.health_status()),
+        load_balancing_weight: endpoint.weight().unwrap_or(1),
         endpoint: Arc::new(endpoint),
-        health_status,
-        load_balancing_weight: weight,
     }))
 }
 
@@ -211,17 +217,19 @@ fn parse_address(address: Option<Address>) -> Result<EndpointAddress, &'static s
 }
 
 impl EndpointsResource {
+    /// All validated entries in locality and endpoint order.
+    pub(crate) fn logical_endpoints(&self) -> impl Iterator<Item = &ResolvedEndpoint> {
+        self.localities.iter().flat_map(|l| &l.endpoints)
+    }
+
     /// Returns all healthy endpoints (Unknown and Healthy status).
     pub(crate) fn healthy_endpoints(&self) -> impl Iterator<Item = &ResolvedEndpoint> {
-        self.localities
-            .iter()
-            .flat_map(|l| &l.endpoints)
-            .filter(|e| {
-                matches!(
-                    e.health_status,
-                    HealthStatus::Unknown | HealthStatus::Healthy
-                )
-            })
+        self.logical_endpoints().filter(|e| {
+            matches!(
+                e.health_status,
+                HealthStatus::Unknown | HealthStatus::Healthy
+            )
+        })
     }
 
     /// Returns the healthy endpoints a load balancer connects to, in order;
@@ -346,6 +354,55 @@ mod tests {
         for ep in &validated.localities[0].endpoints {
             assert_eq!(ep.load_balancing_weight, 1);
         }
+    }
+
+    #[test]
+    fn test_aliases_keep_their_own_metadata_and_raw_health() {
+        use envoy_types::pb::envoy::config::core::v3::Metadata;
+        use envoy_types::pb::google::protobuf::{Any, Struct, Value, value};
+
+        let mut cla =
+            make_cla_with_additional(vec![Some(make_socket_address("2001:db8::1", 8080))]);
+        let entries = &mut cla.endpoints[0].lb_endpoints;
+        let mut alias = entries[0].clone();
+        let labels = Struct {
+            fields: [(
+                "canary".into(),
+                Value {
+                    kind: Some(value::Kind::BoolValue(true)),
+                },
+            )]
+            .into(),
+        };
+        let typed = Any {
+            type_url: "type.googleapis.com/google.protobuf.UInt32Value".into(),
+            value: UInt32Value { value: 42 }.encode_to_vec(),
+        };
+        alias.metadata = Some(Metadata {
+            filter_metadata: [("envoy.lb".into(), labels.clone())].into(),
+            typed_filter_metadata: [("example".into(), typed.clone())].into(),
+        });
+        alias.health_status = 123; // Not a known HealthStatus.
+        alias.load_balancing_weight = None;
+        entries.push(alias);
+
+        let validated = EndpointsResource::validate(cla).unwrap();
+        let entries = &validated.localities[0].endpoints;
+        let first = &entries[0].endpoint;
+        let alias = &entries[1].endpoint;
+        assert!(first.metadata().is_empty());
+        let metadata: &crate::RouteConfigMetadata = alias.metadata();
+        assert_eq!(
+            Struct::decode(metadata.filter_metadata("envoy.lb").unwrap()).unwrap(),
+            labels
+        );
+        let actual = metadata.typed_filter_metadata("example").unwrap();
+        assert_eq!(actual.type_url, typed.type_url);
+        assert_eq!(actual.value, typed.value);
+        assert_eq!(alias.health_status(), 123);
+        assert_eq!(alias.weight(), None);
+        assert_eq!(entries[1].load_balancing_weight, 1);
+        assert!(HashSet::from([first]).contains(alias));
     }
 
     #[test]

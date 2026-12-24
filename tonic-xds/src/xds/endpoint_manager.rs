@@ -434,8 +434,43 @@ mod tests {
         assert!(saw_insert, "should have inserted new endpoint");
     }
 
-    /// A connector sees every field of the endpoint, and a change to any
-    /// field but the primary address reconnects under the same key.
+    #[tokio::test]
+    async fn metadata_or_weight_change_does_not_reconnect() {
+        use envoy_types::pb::envoy::config::core::v3::Metadata;
+        use envoy_types::pb::google::protobuf::{Struct, UInt32Value};
+        use xds_client::Resource;
+        use xds_test_util::config::build_cla;
+
+        let mut cla = build_cla("c1", &[("10.0.0.1".into(), 8080)]);
+        let initial = Arc::new(EndpointsResource::validate(cla.clone()).unwrap());
+        let mut reweighted = cla.clone();
+        reweighted.endpoints[0].lb_endpoints[0].load_balancing_weight =
+            Some(UInt32Value { value: 7 });
+        cla.endpoints[0].lb_endpoints[0].metadata = Some(Metadata {
+            filter_metadata: [("envoy.lb".into(), Struct::default())].into(),
+            ..Default::default()
+        });
+
+        for update in [cla, reweighted] {
+            let (tx, watch) = CacheWatch::channel(Some(Arc::clone(&initial)));
+            let mut stream = EndpointManager::new(test_connector()).discover_endpoints(watch);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Ok(Change::Insert(_, svc))) if svc == "10.0.0.1:8080"
+                ));
+                tx.send(Arc::new(EndpointsResource::validate(update).unwrap()));
+                // The watch delivers its final unseen value before closing.
+                drop(tx);
+                assert!(stream.next().await.is_none(), "unexpected transport change");
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A change to the additional addresses or hostname reconnects under
+    /// the same primary address.
     #[tokio::test]
     async fn changed_endpoint_reinserted_under_same_key() {
         let manager = EndpointManager::new(test_connector());

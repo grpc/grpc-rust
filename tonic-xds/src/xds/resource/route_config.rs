@@ -24,12 +24,11 @@
 
 //! Validated RouteConfiguration resource (RDS).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use envoy_types::pb::envoy::config::core::v3::Metadata;
 use envoy_types::pb::envoy::config::route::v3::{
     RetryPolicy, RouteConfiguration, RouteMatch, route, route_action, route_match,
 };
@@ -38,109 +37,13 @@ use xds_client::resource::TypeUrl;
 use xds_client::{Error, Resource};
 
 use super::hash_policy::HashPolicyConfig;
+use super::metadata::XdsMetadata;
 use super::proto_duration;
 use super::safe_regex::SafeRegex;
 use super::string_matcher::StringMatcher;
-/// A `typed_filter_metadata` entry — a `google.protobuf.Any` (a type URL plus an
-/// encoded message value).
-#[derive(Debug, Clone)]
-pub struct TypedMetadata {
-    /// Type URL identifying the message encoded in `value`.
-    pub type_url: String,
-    /// The encoded message; decode it according to `type_url`.
-    pub value: Bytes,
-}
 
-/// Read-only view over an xDS resource's `metadata` (see
-/// [`envoy.config.core.v3.Metadata`]).
-///
-/// Exposes both metadata maps — untyped `filter_metadata`
-/// (`google.protobuf.Struct`) and typed `typed_filter_metadata`
-/// (`google.protobuf.Any`) — as encoded bytes, so consumers can decode them with
-/// their own prost messages.
-///
-/// This is the spec-native carrier for extensions that ride on standard xDS
-/// `metadata`, surfaced so that a pre-route interceptor (or other consumer) can
-/// read config attached to the `RouteConfiguration`.
-///
-/// [`envoy.config.core.v3.Metadata`]: https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/core/v3/base.proto#envoy-v3-api-msg-config-core-v3-metadata
-#[derive(Debug, Clone, Default)]
-pub struct RouteConfigMetadata {
-    /// Encoded `google.protobuf.Struct` bytes, keyed by `filter_metadata` namespace.
-    filter_metadata: HashMap<String, Bytes>,
-    /// Typed `google.protobuf.Any` entries, keyed by `typed_filter_metadata` namespace.
-    typed_filter_metadata: HashMap<String, TypedMetadata>,
-}
-
-impl RouteConfigMetadata {
-    /// Returns the encoded untyped `filter_metadata` `google.protobuf.Struct` for
-    /// `namespace`, if present. Decode it with a prost message (for example a
-    /// `Struct`, or a typed config proto sharing its wire format).
-    #[must_use]
-    pub fn filter_metadata(&self, namespace: &str) -> Option<Bytes> {
-        self.filter_metadata.get(namespace).cloned()
-    }
-
-    /// Returns the typed `typed_filter_metadata` `google.protobuf.Any` for
-    /// `namespace`, if present.
-    #[must_use]
-    pub fn typed_filter_metadata(&self, namespace: &str) -> Option<TypedMetadata> {
-        self.typed_filter_metadata.get(namespace).cloned()
-    }
-
-    /// Returns `true` when both metadata maps are empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.filter_metadata.is_empty() && self.typed_filter_metadata.is_empty()
-    }
-
-    /// Constructs a `RouteConfigMetadata` directly from pre-encoded bytes.
-    ///
-    /// Lets downstream crates build realistic metadata to unit-test a
-    /// [`PreRouteInterceptor`](crate::PreRouteInterceptor) without standing up
-    /// a control plane.
-    ///
-    /// Takes already-encoded `google.protobuf.Struct` bytes so that this does
-    /// not expose proto binding types to the public API surface.
-    #[cfg(any(test, feature = "testutil"))]
-    #[must_use]
-    pub fn from_encoded(
-        filter_metadata: HashMap<String, Bytes>,
-        typed_filter_metadata: HashMap<String, TypedMetadata>,
-    ) -> Self {
-        Self {
-            filter_metadata,
-            typed_filter_metadata,
-        }
-    }
-
-    /// Builds the view from an xDS `Metadata`, pre-encoding each namespace's
-    /// `Struct`/`Any` to bytes.
-    pub(crate) fn from_proto(metadata: Metadata) -> Self {
-        let filter_metadata = metadata
-            .filter_metadata
-            .into_iter()
-            .map(|(namespace, value)| (namespace, Bytes::from(value.encode_to_vec())))
-            .collect();
-        let typed_filter_metadata = metadata
-            .typed_filter_metadata
-            .into_iter()
-            .map(|(namespace, any)| {
-                (
-                    namespace,
-                    TypedMetadata {
-                        type_url: any.type_url,
-                        value: Bytes::from(any.value),
-                    },
-                )
-            })
-            .collect();
-        Self {
-            filter_metadata,
-            typed_filter_metadata,
-        }
-    }
-}
+/// The [`XdsMetadata`] attached to a `RouteConfiguration`.
+pub type RouteConfigMetadata = XdsMetadata;
 
 /// Validated RouteConfiguration.
 #[derive(Debug, Clone, Default)]

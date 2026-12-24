@@ -40,6 +40,7 @@ pub(crate) mod endpoints;
 pub(crate) mod hash_policy;
 pub(crate) mod lb_policy;
 pub(crate) mod listener;
+pub(crate) mod metadata;
 pub(crate) mod outlier_detection;
 pub(crate) mod route_config;
 pub(crate) mod safe_regex;

@@ -368,7 +368,7 @@ impl Resolver for XdsResolver {
 /// which child to pick from.
 #[derive(Debug)]
 struct PickedCluster {
-    /// Name of the cluster manager child for the cluster ("cluster:<name>").
+    /// Name of the cluster manager child for the cluster (`"cluster:<name>"`).
     name: String,
     /// Keeps the cluster in use, i.e. subscribed and in the resolver's
     /// service config, while this pick is alive. Shared by every pick of the

@@ -168,13 +168,27 @@ xxhash-rust = { version = "0.8.2", default-features = false }
 zstd = { version = "0.14.3", default-features = false }
 
 [workspace.lints.rust]
-missing_debug_implementations = "warn"
-missing_docs = "warn"
-rust_2018_idioms = "warn"
-unreachable_pub = "warn"
+future_incompatible = "deny"
+# This does find things we want to fix, but we need to fix those to determine
+# how noisy it is.
+#missing_debug_implementations = "deny"
+# This does find things we want to fix, but we need to fix those to determine
+# how noisy it is.
+#missing_docs = "deny"
+nonstandard_style = "deny"
+rust_2018_idioms = "deny"
+unused = "deny"
 
 [workspace.lints.clippy]
-uninlined_format_args = "deny"
+all = { level = "allow", priority = -1 }
+correctness = "deny"
+disallowed_methods = "deny"
 
 [workspace.lints.rustdoc]
+bare_urls = "deny"
 broken_intra_doc_links = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_html_tags = "deny"
+invalid_rust_codeblocks = "deny"
+private_intra_doc_links = "deny"
+redundant_explicit_links = "deny"

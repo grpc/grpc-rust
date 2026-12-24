@@ -35,8 +35,17 @@ tonic-prost = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["transport", "router"] }
 
-[lints]
-workspace = true
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+uninlined_format_args = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [

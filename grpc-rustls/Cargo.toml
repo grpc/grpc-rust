@@ -44,3 +44,4 @@ tonic = { workspace = true, features = ["codegen", "server", "router", "tls-aws-
 tonic-prost = { workspace = true }
 
 [lints]
+workspace = true

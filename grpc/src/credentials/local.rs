@@ -87,7 +87,7 @@ enum Side {
 
 /// Returns the security level for a local connection, as seen from `side`.
 /// It returns an error if a connection is not local.
-/// Refer to L62: https://github.com/grpc/proposal/blob/master/L62-core-call-credential-security-level.md
+/// Refer to L62: <https://github.com/grpc/proposal/blob/master/L62-core-call-credential-security-level.md>
 fn security_level_for_endpoint(
     endpoint: &dyn GrpcEndpoint,
     side: Side,

@@ -22,7 +22,7 @@
  *
  */
 
-#[allow(unused, clippy::all)]
+#[allow(dead_code)]
 pub mod generated {
     pub mod grpc {
         pub mod testing {

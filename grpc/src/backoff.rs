@@ -52,7 +52,7 @@ pub struct ExponentialBackoff {
 }
 
 /// This is a backoff configuration with the default values specified
-/// at https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md.
+/// at <https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md>.
 const DEFAULT_EXPONENTIAL_CONFIG: BackoffConfig = BackoffConfig {
     base_delay: Duration::from_secs(1),
     multiplier: 1.6,

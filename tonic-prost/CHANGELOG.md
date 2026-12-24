@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.12](https://github.com/grpc/grpc-rust/compare/tonic-prost-v0.14.11...tonic-prost-v0.14.12) - 2026-12-24
+
+### Other
+
+- Configure workspace lint to grpc's preferences ([#3163](https://github.com/grpc/grpc-rust/pull/3163))
+
 ## [0.14.11](https://github.com/grpc/grpc-rust/compare/tonic-prost-v0.14.10...tonic-prost-v0.14.11) - 2026-12-15
 
 ### Other

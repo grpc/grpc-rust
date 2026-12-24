@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crate::client::endpoint::XdsEndpoint;
+use crate::client::endpoint::{WeightedEndpoint, XdsEndpoint};
 use crate::xds::resource::{ClusterResource, EndpointsResource, RouteConfigResource};
 
 /// A resolved cluster within an [`XdsConfig`]: its CDS resource is valid and
@@ -63,7 +63,21 @@ impl ClusterSnapshot {
     /// [`resolution_note`](Self::resolution_note).
     pub fn endpoints(&self) -> Option<impl Iterator<Item = &XdsEndpoint>> {
         let endpoints = self.endpoints.as_ref()?;
-        Some(endpoints.unique_healthy_endpoints().map(|ep| &**ep))
+        Some(
+            endpoints
+                .unique_healthy_endpoints()
+                .map(|e| e.endpoint.as_ref()),
+        )
+    }
+
+    /// Like [`endpoints`](Self::endpoints), paired with each endpoint's EDS weight.
+    pub fn weighted_endpoints(&self) -> Option<impl Iterator<Item = WeightedEndpoint> + '_> {
+        let endpoints = self.endpoints.as_ref()?;
+        Some(
+            endpoints
+                .unique_healthy_endpoints()
+                .map(|e| WeightedEndpoint::new(Arc::clone(&e.endpoint), e.load_balancing_weight)),
+        )
     }
 
     /// Why [`endpoints`](Self::endpoints) is `None`, and any ambient errors
@@ -536,20 +550,24 @@ mod tests {
         use crate::client::endpoint::EndpointAddress;
         use crate::xds::resource::endpoints::{HealthStatus, LocalityEndpoints, ResolvedEndpoint};
 
-        let endpoint = |host: &str, health_status| ResolvedEndpoint {
-            endpoint: Arc::new(EndpointAddress::new(host, 8080).into()),
-            health_status,
-            load_balancing_weight: 1,
-        };
+        let endpoint =
+            |host: &str, hostname: &str, health_status, load_balancing_weight| ResolvedEndpoint {
+                endpoint: Arc::new(
+                    XdsEndpoint::new(EndpointAddress::new(host, 8080))
+                        .with_hostname(hostname.to_string()),
+                ),
+                health_status,
+                load_balancing_weight,
+            };
         let endpoints = Arc::new(EndpointsResource {
             cluster_name: "ok".to_string(),
             localities: vec![LocalityEndpoints {
                 locality: None,
                 endpoints: vec![
-                    endpoint("10.0.0.1", HealthStatus::Healthy),
-                    endpoint("10.0.0.2", HealthStatus::Unhealthy),
-                    endpoint("10.0.0.3", HealthStatus::Unknown),
-                    endpoint("10.0.0.1", HealthStatus::Healthy),
+                    endpoint("10.0.0.1", "node-1.example.com", HealthStatus::Healthy, 7),
+                    endpoint("10.0.0.2", "", HealthStatus::Unhealthy, 5),
+                    endpoint("10.0.0.3", "", HealthStatus::Unknown, 3),
+                    endpoint("10.0.0.1", "dup.example.com", HealthStatus::Healthy, 99),
                 ],
                 load_balancing_weight: 100,
                 priority: 0,
@@ -587,10 +605,23 @@ mod tests {
                 &EndpointAddress::new("10.0.0.3", 8080),
             ]
         );
+        let weighted: Vec<_> = ok.weighted_endpoints().unwrap().collect();
+        assert_eq!(
+            weighted,
+            [
+                WeightedEndpoint::new(
+                    XdsEndpoint::new(EndpointAddress::new("10.0.0.1", 8080))
+                        .with_hostname("node-1.example.com".to_string()),
+                    7,
+                ),
+                WeightedEndpoint::new(XdsEndpoint::new(EndpointAddress::new("10.0.0.3", 8080)), 3),
+            ]
+        );
         assert_eq!(ok.resolution_note(), None);
 
         let no_eds = clusters["no-eds"].unwrap();
         assert!(no_eds.endpoints().is_none());
+        assert!(no_eds.weighted_endpoints().is_none());
         assert_eq!(no_eds.resolution_note(), Some("eds failed"));
 
         assert_eq!(clusters["no-cds"].unwrap_err().to_string(), "cds failed");

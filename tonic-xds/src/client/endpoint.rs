@@ -199,6 +199,37 @@ impl From<EndpointAddress> for XdsEndpoint {
     }
 }
 
+/// A healthy EDS endpoint with its EDS load-balancing weight.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WeightedEndpoint {
+    endpoint: Arc<XdsEndpoint>,
+    weight: u32,
+}
+
+impl WeightedEndpoint {
+    /// Creates a weighted endpoint.
+    pub fn new(endpoint: impl Into<Arc<XdsEndpoint>>, weight: u32) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            weight,
+        }
+    }
+
+    /// Underlying endpoint (address, additional addresses, hostname).
+    pub fn endpoint(&self) -> &XdsEndpoint {
+        &self.endpoint
+    }
+
+    /// EDS endpoint weight (defaults to 1, excluding locality weight).
+    pub fn weight(&self) -> u32 {
+        self.weight
+    }
+
+    pub(crate) fn set_weight(&mut self, weight: u32) -> bool {
+        std::mem::replace(&mut self.weight, weight) != weight
+    }
+}
+
 /// RAII tracker for in-flight requests.
 /// This is mainly used to implement endpoint load reporting for load balancing purposes.
 #[derive(Clone, Debug, Default)]

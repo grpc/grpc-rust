@@ -22,7 +22,6 @@
  *
  */
 
-use crate::rt::GrpcRuntime;
 use crate::server::Server;
 use crate::server::interceptor::Identity;
 use crate::server::interceptor::Intercept;
@@ -33,8 +32,9 @@ use crate::server::service::Service;
 /// A fluent builder for constructing a [`Server`].
 ///
 /// Register services with [`add_service()`](ServerBuilder::add_service) and add
-/// global interceptors with [`interceptor()`](ServerBuilder::interceptor), then
-/// finish with [`build()`](ServerBuilder::build).
+/// global interceptors with
+/// [`with_interceptor()`](ServerBuilder::with_interceptor), then finish with
+/// [`build()`](ServerBuilder::build).
 pub struct ServerBuilder<I = Identity> {
     router: RouterBuilder<I>,
 }
@@ -57,10 +57,12 @@ impl ServerBuilder<Identity> {
 // ---------------------------------------------------------------------------
 
 impl<I: Intercept + Clone + Send + Sync + 'static> ServerBuilder<I> {
-    /// Adds a global interceptor applied to every registered method.
+    /// Adds a global interceptor applied to every registered method.  The first
+    /// interceptor added runs first, i.e. closest to the gRPC library, while
+    /// the last one added runs immediately before the server's handlers.
     ///
     /// May be called repeatedly to compose multiple interceptors.
-    pub fn interceptor<J>(self, next: J) -> ServerBuilder<InterceptorChain<I, J>>
+    pub fn with_interceptor<J>(self, next: J) -> ServerBuilder<InterceptorChain<I, J>>
     where
         J: Intercept + Clone + Send + Sync + 'static,
     {
@@ -75,28 +77,9 @@ impl<I: Intercept + Clone + Send + Sync + 'static> ServerBuilder<I> {
         self
     }
 
-    /// Builds the [`Server`] with the explicitly provided runtime.
-    ///
-    /// Always available. When the `_runtime-tokio` feature is enabled,
-    /// [`build()`](ServerBuilder::build) can be used instead to use the default
-    /// Tokio runtime.
-    pub fn build_with_runtime(self, runtime: GrpcRuntime) -> Server {
-        Server::new(self.router.build(), runtime)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// build() — uses the default runtime when _runtime-tokio is enabled
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "_runtime-tokio")]
-impl<I: Intercept + Clone + Send + Sync + 'static> ServerBuilder<I> {
-    /// Builds the [`Server`] using the default Tokio runtime.
-    ///
-    /// Available only when the `_runtime-tokio` feature is enabled. Without it,
-    /// use [`build_with_runtime()`](ServerBuilder::build_with_runtime).
+    /// Builds the [`Server`].
     pub fn build(self) -> Server {
-        Server::new(self.router.build(), crate::rt::default_runtime())
+        Server::new(self.router.build())
     }
 }
 
@@ -107,8 +90,10 @@ mod tests {
     use tokio::sync::Mutex;
 
     use crate::core::RecvMessage;
+    use crate::core::StreamEnded;
+    use crate::core::StreamError;
+    use crate::core::test_connection_info;
     use crate::server::CallOptions;
-    use crate::server::DynHandle;
     use crate::server::Handle;
     use crate::server::RecvStream;
     use crate::server::RequestHeaders;
@@ -117,6 +102,7 @@ mod tests {
     use crate::server::SendStream;
     use crate::server::Server;
     use crate::server::Trailers;
+    use crate::server::boxed::ArcHandler;
     use crate::server::descriptor::MethodDescriptor;
     use crate::server::descriptor::ServiceDescriptor;
     use crate::server::interceptor::Intercept;
@@ -129,14 +115,14 @@ mod tests {
             &mut self,
             _item: ResponseStreamItem<'_>,
             _options: SendOptions,
-        ) -> Result<(), ()> {
+        ) -> Result<(), StreamEnded> {
             Ok(())
         }
     }
 
     struct MockRecvStream;
     impl RecvStream for MockRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }
@@ -187,10 +173,10 @@ mod tests {
             ServiceDescriptor::new("test.Svc", vec![MethodDescriptor::new("/test.Svc/Method")])
         }
 
-        fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+        fn register_methods(self) -> Vec<(String, ArcHandler)> {
             vec![(
                 "/test.Svc/Method".to_string(),
-                Arc::new(TrackingHandler { order: self.order }),
+                ArcHandler::new(TrackingHandler { order: self.order }),
             )]
         }
     }
@@ -201,31 +187,23 @@ mod tests {
         let _server = Server::builder().build();
     }
 
-    #[tokio::test]
-    async fn server_builder_with_interceptor_chain_and_service() {
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let int_a = TrackingInterceptor {
-            id: 1,
-            order: order.clone(),
-        };
-        let int_b = TrackingInterceptor {
-            id: 2,
-            order: order.clone(),
-        };
-        let chain = int_a.chain(int_b);
-
-        let svc = TestService {
-            order: order.clone(),
-        };
-
-        let _server = Server::builder()
-            .interceptor(chain)
-            .add_service(svc)
-            .build();
+    /// Sends a single RPC for `/test.Svc/Method` through `server`'s handler.
+    async fn invoke_test_method(server: &Server) -> Trailers {
+        server
+            .handler
+            .as_ref()
+            .unwrap()
+            .handle(
+                RequestHeaders::new("/test.Svc/Method", test_connection_info()),
+                CallOptions::new(),
+                &mut MockSendStream,
+                MockRecvStream,
+            )
+            .await
     }
 
     #[tokio::test]
-    async fn server_builder_interceptor_method() {
+    async fn server_builder_with_interceptor_chain() {
         let order = Arc::new(Mutex::new(Vec::new()));
         let int_a = TrackingInterceptor {
             id: 1,
@@ -241,11 +219,16 @@ mod tests {
             order: order.clone(),
         };
 
-        // Test the new .interceptor() API.
-        let _server = Server::builder()
-            .interceptor(chain)
+        let server = Server::builder()
+            .with_interceptor(chain)
             .add_service(svc)
             .build();
+
+        let trailers = invoke_test_method(&server).await;
+        assert!(trailers.status().is_ok());
+        // A pre-composed chain passed to with_interceptor runs in chain order,
+        // followed by the handler (0).
+        assert_eq!(*order.lock().await, vec![1, 2, 0]);
     }
 
     #[test]
@@ -255,7 +238,7 @@ mod tests {
             fn descriptor(&self) -> ServiceDescriptor {
                 ServiceDescriptor::new("test.A", vec![])
             }
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![]
             }
         }
@@ -265,7 +248,7 @@ mod tests {
             fn descriptor(&self) -> ServiceDescriptor {
                 ServiceDescriptor::new("test.B", vec![])
             }
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![]
             }
         }
@@ -276,9 +259,27 @@ mod tests {
             .build();
     }
 
-    #[test]
-    fn server_builder_with_explicit_runtime() {
-        let rt = crate::rt::default_runtime();
-        let _server = Server::builder().build_with_runtime(rt);
+    #[tokio::test]
+    async fn server_builder_interceptor_order() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let interceptor = |id| TrackingInterceptor {
+            id,
+            order: order.clone(),
+        };
+
+        // Interceptors added after the service must still apply to it.
+        let server = Server::builder()
+            .with_interceptor(interceptor(1))
+            .add_service(TestService {
+                order: order.clone(),
+            })
+            .with_interceptor(interceptor(2))
+            .with_interceptor(interceptor(3))
+            .build();
+
+        let trailers = invoke_test_method(&server).await;
+        assert!(trailers.status().is_ok());
+        // The first interceptor added runs first; the handler (0) runs last.
+        assert_eq!(*order.lock().await, vec![1, 2, 3, 0]);
     }
 }

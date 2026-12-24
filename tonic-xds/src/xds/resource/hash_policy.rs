@@ -31,25 +31,57 @@
 //! mechanism feeds any hash-based policy (Envoy uses it for both ring-hash and
 //! maglev); ring-hash is currently the only consumer in gRPC.
 //!
-//! Currently it supports header-based hashing only; `ChannelId` and
-//! `regex_rewrite` are deferred. RDS parsing of `RouteAction.hash_policy` lands
-//! in a later PR — until then the routing layer passes an empty policy list.
+//! RDS parses plain header policies. Other specifiers
+//! (including `FilterState` for `io.grpc.channel_id`) are ignored.
+
+use envoy_types::pb::envoy::config::route::v3::route_action::{HashPolicy, hash_policy};
+use http::HeaderName;
+use xds_client::Error;
+use xxhash_rust::xxh64::Xxh64;
 
 /// A validated request hash policy (gRFC A42).
 #[derive(Debug, Clone)]
 pub(crate) enum HashPolicyConfig {
     /// Hash the value of the named request header.
     Header {
-        header_name: String,
-        /// If `true` and this policy produces a hash, stop combining further
-        /// policies (gRFC A42 / Envoy hash-policy semantics).
+        header_name: Option<HeaderName>,
+        /// Stop combining if any hash has been produced so far.
         terminal: bool,
     },
 }
 
+fn parse_header_name(name: &str) -> xds_client::Result<Option<HeaderName>> {
+    if name.is_empty() {
+        return Err(Error::Validation("hash_policy header_name is empty".into()));
+    }
+    // Binary metadata and names that cannot occur in a HeaderMap produce no
+    // hash, but the policy's terminal flag still applies.
+    Ok(HeaderName::from_bytes(name.as_bytes())
+        .ok()
+        .filter(|name| !name.as_str().ends_with("-bin")))
+}
+
 impl HashPolicyConfig {
-    /// Whether this policy is terminal (short-circuits combination once it
-    /// produces a hash).
+    pub(crate) fn from_protos(policies: Vec<HashPolicy>) -> xds_client::Result<Vec<Self>> {
+        let mut supported = Vec::new();
+        for policy in policies {
+            let Some(hash_policy::PolicySpecifier::Header(header)) = policy.policy_specifier else {
+                continue;
+            };
+            let header_name = parse_header_name(&header.header_name)?;
+            // TODO: Support header.regex_rewrite.
+            if header.regex_rewrite.is_some() {
+                continue;
+            }
+            supported.push(Self::Header {
+                header_name,
+                terminal: policy.terminal,
+            });
+        }
+        Ok(supported)
+    }
+
+    /// Whether this policy is terminal.
     pub(crate) fn terminal(&self) -> bool {
         match self {
             HashPolicyConfig::Header { terminal, .. } => *terminal,
@@ -64,16 +96,10 @@ impl HashPolicyConfig {
     fn hash(&self, headers: &http::HeaderMap) -> Option<u64> {
         match self {
             HashPolicyConfig::Header { header_name, .. } => {
-                // Per A42 (deferring to gRFC A28), `-bin` headers are ignored.
-                if header_name.ends_with("-bin") {
-                    return None;
-                }
-                let mut values = headers.get_all(header_name).iter();
+                let mut values = headers.get_all(header_name.as_ref()?).iter();
                 let first = values.next()?;
-                // Stream the comma-joined values straight into the hasher;
-                // XXH64 is order-/boundary-independent, so this yields the same
-                // digest as hashing one concatenated buffer, with no allocation.
-                let mut hasher = xxhash_rust::xxh64::Xxh64::new(0);
+                // Stream the comma-joined bytes without allocating a buffer.
+                let mut hasher = Xxh64::new(0);
                 hasher.update(first.as_bytes());
                 for v in values {
                     hasher.update(b",");
@@ -122,7 +148,7 @@ mod tests {
 
     fn header_policy(name: &str, terminal: bool) -> HashPolicyConfig {
         HashPolicyConfig::Header {
-            header_name: name.to_string(),
+            header_name: parse_header_name(name).unwrap(),
             terminal,
         }
     }
@@ -260,20 +286,19 @@ mod tests {
     }
 
     #[test]
-    fn request_hash_terminal_absent_after_match_short_circuits() {
-        // A42: once a hash has been generated, a terminal policy short-circuits
-        // even if it produces no hash of its own (its header is absent here).
-        // `a` matches, then terminal `b` is absent → `c` must NOT contribute.
-        let h = headers_with(&[("a", "1"), ("c", "3")]);
-        let result = HashPolicyConfig::request_hash(
-            &h,
-            &[
-                header_policy("a", false),
-                header_policy("b", true),
-                header_policy("c", false),
-            ],
-        );
+    fn request_hash_terminal_nonmatching_header_after_match_short_circuits() {
+        let h = headers_with(&[("a", "1"), ("b-bin", "2"), ("c", "3")]);
         let just_a = HashPolicyConfig::request_hash(&h, &[header_policy("a", false)]);
-        assert_eq!(result, just_a);
+        for unmatched in ["b", "B-BIN", "not a header"] {
+            let result = HashPolicyConfig::request_hash(
+                &h,
+                &[
+                    header_policy("A", false),
+                    header_policy(unmatched, true),
+                    header_policy("c", false),
+                ],
+            );
+            assert_eq!(result, just_a, "{unmatched}");
+        }
     }
 }

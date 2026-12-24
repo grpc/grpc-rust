@@ -1,0 +1,24 @@
+[package]
+name = "grpc-google-cloud-auth"
+version = "0.10.0"
+edition = "2024"
+authors = ["gRPC authors"]
+license = "MIT"
+rust-version = { workspace = true }
+publish = false
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = ["grpc::*"]
+
+[features]
+
+[dependencies]
+google-cloud-auth = { workspace = true }
+grpc = { workspace = true }
+trait-variant = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

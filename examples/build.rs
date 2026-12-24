@@ -28,13 +28,13 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    // Optionally use protoc-gen-rust-grpc's protoc for prost. protoc-gen-rust-grpc will skip its
-    // build when PROTOC_GEN_RUST_GRPC_NO_BUILD=1 (used in gRPC's CI), so we check that the binary
+    // Optionally use protoc-gen-grpc-rust's protoc for prost. protoc-gen-grpc-rust will skip its
+    // build when PROTOC_GEN_GRPC_RUST_NO_BUILD=1 (used in gRPC's CI), so we check that the binary
     // exists.
-    #[cfg(feature = "protoc-gen-rust-grpc")]
-    if protoc_gen_rust_grpc::protoc().exists() {
+    #[cfg(feature = "protoc-gen-grpc-rust")]
+    if protoc_gen_grpc_rust::protoc().exists() {
         unsafe {
-            env::set_var("PROTOC", protoc_gen_rust_grpc::protoc());
+            env::set_var("PROTOC", protoc_gen_grpc_rust::protoc());
         }
     }
 
@@ -79,7 +79,8 @@ fn main() {
         .unwrap();
 
     println!("cargo:rerun-if-env-changed=GRPC_RUST_REGENERATE_PROTO");
-    let grpc_helloworld = env::var_os("CARGO_FEATURE_GRPC_HELLOWORLD").is_some();
+    let grpc_helloworld = env::var_os("CARGO_FEATURE_GRPC_HELLOWORLD").is_some()
+        || env::var_os("CARGO_FEATURE_GRPC_INTERCEPTORS").is_some();
     let grpc_routeguide = env::var_os("CARGO_FEATURE_GRPC_ROUTEGUIDE").is_some();
 
     if (grpc_helloworld || grpc_routeguide) && env::var_os("GRPC_RUST_REGENERATE_PROTO").is_some() {
@@ -95,7 +96,6 @@ fn main() {
             .output_dir(generated_dir.join("helloworld"))
             .input("helloworld.proto")
             .include(manifest_dir.join("proto/helloworld"))
-            .client_only()
             .compile()
             .unwrap();
 
@@ -103,7 +103,6 @@ fn main() {
             .output_dir(generated_dir.join("routeguide"))
             .input("route_guide.proto")
             .include(manifest_dir.join("proto/routeguide"))
-            .client_only()
             .compile()
             .unwrap();
     }

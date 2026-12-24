@@ -40,6 +40,22 @@
 //!         .unwrap();
 //! }
 //! ```
+//!
+//! # Well-known types
+//!
+//! By default, generated code refers to Protobuf well-known types, such as
+//! `google.protobuf.Timestamp`, through the [`prost-types`] crate, so the crate
+//! that includes the generated code must depend on it:
+//!
+//! ```toml
+//! [dependencies]
+//! prost-types = "0.14"
+//! ```
+//!
+//! To generate these types from their `.proto` definitions instead, use
+//! [`Builder::compile_well_known_types`].
+//!
+//! [`prost-types`]: https://docs.rs/prost-types
 
 #![warn(
     missing_docs,
@@ -51,7 +67,7 @@
     html_logo_url = "https://raw.githubusercontent.com/tokio-rs/website/master/public/img/icons/tonic.svg"
 )]
 #![doc(html_root_url = "https://docs.rs/tonic-prost-build/0.14.0")]
-#![doc(issue_tracker_base_url = "https://github.com/hyperium/tonic/issues/")]
+#![doc(issue_tracker_base_url = "https://github.com/grpc/grpc-rust/issues/")]
 
 use proc_macro2::TokenStream;
 use prost_build::{Method, Service};
@@ -630,6 +646,11 @@ impl Builder {
 
     /// Enable or disable directing Protobuf to compile well-known types.
     ///
+    /// When disabled (the default), generated code uses the `prost-types` crate
+    /// for well-known types, and the crate that includes the generated code
+    /// must depend on `prost-types`. When enabled, those types are generated
+    /// from their `.proto` definitions instead.
+    ///
     /// Passed directly to `prost_build::Config.compile_well_known_types`.
     pub fn compile_well_known_types(mut self, enable: bool) -> Self {
         self.compile_well_known_types = enable;
@@ -877,6 +898,17 @@ impl Builder {
         fds: prost_types::FileDescriptorSet,
         mut config: Config,
     ) -> io::Result<()> {
+        /// Drop guard that will set [`NON_PATH_TYPE_ALLOWLIST`] back
+        /// to its default on exit.
+        struct Defer;
+        impl Drop for Defer {
+            fn drop(&mut self) {
+                NON_PATH_TYPE_ALLOWLIST.set(DEFAULT_NON_PATH_TYPE_ALLOWLIST);
+            }
+        }
+
+        let _defer_guard = Defer;
+
         let out_dir = if let Some(out_dir) = self.out_dir.as_ref() {
             out_dir.clone()
         } else {
@@ -927,6 +959,10 @@ impl Builder {
 
         if let Some(path) = &self.include_file {
             config.include_file(path);
+        }
+
+        if self.with_extended_rust_types {
+            NON_PATH_TYPE_ALLOWLIST.set(EXTENDED_NON_PATH_TYPE_ALLOWLIST);
         }
 
         // Note: We don't pass self.disable_comments to prost Config here

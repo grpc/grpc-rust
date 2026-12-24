@@ -23,6 +23,7 @@
  */
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -40,11 +41,7 @@ use tokio::sync::oneshot;
 
 use crate::StatusCodeError;
 use crate::StatusError;
-use crate::attributes::Attributes;
-use crate::byte_str::ByteStr;
 use crate::client::CallOptions;
-use crate::client::DynRecvStream as ClientDynRecvStream;
-use crate::client::DynSendStream as ClientDynSendStream;
 use crate::client::Invoke;
 use crate::client::RecvStream as ClientRecvStream;
 use crate::client::RequestHeaders as ClientRequestHeaders;
@@ -55,6 +52,7 @@ use crate::client::SendStream as ClientSendStream;
 use crate::client::Trailers as ClientTrailers;
 use crate::client::name_resolution::ChannelController as ResolverChannelController;
 use crate::client::name_resolution::Endpoint;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverOptions;
@@ -66,14 +64,17 @@ use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport;
 use crate::client::transport::TransportOptions;
 use crate::core::Address;
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
+use crate::core::StreamEnded;
+use crate::core::StreamError;
 use crate::credentials::SecurityInfo;
 use crate::credentials::SecurityLevel;
 use crate::rt::GrpcRuntime;
-use crate::server::DynHandle;
 use crate::server::GracefulConnection;
+use crate::server::Handle as _;
 use crate::server::Listener;
 use crate::server::RecvStream as ServerRecvStream;
 use crate::server::RequestHeaders as ServerRequestHeaders;
@@ -83,6 +84,7 @@ use crate::server::SendOptions as ServerSendOptions;
 use crate::server::SendStream as ServerSendStream;
 use crate::server::Trailers as ServerTrailers;
 use crate::server::Transport as ServerTransport;
+use crate::server::boxed::ArcHandler;
 
 static LISTENERS: LazyLock<Mutex<HashMap<String, mpsc::Sender<InMemoryServerCall>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -105,16 +107,18 @@ enum InMemoryResponseStreamItem {
     Headers(ServerResponseHeaders),
     Message(Box<dyn Buf + Send + Sync>),
 }
-#[derive(Debug)]
-struct InMemoryListenerAddress {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InMemoryAddress {
     id: String,
 }
 
-impl crate::rt::address::ListenerAddress for InMemoryListenerAddress {
-    fn network(&self) -> &str {
-        "inmemory"
+impl std::fmt::Display for InMemoryAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "inmemory:{}", self.id)
     }
 }
+
+impl Address for InMemoryAddress {}
 
 #[derive(Clone)]
 pub struct InMemoryListener {
@@ -123,6 +127,8 @@ pub struct InMemoryListener {
 
 struct InMemoryListenerInner {
     id: String,
+    runtime: GrpcRuntime,
+    addr: ArcAddress,
     r: TokioMutex<mpsc::Receiver<InMemoryServerCall>>,
     close_notify: Arc<Notify>,
     drop_notify: Arc<Notify>,
@@ -135,21 +141,18 @@ impl Drop for InMemoryListenerInner {
     }
 }
 
-impl Default for InMemoryListener {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl InMemoryListener {
-    pub fn new() -> Self {
+    /// Creates a new in-memory listener whose RPCs are driven by `runtime`.
+    pub fn new(runtime: GrpcRuntime) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
         let (s, r) = mpsc::channel(1);
         let mut listeners = LISTENERS.lock().unwrap();
         listeners.insert(id.clone(), s);
         Self {
             inner: Arc::new(InMemoryListenerInner {
+                addr: ArcAddress::new(InMemoryAddress { id: id.clone() }),
                 id,
+                runtime,
                 r: TokioMutex::new(r),
                 close_notify: Arc::new(Notify::new()),
                 drop_notify: Arc::new(Notify::new()),
@@ -187,40 +190,38 @@ impl InMemoryListener {
 impl Listener for InMemoryListener {
     type Transport = InMemoryServerCall;
 
-    async fn accept(&self, _token: crate::private::Internal) -> Option<Self::Transport> {
+    async fn accept(&self, _token: crate::private::SealedToken) -> Result<Self::Transport, String> {
         let mut r = self.inner.r.lock().await;
         tokio::select! {
-            call = r.recv() => {
-                call
-            }
-            _ = self.inner.close_notify.notified() => {
-                None
-            }
+            call = r.recv() => call.ok_or_else(|| "listener closed".to_string()),
+            _ = self.inner.close_notify.notified() => Err("listener closed".to_string()),
         }
     }
 
-    fn local_addr(&self) -> Box<dyn crate::rt::address::ListenerAddress> {
-        Box::new(InMemoryListenerAddress {
-            id: self.inner.id.clone(),
-        })
+    fn runtime(&self, _token: crate::private::SealedToken) -> &GrpcRuntime {
+        &self.inner.runtime
+    }
+
+    fn local_address(&self) -> &ArcAddress {
+        &self.inner.addr
     }
 }
 
 /// A serving in-memory connection.
 pub struct InMemoryServingConnection {
-    inner: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    inner: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
 
-impl std::future::Future for InMemoryServingConnection {
-    type Output = ();
+impl Future for InMemoryServingConnection {
+    type Output = Result<(), String>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), String>> {
         self.inner.as_mut().poll(cx)
     }
 }
 
 impl GracefulConnection for InMemoryServingConnection {
-    fn graceful_shutdown(self: Pin<&mut Self>, _token: crate::private::Internal) {
+    fn graceful_shutdown(self: Pin<&mut Self>, _token: crate::private::SealedToken) {
         // No-op: each in-memory "connection" is a single RPC.
     }
 }
@@ -230,20 +231,19 @@ impl ServerTransport for InMemoryServerCall {
 
     fn serve(
         self,
-        handler: Arc<dyn DynHandle>,
-        _runtime: GrpcRuntime,
-        _token: crate::private::Internal,
+        handler: ArcHandler,
+        _token: crate::private::SealedToken,
     ) -> InMemoryServingConnection {
         let mut send = InMemoryServerSendStream { tx: self.resp_tx };
-        let recv = Box::new(InMemoryServerRecvStream { rx: self.req_rx });
+        let recv = InMemoryServerRecvStream { rx: self.req_rx };
         let options = crate::server::CallOptions::default();
         let trailers_tx = self.trailer_tx;
 
         let inner = Box::pin(async move {
-            let trailers = handler
-                .dyn_handle(self.headers, options, &mut send, recv)
-                .await;
-            let _ = trailers_tx.send(trailers);
+            let trailers = handler.handle(self.headers, options, &mut send, recv).await;
+            trailers_tx
+                .send(trailers)
+                .map_err(|_| "failed to send trailers: client receiver dropped".to_string())
         });
         InMemoryServingConnection { inner }
     }
@@ -258,16 +258,16 @@ impl ServerSendStream for InMemoryServerSendStream {
         &mut self,
         item: ServerResponseStreamItem<'_>,
         _options: ServerSendOptions,
-    ) -> Result<(), ()> {
+    ) -> Result<(), StreamEnded> {
         let inmemory_item = match item {
             ServerResponseStreamItem::Headers(h) => InMemoryResponseStreamItem::Headers(h),
             ServerResponseStreamItem::Message(m) => {
-                let buf = m.encode().map_err(|_| ())?;
+                let buf = m.encode().map_err(|_| StreamEnded)?;
                 InMemoryResponseStreamItem::Message(buf)
             }
         };
 
-        self.tx.send(inmemory_item).map_err(|_| ())
+        self.tx.send(inmemory_item).map_err(|_| StreamEnded)
     }
 }
 
@@ -276,11 +276,11 @@ pub struct InMemoryServerRecvStream {
 }
 
 impl ServerRecvStream for InMemoryServerRecvStream {
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
         match self.rx.recv().await {
             Some(InMemoryRequestStreamItem::Message(mut buf)) => {
                 if msg.decode(&mut buf).is_err() {
-                    return Some(Err(()));
+                    return Some(Err(StreamError));
                 }
                 Some(Ok(()))
             }
@@ -297,8 +297,8 @@ pub struct InMemoryConnection {
 }
 
 impl Invoke for InMemoryConnection {
-    type SendStream = Box<dyn ClientDynSendStream>;
-    type RecvStream = Box<dyn ClientDynRecvStream>;
+    type SendStream = InMemoryClientSendStream;
+    type RecvStream = InMemoryClientRecvStream;
 
     async fn invoke(
         &self,
@@ -323,12 +323,12 @@ impl Invoke for InMemoryConnection {
         let _ = self.s.send(call).await;
 
         (
-            Box::new(InMemoryClientSendStream { tx: Some(req_tx) }),
-            Box::new(InMemoryClientRecvStream {
+            InMemoryClientSendStream { tx: Some(req_tx) },
+            InMemoryClientRecvStream {
                 rx: resp_rx,
                 trailer_rx: Some(trailer_rx),
                 connection_info: Some(self.connection_info.clone()),
-            }),
+            },
         )
     }
 }
@@ -343,7 +343,11 @@ pub struct InMemoryClientSendStream {
 }
 
 impl ClientSendStream for InMemoryClientSendStream {
-    async fn send(&mut self, msg: &dyn SendMessage, _options: ClientSendOptions) -> Result<(), ()> {
+    async fn send(
+        &mut self,
+        msg: &dyn SendMessage,
+        _options: ClientSendOptions,
+    ) -> Result<(), StreamEnded> {
         let buf = msg.encode().unwrap();
 
         if self
@@ -354,7 +358,7 @@ impl ClientSendStream for InMemoryClientSendStream {
             .is_err()
         {
             self.tx = None;
-            return Err(());
+            return Err(StreamEnded);
         }
         Ok(())
     }
@@ -423,11 +427,12 @@ impl ClientRecvStream for InMemoryClientRecvStream {
 pub struct InMemoryTransport {}
 
 impl Transport for InMemoryTransport {
+    type Address = InMemoryAddress;
     type Service = InMemoryConnection;
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &InMemoryAddress,
         _runtime: GrpcRuntime,
         _security_opts: &SecurityOpts,
         _options: &TransportOptions,
@@ -439,7 +444,7 @@ impl Transport for InMemoryTransport {
         ),
         String,
     > {
-        let target = &*address.address;
+        let target = &address.id;
         let listeners = LISTENERS.lock().unwrap();
         let s = listeners
             .get(target)
@@ -447,14 +452,11 @@ impl Transport for InMemoryTransport {
             .clone();
 
         let (closed_tx, closed_rx) = oneshot::channel();
-        let sec_info =
-            SecurityInfo::new("inmemory").with_security_level(SecurityLevel::PrivacyAndIntegrity);
-        let local_address = Address {
-            network_type: address.network_type,
-            address: ByteStr::default(),
-            attributes: Attributes::new(),
-        };
-        let connection_info = ConnectionInfo::new(local_address, address.clone(), sec_info);
+        let sec_info = SecurityInfo::new("inmemory")
+            .with_security_level_and_scheme(SecurityLevel::PrivacyAndIntegrity, "http");
+        let local_address = ArcAddress::new(InMemoryAddress { id: String::new() });
+        let remote_address = ArcAddress::new(address.clone());
+        let connection_info = ConnectionInfo::new(local_address, remote_address, sec_info);
         let conn = InMemoryConnection {
             s: s.clone(),
             closed_tx: Some(closed_tx),
@@ -496,11 +498,7 @@ impl Resolver for InMemoryResolver {
             .ids
             .iter()
             .map(|id| Endpoint {
-                addresses: vec![Address {
-                    network_type: "inmemory",
-                    address: crate::byte_str::ByteStr::from(id.clone()),
-                    ..Default::default()
-                }],
+                addresses: vec![EndpointAddress::new(InMemoryAddress { id: id.clone() })],
                 ..Default::default()
             })
             .collect();
@@ -518,7 +516,7 @@ impl Resolver for InMemoryResolver {
 }
 
 pub fn reg() {
-    GLOBAL_TRANSPORT_REGISTRY.add_transport("inmemory", InMemoryTransport {});
+    GLOBAL_TRANSPORT_REGISTRY.add_transport(InMemoryTransport {});
     global_resolver_registry().add_builder(Box::new(InMemoryResolverBuilder {}));
 }
 
@@ -529,6 +527,7 @@ mod tests {
     use super::*;
     use crate::core::RecvMessage;
     use crate::core::test_connection_info;
+    use crate::rt::test_runtime;
 
     struct NopRecvMessage;
     impl RecvMessage for NopRecvMessage {
@@ -577,9 +576,9 @@ mod tests {
     #[test]
     fn in_memory_listener_local_addr() {
         use crate::server::Listener;
-        let listener = InMemoryListener::new();
-        let addr = listener.local_addr();
-        assert_eq!(addr.network(), "inmemory");
+        let listener = InMemoryListener::new(test_runtime());
+        let addr = listener.local_address();
+        assert!(addr.downcast_ref::<InMemoryAddress>().is_some());
         let debug = format!("{addr:?}");
         assert!(
             debug.contains("id:"),
@@ -589,8 +588,8 @@ mod tests {
 
     #[test]
     fn in_memory_listener_id_is_unique() {
-        let a = InMemoryListener::new();
-        let b = InMemoryListener::new();
+        let a = InMemoryListener::new(test_runtime());
+        let b = InMemoryListener::new(test_runtime());
         assert_ne!(a.id(), b.id());
     }
 
@@ -621,7 +620,9 @@ mod tests {
                 _: impl RecvStream + 'static,
             ) -> Trailers {
                 self.0.store(true, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                test_runtime()
+                    .sleep(std::time::Duration::from_secs(60))
+                    .await;
                 self.1.store(true, Ordering::SeqCst);
                 Trailers::new(Ok(()))
             }
@@ -639,22 +640,23 @@ mod tests {
         };
 
         let mut serving_conn = transport.serve(
-            Arc::new(HangingHandler(hs, hf)),
-            crate::rt::default_runtime(),
-            crate::private::Internal,
+            ArcHandler::new(HangingHandler(hs, hf)),
+            crate::private::SealedToken,
         );
 
         // Poll the serving connection briefly to start the handler.
         tokio::select! {
             _ = &mut serving_conn => {}
-            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            _ = test_runtime().sleep(std::time::Duration::from_millis(20)) => {}
         }
         assert!(handler_started.load(Ordering::SeqCst));
 
         // Now DROP `serving_conn` (simulating what watch() does on `break`).
         drop(serving_conn);
 
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        test_runtime()
+            .sleep(std::time::Duration::from_millis(50))
+            .await;
         // With the inline fix, dropping the connection future drops the handler future immediately -> handler never finishes.
         assert!(!handler_finished.load(Ordering::SeqCst));
     }

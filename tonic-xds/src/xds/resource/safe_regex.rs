@@ -63,7 +63,7 @@ impl SafeRegex {
         self.0.is_match(haystack)
     }
 
-    /// The pattern as received, which is what `Debug` should report.
+    /// The pattern as received, which `Debug` reports and `PartialEq` compares.
     ///
     /// Borrowed back out of the compiled regex rather than stored, since
     /// `as_str` already retains the anchored form.
@@ -79,9 +79,26 @@ impl fmt::Debug for SafeRegex {
     }
 }
 
+/// Compares patterns as received, so equivalent patterns written differently
+/// compare unequal.
+impl PartialEq for SafeRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern() == other.pattern()
+    }
+}
+
+impl Eq for SafeRegex {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_patterns_as_received() {
+        let re = |pattern| SafeRegex::new(pattern).unwrap();
+        assert_eq!(re("a|b"), re("a|b"));
+        assert_ne!(re("a|b"), re("[ab]"));
+    }
 
     #[test]
     fn matches_only_the_entire_input() {

@@ -22,12 +22,11 @@
  *
  */
 
-use grpc::async_trait;
 use grpc::server::CallOptions;
-use grpc::server::DynHandle;
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::server::Handle;
+use grpc::server::RecvStream;
 use grpc::server::RequestHeaders;
+use grpc::server::SendStream;
 use grpc::server::Trailers;
 use protobuf::Message;
 
@@ -72,17 +71,16 @@ impl<M> BidiStreamingAdapter<M> {
     }
 }
 
-#[async_trait]
-impl<M> DynHandle for BidiStreamingAdapter<M>
+impl<M> Handle for BidiStreamingAdapter<M>
 where
     M: BidiStreamingMethod,
 {
-    async fn dyn_handle(
+    async fn handle(
         &self,
         _headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: Box<dyn DynRecvStream>,
+        tx: &mut impl SendStream,
+        rx: impl RecvStream + 'static,
     ) -> Trailers {
         // The request stream owns `rx`; the response sink borrows `tx`. They
         // are independent, so a handler can freely interleave receives and
@@ -100,9 +98,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use grpc::core::Address;
+    use grpc::core::ArcAddress;
     use grpc::core::ConnectionInfo;
     use grpc::core::RecvMessage;
+    use grpc::core::StreamEnded;
+    use grpc::core::StreamError;
+    use grpc::core::UnixAddress;
     use grpc::credentials::SecurityInfo;
     use grpc::server::RecvStream;
     use grpc::server::ResponseStreamItem;
@@ -138,7 +139,7 @@ mod tests {
             &mut self,
             _item: ResponseStreamItem<'a>,
             _options: SendOptions,
-        ) -> Result<(), ()> {
+        ) -> Result<(), StreamEnded> {
             Ok(())
         }
     }
@@ -146,7 +147,7 @@ mod tests {
     struct EmptyRecvStream;
 
     impl RecvStream for EmptyRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }
@@ -159,17 +160,17 @@ mod tests {
         });
 
         let connection_info = ConnectionInfo::new(
-            Address::default(),
-            Address::default(),
+            ArcAddress::new(UnixAddress::unnamed()),
+            ArcAddress::new(UnixAddress::unnamed()),
             SecurityInfo::new(""),
         );
         let headers = RequestHeaders::new("/test.TestService/TestMethod", connection_info);
 
         let mut tx = MockSendStream;
-        let rx: Box<dyn DynRecvStream> = Box::new(EmptyRecvStream);
+        let rx = EmptyRecvStream;
 
         let trailers = adapter
-            .dyn_handle(headers, CallOptions::default(), &mut tx, rx)
+            .handle(headers, CallOptions::default(), &mut tx, rx)
             .await;
 
         assert!(trailers.status().is_ok());

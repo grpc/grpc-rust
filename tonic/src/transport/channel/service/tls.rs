@@ -31,9 +31,8 @@ use tokio::time;
 use tokio_rustls::{
     TlsConnector as RustlsConnector,
     rustls::{
-        ClientConfig, ConfigBuilder, RootCertStore, WantsVerifier,
+        ClientConfig, RootCertStore,
         client::danger::ServerCertVerifier,
-        crypto,
         pki_types::{ServerName, TrustAnchor},
     },
 };
@@ -41,6 +40,7 @@ use tokio_rustls::{
 use super::io::BoxedIo;
 use crate::transport::service::tls::{
     ALPN_H2, TlsError, convert_certificate_to_pki_types, convert_identity_to_pki_types,
+    crypto_provider,
 };
 use crate::transport::tls::{Certificate, Identity};
 
@@ -66,23 +66,16 @@ impl TlsConnector {
         #[cfg(feature = "tls-native-roots")] with_native_roots: bool,
         #[cfg(feature = "tls-webpki-roots")] with_webpki_roots: bool,
     ) -> Result<Self, crate::BoxError> {
-        fn with_provider(
-            provider: Arc<crypto::CryptoProvider>,
-        ) -> ConfigBuilder<ClientConfig, WantsVerifier> {
-            ClientConfig::builder_with_provider(provider)
+        let builder = match crypto_provider() {
+            Some(provider) => ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
-                .unwrap()
-        }
-
-        #[allow(unreachable_patterns)]
-        let builder = match crypto::CryptoProvider::get_default() {
-            Some(provider) => with_provider(provider.clone()),
-            #[cfg(feature = "tls-ring")]
-            None => with_provider(Arc::new(crypto::ring::default_provider())),
-            #[cfg(feature = "tls-aws-lc")]
-            None => with_provider(Arc::new(crypto::aws_lc_rs::default_provider())),
-            // somehow tls is enabled, but neither of the crypto features are enabled.
-            _ => ClientConfig::builder(),
+                .unwrap(),
+            // Neither `tls-ring` nor `tls-aws-lc` is enabled and no process-default
+            // provider is installed. Let rustls pick one from its own crate
+            // features, or panic. rustls 0.23.49 deprecated this implicit
+            // selection, but there is no public replacement for it.
+            #[allow(deprecated)]
+            None => ClientConfig::builder(),
         };
 
         let builder = match server_cert_verifier {

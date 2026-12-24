@@ -29,8 +29,8 @@ use bytes::Bytes;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::client::transport::ProxyOptions;
 use crate::client::transport::http_connect::rewind::Rewind;
+use crate::core::ProxyOptions;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::ProtocolInfo;
 use crate::credentials::call::CallCredentials;
@@ -101,13 +101,8 @@ async fn do_connect_handshake<I: GrpcEndpoint>(
                     None
                 };
 
-                let local_addr = io
-                    .get_ref()
-                    .get_local_address()
-                    .to_string()
-                    .into_boxed_str();
-                let peer_addr = io.get_ref().get_peer_address().to_string().into_boxed_str();
-                let network_type = io.get_ref().get_network_type();
+                let local_addr = io.get_ref().local_address().clone();
+                let peer_addr = io.get_ref().peer_address().clone();
                 // Check for buffered data. In most cases, the buffer should be
                 // empty as the server waits for the client to send the first
                 // message, e.g. in TLS.
@@ -116,12 +111,7 @@ async fn do_connect_handshake<I: GrpcEndpoint>(
                 } else {
                     Rewind::new_unbuffered(io)
                 };
-                return Ok(StreamEndpoint::new(
-                    endpoint,
-                    local_addr,
-                    peer_addr,
-                    network_type,
-                ));
+                return Ok(StreamEndpoint::new(endpoint, local_addr, peer_addr));
             }
             Ok(httparse::Status::Partial) => {
                 if read >= READ_BUF_SIZE {
@@ -161,7 +151,10 @@ impl ChannelCredentials for HttpConnectHandshaker {
         self.inner.info()
     }
 
-    fn get_call_credentials(&self, token: private::Internal) -> Option<&Arc<dyn CallCredentials>> {
+    fn get_call_credentials(
+        &self,
+        token: private::UnstableToken,
+    ) -> Option<&Arc<dyn CallCredentials>> {
         self.inner.get_call_credentials(token)
     }
 
@@ -171,7 +164,7 @@ impl ChannelCredentials for HttpConnectHandshaker {
         source: BoxEndpoint,
         info: &ClientHandshakeInfo,
         runtime: &GrpcRuntime,
-        token: private::Internal,
+        token: private::UnstableToken,
     ) -> Result<HandshakeOutput, String> {
         // Perform the HTTP CONNECT handshake.
         let proxied_stream = do_connect_handshake(source, &self.options).await?;

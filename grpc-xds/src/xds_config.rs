@@ -22,7 +22,7 @@
  *
  */
 
-//! [`XdsConfig`]: the atomic xDS configuration snapshot for a channel.
+//! [`xds_config::XdsConfig`]: the atomic xDS configuration snapshot for a channel.
 //!
 //! Per gRFC A74, it bundles everything needed to route and load balance a
 //! single RPC -- a Listener, its RouteConfiguration, and every reachable
@@ -36,10 +36,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::resource::{
-    ClusterResource, EndpointAddress, EndpointsResource, ListenerResource, RouteConfigResource,
-    RouteSource, VirtualHost,
-};
+use crate::resource::ClusterResource;
+use crate::resource::EndpointAddress;
+use crate::resource::EndpointsResource;
+use crate::resource::ListenerResource;
+use crate::resource::RouteConfigResource;
+use crate::resource::RouteSource;
+use crate::resource::VirtualHost;
 
 /// The atomic xDS configuration snapshot for a channel.
 #[derive(Debug, Clone)]
@@ -55,8 +58,9 @@ pub(crate) struct XdsConfig {
     /// authority. Kept as an index so it can safely refer into the immutable
     /// `route_config` without a self-referential borrow.
     virtual_host_index: usize,
-    /// Every cluster transitively reachable from [`Self::virtual_host`], keyed
-    /// by cluster name. Includes aggregate clusters' descendants.
+    /// Every cluster transitively reachable from [`Self::virtual_host`] or
+    /// held by a dynamic cluster subscription, keyed by cluster name. Includes
+    /// aggregate clusters' descendants.
     ///
     /// A cluster that failed to resolve (CDS/EDS validation failure, NACK,
     /// DNS lookup failure, cyclic aggregate reference, ...) is still present
@@ -189,6 +193,7 @@ pub(crate) enum LeafEndpointSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource::DomainMatcher;
 
     fn route_config() -> Arc<RouteConfigResource> {
         Arc::new(RouteConfigResource {
@@ -196,12 +201,12 @@ mod tests {
             virtual_hosts: vec![
                 VirtualHost {
                     name: "first".into(),
-                    domains: vec!["first.example.com".into()],
+                    domains: vec![DomainMatcher::Exact("first.example.com".into())],
                     routes: Vec::new(),
                 },
                 VirtualHost {
                     name: "second".into(),
-                    domains: vec!["second.example.com".into()],
+                    domains: vec![DomainMatcher::Exact("second.example.com".into())],
                     routes: Vec::new(),
                 },
             ],

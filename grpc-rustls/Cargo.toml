@@ -1,0 +1,47 @@
+[package]
+name = "grpc-rustls"
+version = "0.10.0"
+authors = ["gRPC authors"]
+license = "MIT"
+homepage = "https://grpc.io"
+repository = "https://github.com/grpc/grpc-rust"
+description = """
+rustls-based TLS credentials for gRPC-Rust.
+"""
+readme = "README.md"
+keywords = ["rpc", "grpc", "tls", "rustls"]
+categories = ["web-programming", "network-programming", "asynchronous"]
+rust-version = { workspace = true }
+edition = "2024"
+publish = false
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "grpc::*",
+    "tokio::sync::watch::*",
+]
+
+[dependencies]
+grpc = { workspace = true, features = ["__unstable"] }
+rustls = { workspace = true, features = ["tls12", "logging", "std"] }
+rustls-pemfile = { workspace = true, features = ["std"] }
+rustls-pki-types = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+rustls-webpki = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+tokio-rustls = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true, default-features = true }
+grpc = { workspace = true, features = ["__unstable"] }
+grpc-tokio = { workspace = true, default-features = true }
+prost = { workspace = true, default-features = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+tempfile = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["codegen", "server", "router", "tls-aws-lc"] }
+tonic-prost = { workspace = true }
+
+[lints]
+workspace = true

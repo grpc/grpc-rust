@@ -26,14 +26,26 @@
 //!
 //! This module provides the core types and traits for building gRPC servers.
 //! While most applications will use generated code (e.g. using
-//! [`protoc-gen-rust-grpc`](https://crates.io/protoc-gen-rust-grpc)) to
+//! [`protoc-gen-grpc-rust`](https://crates.io/protoc-gen-grpc-rust)) to
 //! interact with gRPC services, this module provides the underlying primitives.
 //!
 //! # Key Concepts
 //!
 //! - **[`Server`]:** The main entry point for server-side gRPC operations.
-//! - **[`Listener`]:** A trait for accepting incoming RPCs.
+//! - **[`Listener`]:** A gRPC transport listener that accepts incoming
+//!   connections for a [`Server`] to serve, e.g. [`Http2Listener`].
 //! - **[`Handle`]:** A trait implemented by services to handle incoming RPCs.
+//!
+//! # Listeners and Runtimes
+//!
+//! A [`Listener`] accepts gRPC transports (e.g. HTTP/2 connections). Some
+//! listeners, like [`Http2Listener`], wrap a socket that the application has
+//! already bound and configured (e.g. a [`std::net::TcpListener`]); others
+//! need no socket at all.
+//!
+//! Each listener is created with a [`GrpcRuntime`], which it uses to accept
+//! and drive its connections. A [`Server`] has no runtime of its own, so a
+//! single server may serve listeners that use different runtimes.
 //!
 //! # Additional Types
 //!
@@ -43,29 +55,42 @@
 //!   initiate a request.
 //! - **[`ResponseHeaders`] / [`Trailers`]:** Represent gRPC headers and
 //!   trailers sent to the client during the server's response.
+//! - **[`ArcHandler`]:** A type-erased [`Handle`], used by
+//!   [`Service`](service::Service) implementations to register their methods.
+//!   See the [`boxed`] module for this and other type-erased wrappers.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::watch;
 
-use crate::async_trait;
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
+use crate::core::StreamEnded;
+use crate::core::StreamError;
+use crate::metadata::AsciiMetadataValue;
 use crate::metadata::MetadataMap;
+use crate::private::SealedToken;
 use crate::rt::GrpcRuntime;
-use crate::send_future::SendFuture;
 
+pub mod boxed;
 pub mod builder;
 pub mod descriptor;
-pub(crate) mod interceptor;
+pub(crate) mod http2_config;
+pub mod interceptor;
 pub(crate) mod router;
 pub mod service;
+pub(crate) mod transport;
 
+use boxed::ArcHandler;
 use builder::ServerBuilder;
+pub use http2_config::Http2Config;
 use interceptor::Identity;
+pub use transport::hyper::Http2Listener;
+pub use transport::hyper::Http2ListenerBuilder;
 
 /// Settings to configure RPCs sent using the [`Handle`] trait.
 ///
@@ -97,22 +122,29 @@ impl CallOptions {
 /// times on the same connection MUST be safe and act as a no-op after the
 /// initial shutdown signal is sent.
 #[doc(hidden)]
-pub trait GracefulConnection: Future<Output = ()> + Send + 'static {
+pub trait GracefulConnection: Future<Output = Result<(), String>> + Send + 'static {
     /// Initiate graceful shutdown.
-    fn graceful_shutdown(self: Pin<&mut Self>, token: crate::private::Internal);
+    fn graceful_shutdown(self: Pin<&mut Self>, token: SealedToken);
 }
 
+/// A gRPC server.
+///
+/// Create one with [`Server::builder`], then call [`Server::serve`] with one
+/// or more [`Listener`]s.
 pub struct Server {
-    handler: Option<Arc<dyn DynHandle>>,
-    runtime: GrpcRuntime,
+    handler: Option<ArcHandler>,
 }
 
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::inmemory::InMemoryListener {}
+    impl Sealed for crate::server::transport::hyper::Http2Listener {}
 }
 
-/// A bound listening socket that yields incoming connections.
+/// A gRPC transport listener that yields incoming connections.
+///
+/// A listener carries the [`GrpcRuntime`] used to drive the connections it
+/// accepts.
 ///
 /// # Shutdown and drop semantics
 ///
@@ -124,16 +156,26 @@ mod sealed {
 ///
 /// **Sealed** — external crates cannot implement this trait.
 #[trait_variant::make(Send)]
-pub trait Listener: sealed::Sealed {
+pub trait Listener: sealed::Sealed + Send + Sync + 'static {
     /// The concrete transport type yielded by this listener.
+    #[doc(hidden)]
     type Transport: Transport + 'static;
 
     /// Accepts the next incoming connection.
+    ///
+    /// Returns an error once the listener can't produce any more connections,
+    /// because it was closed or because accepting failed. The server then stops
+    /// accepting and returns that error.
     #[doc(hidden)]
-    async fn accept(&self, token: crate::private::Internal) -> Option<Self::Transport>;
+    async fn accept(&self, token: SealedToken) -> Result<Self::Transport, String>;
+
+    /// Returns the runtime used to drive connections accepted by this
+    /// listener.
+    #[doc(hidden)]
+    fn runtime(&self, token: SealedToken) -> &GrpcRuntime;
 
     /// Returns the address this listener is bound to.
-    fn local_addr(&self) -> Box<dyn crate::rt::address::ListenerAddress>;
+    fn local_address(&self) -> &ArcAddress;
 }
 
 /// A connection accepted by a [`Listener`] that can serve RPCs.
@@ -144,12 +186,10 @@ pub trait Transport: Send + 'static {
 
     /// Bind the handler and start serving.
     /// Returns a [`GracefulConnection`] that drives the connection when polled.
-    fn serve(
-        self,
-        handler: Arc<dyn DynHandle>,
-        runtime: GrpcRuntime,
-        token: crate::private::Internal,
-    ) -> Self::Connection;
+    ///
+    /// The transport uses the runtime provided by the [`Listener`] that
+    /// created it.
+    fn serve(self, handler: ArcHandler, token: SealedToken) -> Self::Connection;
 }
 
 /// Coordinates graceful shutdown across all spawned connections.
@@ -166,22 +206,25 @@ impl GracefulCoordinator {
         Self { tx }
     }
 
-    fn watch<C: GracefulConnection>(&self, conn: C) -> impl Future<Output = ()> + Send + 'static {
+    fn watch<C: GracefulConnection>(
+        &self,
+        conn: C,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let mut rx = self.tx.subscribe();
         async move {
             let mut conn = std::pin::pin!(conn);
             loop {
                 tokio::select! {
-                    _ = &mut conn => { break; }
+                    res = &mut conn => { return res; }
                     res = rx.changed() => {
                         match res {
                             // Operator graceful signal: begin GOAWAY drain,
                             // keep polling the connection to completion.
-                            Ok(()) => conn.as_mut().graceful_shutdown(crate::private::Internal),
+                            Ok(()) => conn.as_mut().graceful_shutdown(SealedToken),
                             // Sender dropped == serve future dropped (force
                             // shutdown): stop now. Dropping `conn` closes the
                             // socket and cancels in-flight work.
-                            Err(_) => break,
+                            Err(_) => return Ok(()),
                         }
                     }
                 }
@@ -197,75 +240,92 @@ impl GracefulCoordinator {
 
 impl Server {
     /// Creates a new [`ServerBuilder`] with a no-op interceptor.
+    ///
+    /// A server has no runtime of its own: each [`Listener`] passed to
+    /// [`Server::serve`] provides the runtime used to drive its connections.
     pub fn builder() -> ServerBuilder<Identity> {
         ServerBuilder::new()
     }
 
-    /// Creates a new server with the given handler and runtime.
-    pub(crate) fn new(handler: impl Handle + 'static, runtime: GrpcRuntime) -> Self {
+    /// Creates a new server with the given handler.
+    pub(crate) fn new(handler: impl Handle + 'static) -> Self {
         Self {
-            handler: Some(Arc::new(handler)),
-            runtime,
+            handler: Some(ArcHandler::new(handler)),
         }
     }
 
-    /// Returns the runtime used by this server.
-    pub fn runtime(&self) -> &GrpcRuntime {
-        &self.runtime
-    }
-
-    /// Serves on the given listener until it stops producing connections.
+    /// Serves on the given listener until accepting fails.
     ///
-    /// After the accept loop ends, the listener is dropped and the server waits
-    /// for all in-flight connections to drain before returning. Connections are
-    /// not notified to shut down gracefully; they run until completion or client
-    /// disconnect.
-    // TODO: Consider returning a `ServeOutcome` enum (e.g.
-    // ShutdownSignal / ListenerClosed) so callers can distinguish
-    // why the server stopped.
-    pub async fn serve(&self, listener: impl Listener) {
+    /// Connections are driven by the listener's runtime. A server may serve
+    /// multiple listeners concurrently by calling this method once per
+    /// listener.
+    ///
+    /// After the accept loop ends, the server drains as described in
+    /// [`Server::serve_with_shutdown`] before returning. To also stop serving
+    /// gracefully on demand, use [`Server::serve_with_shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// This only returns once the listener fails to accept: the server drains as
+    /// above and then returns the listener's error. Draining has no time limit.
+    // TODO: Revisit the serve and accept error API, especially the error type, before GA.
+    pub async fn serve(&self, listener: impl Listener) -> Result<(), String> {
         self.serve_with_shutdown(listener, std::future::pending())
-            .await;
+            .await
     }
 
-    /// Serves on the given listener until `signal` resolves, then drains
-    /// all in-flight connections before returning.
+    /// Serves on the given listener until `signal` resolves or the listener
+    /// fails, then drains all in-flight connections before returning.
     ///
     /// When `signal` completes:
     /// 1. The server stops accepting new connections and drops the listener,
     ///    immediately closing the listening socket.
-    /// 2. All open HTTP/2 connections receive a GOAWAY frame.
+    /// 2. Every open connection is drained (e.g. for HTTP/2, by sending a
+    ///    GOAWAY frame).
     /// 3. In-flight RPCs continue to completion.
-    /// 4. This method returns once all connections are closed.
-    // TODO(sauravz): The shutdown signal is currently per-listener like tonic
-    // Other implementations have signal on the server level.
-    // We need to evaluate what's the correct behavior here.
-    // Per Listener is more flexible and easy to implement, but
-    // doesn't allign with other implementations.
-    pub(crate) async fn serve_with_shutdown(
+    /// 4. This method returns `Ok(())` once all connections are closed.
+    ///
+    /// If the listener fails to accept, the server drains the same way and then
+    /// returns the listener's error.
+    ///
+    /// Draining has no time limit. To bound it, drop the returned future, for
+    /// example by racing it against a timer; dropping it closes all remaining
+    /// connections.
+    ///
+    /// To stop multiple listeners with one signal, give each call its own clone
+    /// of a shared signal, e.g. `token.clone().cancelled_owned()` from a
+    /// `tokio_util::sync::CancellationToken`.
+    pub async fn serve_with_shutdown(
         &self,
         listener: impl Listener,
         signal: impl Future<Output = ()>,
-    ) {
+    ) -> Result<(), String> {
         let graceful = GracefulCoordinator::new();
+        let mut exit_err: Option<String> = None;
 
         tokio::pin!(signal);
 
         loop {
             tokio::select! {
-                conn = listener.accept(crate::private::Internal) => {
-                    let Some(connection) = conn else { break };
+                conn = listener.accept(SealedToken) => {
+                    let connection = match conn {
+                        Ok(c) => c,
+                        Err(err) => {
+                            exit_err = Some(err);
+                            break;
+                        }
+                    };
                     let handler = match self.handler.as_ref() {
                         Some(h) => h.clone(),
                         None => continue,
                     };
-                    let serving = connection.serve(
-                        handler,
-                        self.runtime.clone(),
-                        crate::private::Internal,
-                    );
+                    let serving = connection.serve(handler, SealedToken);
                     let fut = graceful.watch(serving);
-                    self.runtime.spawn(Box::pin(fut));
+                    listener.runtime(SealedToken).spawn(Box::pin(async move {
+                        if let Err(_err) = fut.await {
+                            // TODO: Perform logging or some sort of connection error signal for connection errors.
+                        }
+                    }));
                 }
                 _ = &mut signal => {
                     break;
@@ -276,14 +336,10 @@ impl Server {
         drop(listener);
 
         graceful.shutdown().await;
-    }
-}
 
-impl Default for Server {
-    fn default() -> Self {
-        Self {
-            handler: None,
-            runtime: crate::rt::default_runtime(),
+        match exit_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 }
@@ -304,33 +360,6 @@ pub trait Handle: Send + Sync {
     ) -> Trailers;
 }
 
-#[doc(hidden)]
-#[async_trait]
-pub trait DynHandle: Send + Sync {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers;
-}
-
-#[async_trait]
-impl<T: Handle> DynHandle for T {
-    async fn dyn_handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        mut tx: &mut dyn DynSendStream,
-        rx: BoxedRecvStream,
-    ) -> Trailers {
-        self.handle(headers, options, &mut tx, rx).make_send().await
-    }
-}
-
-pub(crate) type BoxedRecvStream = Box<dyn DynRecvStream>;
-
 /// An item in a response stream from the server's view.
 ///
 /// These items are sent to the client via a [`SendStream`], using references to
@@ -342,28 +371,13 @@ pub enum ResponseStreamItem<'a> {
     Message(&'a dyn SendMessage),
 }
 
-/// Bridges [`DynHandle`] (object-safe) back to [`Handle`] (generic),
-/// enabling interceptor composition on top of a dynamic handler.
-pub(crate) struct DynHandleWrapper(pub Arc<dyn DynHandle>);
-
-impl Handle for DynHandleWrapper {
-    async fn handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut impl SendStream,
-        rx: impl RecvStream + 'static,
-    ) -> Trailers {
-        self.0.dyn_handle(headers, options, tx, Box::new(rx)).await
-    }
-}
 /// Represents the sending side of a server stream.  See `ResponseStream`
 /// documentation for information about the different types of items and the
 /// order in which they must be sent.
 #[trait_variant::make(Send)]
 pub trait SendStream {
     /// Sends the next item on the stream. Returns `Ok(())` on success, or
-    /// `Err(())` on failure. `Err(())` is a terminal state.
+    /// [`StreamEnded`] on failure. [`StreamEnded`] is a terminal state.
     /// Calling this method after an error should be avoided and is unspecified.
     ///
     /// # Cancel safety
@@ -371,40 +385,11 @@ pub trait SendStream {
     /// This method is not intended to be cancellation safe.  If the returned
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the SendStream are undefined and data may be lost.
-    async fn send(&mut self, item: ResponseStreamItem<'_>, options: SendOptions) -> Result<(), ()>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynSendStream: Send {
-    async fn dyn_send<'a>(
+    async fn send(
         &mut self,
-        item: ResponseStreamItem<'a>,
+        item: ResponseStreamItem<'_>,
         options: SendOptions,
-    ) -> Result<(), ()>;
-}
-
-#[async_trait]
-impl<T: SendStream> DynSendStream for T {
-    async fn dyn_send<'a>(
-        &mut self,
-        item: ResponseStreamItem<'a>,
-        options: SendOptions,
-    ) -> Result<(), ()> {
-        self.send(item, options).await
-    }
-}
-
-impl SendStream for &mut (dyn DynSendStream + '_) {
-    async fn send(&mut self, item: ResponseStreamItem<'_>, options: SendOptions) -> Result<(), ()> {
-        (**self).dyn_send(item, options).await
-    }
-}
-
-impl SendStream for Box<dyn DynSendStream + '_> {
-    async fn send(&mut self, item: ResponseStreamItem<'_>, options: SendOptions) -> Result<(), ()> {
-        (**self).dyn_send(item, options).await
-    }
+    ) -> Result<(), StreamEnded>;
 }
 
 /// Contains settings to configure a send operation on a SendStream.
@@ -422,9 +407,9 @@ pub struct SendOptions {
 #[trait_variant::make(Send)]
 pub trait RecvStream {
     /// Returns the next message on the stream. Returns `Some(Ok(()))` on
-    /// success, `None` on normal stream end, or `Some(Err(()))` if the stream
-    /// encountered an error before the client's final request message. Both
-    /// `None` and `Some(Err(()))` are terminal states.
+    /// success, `None` on normal stream end, or `Some(Err(`[`StreamError`]`))`
+    /// if the stream encountered an error before the client's final request
+    /// message. Both `None` and `Some(Err(StreamError))` are terminal states.
     /// Calling this method again after reaching a terminal state is unspecified
     /// and should be avoided.
     ///
@@ -436,26 +421,7 @@ pub trait RecvStream {
     /// This method is not intended to be cancellation safe.  If the returned
     /// future is not polled to completion, the behavior of any subsequent calls
     /// to the RecvStream are undefined and data may be lost.
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), ()>>;
-}
-
-#[doc(hidden)]
-#[async_trait]
-pub trait DynRecvStream: Send {
-    async fn dyn_next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), ()>>;
-}
-
-#[async_trait]
-impl<T: RecvStream> DynRecvStream for T {
-    async fn dyn_next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
-        self.next(msg).await
-    }
-}
-
-impl RecvStream for Box<dyn DynRecvStream + '_> {
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
-        (**self).dyn_next(msg).await
-    }
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>>;
 }
 
 /// Contains all information transmitted in the response headers of an RPC.
@@ -492,6 +458,8 @@ impl ResponseHeaders {
 }
 
 /// Contains all information transmitted in the request headers of an RPC.
+// TODO: Revisit symmetry with `client::CallOptions` (whether timeout/deadline
+// and compression encodings should live on `server::RequestHeaders` or `server::CallOptions`).
 #[derive(Debug, Clone)]
 pub struct RequestHeaders {
     /// The full (e.g. "/Service/Method") method name specified for the call.
@@ -500,6 +468,13 @@ pub struct RequestHeaders {
     metadata: MetadataMap,
     /// Information about the client.
     connection_info: ConnectionInfo,
+    /// The deadline for the call, derived from the client's `grpc-timeout`
+    /// when the call started.
+    deadline: Option<Instant>,
+    /// The message compression encoding (`grpc-encoding`) specified by the client.
+    encoding: Option<AsciiMetadataValue>,
+    /// The accepted response compression encodings (`grpc-accept-encoding`) specified by the client.
+    accept_encoding: Option<AsciiMetadataValue>,
 }
 
 impl RequestHeaders {
@@ -509,6 +484,9 @@ impl RequestHeaders {
             method_name: method_name.into(),
             connection_info,
             metadata: MetadataMap::default(),
+            deadline: None,
+            encoding: None,
+            accept_encoding: None,
         }
     }
 
@@ -550,10 +528,37 @@ impl RequestHeaders {
         &self.connection_info
     }
 
-    /// Returns the owned fields in the RequestHeaders.
-    // TODO: make public once fields are fixed.
-    pub(crate) fn into_parts(self) -> (String, MetadataMap) {
-        (self.method_name, self.metadata)
+    /// Sets the deadline for the call on these headers.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Returns the deadline for the call, if the client sent a `grpc-timeout`.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Sets the `grpc-encoding` value on these headers.
+    pub fn with_encoding(mut self, encoding: AsciiMetadataValue) -> Self {
+        self.encoding = Some(encoding);
+        self
+    }
+
+    /// Returns the `grpc-encoding` header value sent by the client, if present.
+    pub fn encoding(&self) -> Option<&str> {
+        self.encoding.as_ref().map(|v| v.to_str())
+    }
+
+    /// Sets the `grpc-accept-encoding` value on these headers.
+    pub fn with_accept_encoding(mut self, accept_encoding: AsciiMetadataValue) -> Self {
+        self.accept_encoding = Some(accept_encoding);
+        self
+    }
+
+    /// Returns the `grpc-accept-encoding` header value sent by the client, if present.
+    pub fn accept_encoding(&self) -> Option<&str> {
+        self.accept_encoding.as_ref().map(|v| v.to_str())
     }
 }
 
@@ -618,64 +623,76 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::task::Context;
     use std::task::Poll;
+    use std::time::Duration;
 
-    use tokio::sync::Notify;
+    use tokio::sync::oneshot;
 
     use super::*;
+    use crate::core::Address;
+    use crate::core::TcpAddress;
     use crate::core::test_connection_info;
-    /// A mock connection whose completion is controlled by a [`Notify`],
-    /// and which records whether [`graceful_shutdown`] was called.
+    use crate::credentials::LocalServerCredentials;
+    use crate::credentials::ServerCredentials;
+    use crate::rt::test_runtime;
+    /// A mock connection with one RPC in flight. It finishes only when the test
+    /// sends on its finish sender, even after [`graceful_shutdown`], which it
+    /// reports on its shutdown receiver.
     struct MockConnection {
-        shutdown_called: Arc<AtomicBool>,
-        finish: Arc<Notify>,
+        shutdown_called: Option<oneshot::Sender<()>>,
+        finish: oneshot::Receiver<()>,
     }
 
     impl MockConnection {
-        fn new() -> (Self, Arc<AtomicBool>, Arc<Notify>) {
-            let shutdown_called = Arc::new(AtomicBool::new(false));
-            let finish = Arc::new(Notify::new());
+        /// Returns the connection, a receiver that resolves when
+        /// `graceful_shutdown` is called, and a sender that finishes the
+        /// connection.
+        fn new() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let (finish_tx, finish_rx) = oneshot::channel();
             (
                 Self {
-                    shutdown_called: shutdown_called.clone(),
-                    finish: finish.clone(),
+                    shutdown_called: Some(shutdown_tx),
+                    finish: finish_rx,
                 },
-                shutdown_called,
-                finish,
+                shutdown_rx,
+                finish_tx,
             )
         }
     }
 
     impl Future for MockConnection {
-        type Output = ();
+        type Output = Result<(), String>;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            let notified = self.finish.notified();
-            tokio::pin!(notified);
-            notified.poll(cx)
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), String>> {
+            Pin::new(&mut self.finish).poll(cx).map(|_| Ok(()))
         }
     }
 
     impl GracefulConnection for MockConnection {
-        fn graceful_shutdown(self: Pin<&mut Self>, _token: crate::private::Internal) {
-            self.shutdown_called.store(true, Ordering::SeqCst);
-            self.finish.notify_one();
+        fn graceful_shutdown(mut self: Pin<&mut Self>, _token: SealedToken) {
+            if let Some(shutdown_called) = self.shutdown_called.take() {
+                let _ = shutdown_called.send(());
+            }
         }
     }
 
     #[tokio::test]
     async fn shutdown_signals_watched_connection() {
         let coordinator = GracefulCoordinator::new();
-        let (conn, shutdown_called, _finish) = MockConnection::new();
+        let (conn, shutdown_called, finish) = MockConnection::new();
 
         let watched = coordinator.watch(conn);
         let handle = tokio::spawn(watched);
 
         tokio::task::yield_now().await;
 
-        coordinator.shutdown().await;
+        let shutdown = tokio::spawn(coordinator.shutdown());
+        shutdown_called.await.unwrap();
+        assert!(!shutdown.is_finished());
+        finish.send(()).unwrap();
 
-        handle.await.unwrap();
-        assert!(shutdown_called.load(Ordering::SeqCst));
+        handle.await.unwrap().unwrap();
+        shutdown.await.unwrap();
     }
 
     #[tokio::test]
@@ -685,13 +702,14 @@ mod tests {
 
         let watched = coordinator.watch(conn);
         let handle = tokio::spawn(watched);
+        tokio::task::yield_now().await;
 
         // Connection finishes on its own (e.g. client disconnected).
-        finish.notify_one();
-        handle.await.unwrap();
+        finish.send(()).unwrap();
+        handle.await.unwrap().unwrap();
 
         // graceful_shutdown was never called.
-        assert!(!shutdown_called.load(Ordering::SeqCst));
+        assert!(shutdown_called.await.is_err());
 
         // Shutdown still returns promptly (no connections to drain).
         coordinator.shutdown().await;
@@ -701,26 +719,29 @@ mod tests {
     async fn two_connections_both_drained() {
         let coordinator = GracefulCoordinator::new();
 
-        let (conn_a, shutdown_a, _finish_a) = MockConnection::new();
-        let (conn_b, shutdown_b, _finish_b) = MockConnection::new();
+        let (conn_a, shutdown_a, finish_a) = MockConnection::new();
+        let (conn_b, shutdown_b, finish_b) = MockConnection::new();
 
         let handle_a = tokio::spawn(coordinator.watch(conn_a));
         let handle_b = tokio::spawn(coordinator.watch(conn_b));
 
         tokio::task::yield_now().await;
-        coordinator.shutdown().await;
+        let shutdown = tokio::spawn(coordinator.shutdown());
+        shutdown_a.await.unwrap();
+        shutdown_b.await.unwrap();
+        finish_a.send(()).unwrap();
+        finish_b.send(()).unwrap();
 
-        handle_a.await.unwrap();
-        handle_b.await.unwrap();
-        assert!(shutdown_a.load(Ordering::SeqCst));
-        assert!(shutdown_b.load(Ordering::SeqCst));
+        handle_a.await.unwrap().unwrap();
+        handle_b.await.unwrap().unwrap();
+        shutdown.await.unwrap();
     }
 
     // -- Server + InMemoryListener integration tests --
 
     #[tokio::test]
     async fn server_stops_on_shutdown_signal() {
-        let listener = crate::inmemory::InMemoryListener::new();
+        let listener = crate::inmemory::InMemoryListener::new(test_runtime());
         let server = Server::builder().build();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -731,36 +752,18 @@ mod tests {
                 .serve_with_shutdown(listener_clone, async {
                     let _ = shutdown_rx.await;
                 })
-                .await;
+                .await
+                .unwrap();
         });
 
         // Fire shutdown immediately.
         let _ = shutdown_tx.send(());
 
         // Server should exit promptly.
-        tokio::time::timeout(std::time::Duration::from_secs(2), server_handle)
+        test_runtime()
+            .timeout(std::time::Duration::from_secs(2), server_handle)
             .await
             .expect("server did not shut down within 2s")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn server_stops_when_listener_closes() {
-        let listener = crate::inmemory::InMemoryListener::new();
-        let server = Server::builder().build();
-
-        let listener_for_serve = listener.clone();
-        let server_handle = tokio::spawn(async move {
-            // serve() runs until the listener stops producing connections.
-            server.serve(listener_for_serve).await;
-        });
-
-        // Closing the listener makes accept() return None.
-        listener.close().await;
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), server_handle)
-            .await
-            .expect("server did not exit after listener close")
             .unwrap();
     }
 
@@ -777,20 +780,21 @@ mod tests {
         // Drop the coordinator/Sender explicitly (simulating serve future being dropped).
         drop(coordinator);
 
-        // The watched task should exit promptly because `rx.changed()` returns `Err` -> `break`.
-        // If the old busy-loop bug existed, this `await` would time out / hang forever.
-        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        // The watched task should exit promptly because `rx.changed()` returns `Err`, so the watcher returns `Ok(())`.
+        test_runtime()
+            .timeout(Duration::from_secs(1), handle)
             .await
             .expect("watched connection did not exit when coordinator was dropped")
+            .unwrap()
             .unwrap();
 
         // `graceful_shutdown` should NOT have been called on the force-close path.
-        assert!(!shutdown_called.load(Ordering::SeqCst));
+        assert!(shutdown_called.await.is_err());
     }
 
     #[tokio::test]
     async fn dropping_serve_future_force_closes_connection() {
-        let listener = crate::inmemory::InMemoryListener::new();
+        let listener = crate::inmemory::InMemoryListener::new(test_runtime());
         let server = Server::builder().build();
 
         // A never-resolving signal future (we won't signal gracefully, we will drop the serve future directly).
@@ -806,7 +810,9 @@ mod tests {
             });
             let _ = serve_started_tx.send(());
             // Wrap in a short timeout so the future drops mid-flight while connections are active.
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), serve_fut).await;
+            let _ = test_runtime()
+                .timeout(std::time::Duration::from_millis(50), serve_fut)
+                .await;
         });
 
         serve_started_rx.await.unwrap();
@@ -818,7 +824,7 @@ mod tests {
     #[tokio::test]
     async fn infinite_connection_graceful_shutdown_then_drop() {
         let coordinator = GracefulCoordinator::new();
-        // MockConnection never notifies finish on its own or when graceful_shutdown is called.
+        // `_finish` is never sent, so the connection never finishes.
         let (conn, shutdown_called, _finish) = MockConnection::new();
 
         let watched = coordinator.watch(conn);
@@ -827,34 +833,39 @@ mod tests {
         tokio::task::yield_now().await;
 
         // 1. Initiate graceful shutdown. `tx.send(())` wakes `rx.changed()`, triggering `graceful_shutdown()`.
-        // But because `conn` never completes (`_finish` never notified), `coordinator.shutdown()` would hang if awaited.
+        // But because `conn` never completes, `coordinator.shutdown()` would hang if awaited.
         let _ = coordinator.tx.send(());
-        tokio::task::yield_now().await;
-        assert!(shutdown_called.load(Ordering::SeqCst));
+        shutdown_called.await.unwrap();
+        assert!(!handle.is_finished());
 
         // 2. Escalate to forceful shutdown by dropping the coordinator (simulating dropping the serve future).
         drop(coordinator);
 
-        // The watched task MUST self-terminate (`rx.changed()` returns `Err` -> `break`) despite being mid-drain.
-        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        // The watched task MUST self-terminate (`rx.changed()` returns `Err`, so the watcher returns `Ok(())`) despite being mid-drain.
+        test_runtime()
+            .timeout(Duration::from_secs(1), handle)
             .await
             .expect("infinite watched connection did not exit when coordinator was dropped after graceful shutdown")
+            .unwrap()
             .unwrap();
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, PartialEq, Eq, Hash)]
     struct MockListenerAddress;
 
-    impl crate::rt::address::ListenerAddress for MockListenerAddress {
-        fn network(&self) -> &str {
-            "mock"
+    impl std::fmt::Display for MockListenerAddress {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("mock")
         }
     }
+
+    impl Address for MockListenerAddress {}
 
     /// A mock listener that records when it is dropped via an atomic flag,
     /// and yields [`MockTransport`]s from a channel.
     struct MockListener {
         dropped: Arc<AtomicBool>,
+        runtime: GrpcRuntime,
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<MockTransport>>,
     }
 
@@ -869,6 +880,7 @@ mod tests {
             (
                 Self {
                     dropped: dropped.clone(),
+                    runtime: test_runtime(),
                     rx: tokio::sync::Mutex::new(rx),
                 },
                 dropped,
@@ -888,12 +900,23 @@ mod tests {
     impl Listener for MockListener {
         type Transport = MockTransport;
 
-        async fn accept(&self, _token: crate::private::Internal) -> Option<Self::Transport> {
-            self.rx.lock().await.recv().await
+        async fn accept(&self, _token: SealedToken) -> Result<Self::Transport, String> {
+            self.rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| "mock listener closed".to_string())
         }
 
-        fn local_addr(&self) -> Box<dyn crate::rt::address::ListenerAddress> {
-            Box::new(MockListenerAddress)
+        fn runtime(&self, _token: SealedToken) -> &GrpcRuntime {
+            &self.runtime
+        }
+
+        fn local_address(&self) -> &ArcAddress {
+            static ADDR: std::sync::LazyLock<ArcAddress> =
+                std::sync::LazyLock::new(|| ArcAddress::new(MockListenerAddress));
+            &ADDR
         }
     }
 
@@ -904,7 +927,7 @@ mod tests {
             &mut self,
             _item: ResponseStreamItem<'_>,
             _options: SendOptions,
-        ) -> Result<(), ()> {
+        ) -> Result<(), StreamEnded> {
             Ok(())
         }
     }
@@ -912,25 +935,25 @@ mod tests {
     struct NopRecvStream;
 
     impl RecvStream for NopRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }
 
     struct MockServingConnection {
-        inner: Pin<Box<dyn Future<Output = ()> + Send>>,
+        inner: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
     }
 
     impl Future for MockServingConnection {
-        type Output = ();
+        type Output = Result<(), String>;
 
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), String>> {
             self.inner.as_mut().poll(cx)
         }
     }
 
     impl GracefulConnection for MockServingConnection {
-        fn graceful_shutdown(self: Pin<&mut Self>, _token: crate::private::Internal) {
+        fn graceful_shutdown(self: Pin<&mut Self>, _token: SealedToken) {
             // No-op for mock connection
         }
     }
@@ -940,23 +963,19 @@ mod tests {
     impl Transport for MockTransport {
         type Connection = MockServingConnection;
 
-        fn serve(
-            self,
-            handler: Arc<dyn DynHandle>,
-            _runtime: GrpcRuntime,
-            _token: crate::private::Internal,
-        ) -> Self::Connection {
+        fn serve(self, handler: ArcHandler, _token: SealedToken) -> Self::Connection {
             let inner = Box::pin(async move {
                 let mut tx = NopSendStream;
-                let rx = Box::new(NopRecvStream);
+                let rx = NopRecvStream;
                 let _ = handler
-                    .dyn_handle(
+                    .handle(
                         RequestHeaders::new("/test.Draining/Method", test_connection_info()),
                         CallOptions::new(),
                         &mut tx,
                         rx,
                     )
                     .await;
+                Ok(())
             });
             MockServingConnection { inner }
         }
@@ -974,7 +993,8 @@ mod tests {
                 .serve_with_shutdown(listener, async {
                     let _ = shutdown_rx.await;
                 })
-                .await;
+                .await
+                .unwrap();
         });
 
         tokio::task::yield_now().await;
@@ -984,7 +1004,8 @@ mod tests {
         let _ = shutdown_tx.send(());
 
         // Server should exit promptly and drop the listener.
-        tokio::time::timeout(std::time::Duration::from_secs(2), server_handle)
+        test_runtime()
+            .timeout(std::time::Duration::from_secs(2), server_handle)
             .await
             .expect("server did not shut down within 2s")
             .unwrap();
@@ -1045,10 +1066,10 @@ mod tests {
                 )
             }
 
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![(
                     "/test.Draining/Method".to_string(),
-                    Arc::new(DrainingHandler {
+                    ArcHandler::new(DrainingHandler {
                         started: self.started,
                         unblock: self.unblock,
                     }),
@@ -1070,7 +1091,8 @@ mod tests {
                 .serve_with_shutdown(listener, async {
                     let _ = shutdown_rx.await;
                 })
-                .await;
+                .await
+                .unwrap();
         });
 
         // Send a MockTransport to the listener so the server accepts a connection.
@@ -1082,7 +1104,9 @@ mod tests {
             if handler_started.load(Ordering::SeqCst) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            test_runtime()
+                .sleep(std::time::Duration::from_millis(10))
+                .await;
         }
         assert!(handler_started.load(Ordering::SeqCst));
 
@@ -1097,7 +1121,9 @@ mod tests {
             if dropped.load(Ordering::SeqCst) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            test_runtime()
+                .sleep(std::time::Duration::from_millis(10))
+                .await;
         }
 
         // 1. The listener must be dropped immediately, even though the RPC connection is still draining.
@@ -1121,9 +1147,61 @@ mod tests {
         // Unblock the handler so the RPC finishes and graceful shutdown completes.
         let _ = unblock_tx.send(());
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), server_handle)
+        test_runtime()
+            .timeout(std::time::Duration::from_secs(2), server_handle)
             .await
             .expect("server did not shut down after connection drained")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_serve_propagates_accept_error() {
+        struct FailingListener(GrpcRuntime);
+
+        impl sealed::Sealed for FailingListener {}
+
+        impl Listener for FailingListener {
+            type Transport = MockTransport;
+
+            async fn accept(&self, _token: SealedToken) -> Result<Self::Transport, String> {
+                Err("simulated listener accept error".to_string())
+            }
+
+            fn runtime(&self, _token: SealedToken) -> &GrpcRuntime {
+                &self.0
+            }
+
+            fn local_address(&self) -> &ArcAddress {
+                static ADDR: std::sync::LazyLock<ArcAddress> =
+                    std::sync::LazyLock::new(|| ArcAddress::new(MockListenerAddress));
+                &ADDR
+            }
+        }
+
+        let server = Server::builder().build();
+        let result = server.serve(FailingListener(test_runtime())).await;
+        assert_eq!(
+            result,
+            Err("simulated listener accept error".to_string()),
+            "server::serve must propagate accept error to the caller"
+        );
+    }
+
+    #[tokio::test]
+    async fn http2_listener_tcp_returns_local_tcp_address() {
+        let creds: Arc<dyn ServerCredentials> = Arc::new(LocalServerCredentials::new());
+        let config = Http2Config::new().with_max_recv_message_size(1024);
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let listener = Http2Listener::tcp(socket, creds, test_runtime())
+            .unwrap()
+            .with_config(config)
+            .build();
+
+        let local_addr = listener.local_address();
+        let tcp_addr = local_addr
+            .downcast_ref::<TcpAddress>()
+            .expect("expected TcpAddress");
+        assert!(tcp_addr.socket_addr().port() > 0);
     }
 }

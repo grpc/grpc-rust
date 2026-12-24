@@ -22,7 +22,7 @@
  *
  */
 
-#[allow(unused, clippy::all)]
+#[allow(unused, clippy::all, rustdoc::bare_urls)]
 mod generated {
     pub mod api {
         grpc::include_proto!("google/pubsub/v1", "pubsub");
@@ -35,25 +35,27 @@ use generated::api::ListTopicsRequest;
 use generated::api::publisher_client::PublisherClient;
 use grpc::client::Channel;
 use grpc::credentials::CompositeChannelCredentials;
-use grpc::credentials::rustls::client::ClientTlsConfig;
-use grpc::credentials::rustls::client::RustlsChannelCredentials;
-use grpc_google::GcpCallCredentials;
+use grpc_google_cloud_auth::GcpCallCredentials;
+use grpc_rustls::client::ClientTlsConfig;
+use grpc_rustls::client::RustlsChannelCredentials;
 use protobuf::proto;
 
 const ENDPOINT: &str = "dns:///pubsub.googleapis.com";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    _ = rustls::crypto::ring::default_provider().install_default();
     let project = std::env::args()
         .nth(1)
         .ok_or_else(|| "Expected a project name as the first argument.".to_string())?;
 
     let call_creds = GcpCallCredentials::new_application_default()?;
-    let tls = RustlsChannelCredentials::new(ClientTlsConfig::new())?;
+    let tls = RustlsChannelCredentials::new(ClientTlsConfig::new(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    )))?;
     let channel_creds = CompositeChannelCredentials::new(tls, Arc::new(call_creds));
 
-    let channel = Channel::builder(ENDPOINT, Arc::new(channel_creds)).build();
+    let channel =
+        Channel::builder(ENDPOINT, Arc::new(channel_creds), grpc_tokio::runtime()).build();
 
     let client = PublisherClient::new(channel);
 

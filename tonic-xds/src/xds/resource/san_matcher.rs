@@ -45,7 +45,7 @@ use xds_client::Error;
 use super::string_matcher::StringMatcher;
 
 /// Validated [`SubjectAltNameMatcher`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SanMatcher {
     Dns(StringMatcher),
     Uri(StringMatcher),

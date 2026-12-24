@@ -22,20 +22,15 @@
  *
  */
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use crate::StatusCodeError;
 use crate::StatusError;
-use crate::server::BoxedRecvStream;
 use crate::server::CallOptions;
-use crate::server::DynHandle;
-use crate::server::DynSendStream;
 use crate::server::Handle;
 use crate::server::RecvStream;
 use crate::server::RequestHeaders;
 use crate::server::SendStream;
 use crate::server::Trailers;
+use crate::server::boxed::ArcHandler;
 use crate::server::descriptor::MethodDescriptor;
 use crate::server::descriptor::ServiceDescriptor;
 use crate::server::interceptor::Identity;
@@ -43,10 +38,11 @@ use crate::server::interceptor::Intercept;
 use crate::server::interceptor::InterceptExt;
 use crate::server::interceptor::InterceptorChain;
 use crate::server::service::Service;
+use std::collections::HashMap;
 
 /// A builder for constructing an immutable [`Router`].
 pub(crate) struct RouterBuilder<I> {
-    handlers: HashMap<String, Arc<dyn DynHandle>>,
+    handlers: HashMap<String, ArcHandler>,
     descriptors: Vec<ServiceDescriptor>,
     interceptor: I,
 }
@@ -84,7 +80,7 @@ where
         H: Handle + Send + Sync + 'static,
     {
         self.handlers
-            .insert(descriptor.into_full_path(), Arc::new(handler));
+            .insert(descriptor.into_full_path(), ArcHandler::new(handler));
         self
     }
 
@@ -122,7 +118,7 @@ impl Default for RouterBuilder<Identity> {
 ///
 /// A `Router` is immutable once built; use [`RouterBuilder`] to construct one.
 pub struct Router<I> {
-    handlers: HashMap<String, Arc<dyn DynHandle>>,
+    handlers: HashMap<String, ArcHandler>,
     interceptor: I,
 }
 
@@ -146,36 +142,11 @@ where
             )));
         };
 
-        // Apply the global interceptor stack around the resolved handler.
-        let next = DynHandleRef(handler.as_ref());
+        // Apply the global interceptor stack around the resolved handler.  The
+        // only dynamic dispatch is the leaf call into the resolved handler; the
+        // interceptor stack itself remains monomorphized.
         self.interceptor
-            .intercept(headers, options, tx, rx, &next)
-            .await
-    }
-}
-
-/// Adapts a type-erased [`DynHandle`] back into a [`Handle`] so the global
-/// interceptor stack can invoke it as its `next` handler.
-///
-/// The only dynamic dispatch is the leaf `dyn_handle` call; the interceptor
-/// stack itself remains monomorphized.
-struct DynHandleRef<'a>(&'a dyn DynHandle);
-
-impl Handle for DynHandleRef<'_> {
-    async fn handle(
-        &self,
-        headers: RequestHeaders,
-        options: CallOptions,
-        tx: &mut impl SendStream,
-        rx: impl RecvStream + 'static,
-    ) -> Trailers {
-        // Bridge from `impl SendStream` → `&mut dyn DynSendStream` and
-        // `impl RecvStream` → `BoxedRecvStream`, matching the blanket
-        // `DynHandle for T: Handle` pattern.
-        let mut dyn_tx: &mut dyn DynSendStream = tx;
-        let boxed_rx: BoxedRecvStream = Box::new(rx);
-        self.0
-            .dyn_handle(headers, options, &mut dyn_tx, boxed_rx)
+            .intercept(headers, options, tx, rx, handler)
             .await
     }
 }
@@ -188,6 +159,8 @@ mod test {
 
     use super::*;
     use crate::core::RecvMessage;
+    use crate::core::StreamEnded;
+    use crate::core::StreamError;
     use crate::core::test_connection_info;
     use crate::server::CallOptions;
     use crate::server::RequestHeaders;
@@ -202,14 +175,14 @@ mod test {
             &mut self,
             _item: ResponseStreamItem<'_>,
             _options: SendOptions,
-        ) -> Result<(), ()> {
+        ) -> Result<(), StreamEnded> {
             Ok(())
         }
     }
 
     struct MockRecvStream;
     impl RecvStream for MockRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             None
         }
     }
@@ -346,15 +319,15 @@ mod test {
                 )
             }
 
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![
                     (
                         "/mock.MockService/MethodA".to_string(),
-                        Arc::new(self.handler_a),
+                        ArcHandler::new(self.handler_a),
                     ),
                     (
                         "/mock.MockService/MethodB".to_string(),
-                        Arc::new(self.handler_b),
+                        ArcHandler::new(self.handler_b),
                     ),
                 ]
             }
@@ -542,10 +515,10 @@ mod test {
                 )
             }
 
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
                 vec![(
                     "/test.InterceptedService/Method".to_string(),
-                    Arc::new(self.handler),
+                    ArcHandler::new(self.handler),
                 )]
             }
         }
@@ -672,8 +645,11 @@ mod test {
                 ServiceDescriptor::new("test.Svc", vec![MethodDescriptor::new("/test.Svc/Method")])
             }
 
-            fn register_methods(self) -> Vec<(String, Arc<dyn DynHandle>)> {
-                vec![("/test.Svc/Method".to_string(), Arc::new(self.handler))]
+            fn register_methods(self) -> Vec<(String, ArcHandler)> {
+                vec![(
+                    "/test.Svc/Method".to_string(),
+                    ArcHandler::new(self.handler),
+                )]
             }
         }
 

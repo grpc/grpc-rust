@@ -32,9 +32,9 @@ use std::future::Future;
 #[cfg(feature = "transport-tonic")]
 pub mod tonic;
 
-mod sealed {
-    pub trait Sealed {}
-}
+/// The gRPC method of the ADS stream.
+pub const ADS_METHOD: &str =
+    "/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources";
 
 /// Factory for creating xDS transport streams.
 ///
@@ -44,44 +44,51 @@ mod sealed {
 /// - Mock transport for testing
 /// - Other custom transports
 pub trait Transport: Send + Sync + 'static {
-    /// The stream type produced by this transport.
-    type Stream: TransportStream;
+    /// The sending half produced by this transport.
+    type Sender: TransportSender;
+    /// The receiving half produced by this transport.
+    type Receiver: TransportReceiver;
 
-    /// Creates a new bidirectional ADS stream to the xDS server.
-    ///
-    /// # Arguments
-    ///
-    /// * `initial_requests` - Requests to send immediately when establishing the stream.
-    ///   This is critical for xDS servers that don't send response headers until
-    ///   they receive the first request (prevents deadlock).
+    /// Creates a new bidirectional stream for the gRPC `method` (e.g. ADS or
+    /// LRS), returning separate sending and receiving halves.
     ///
     /// This may be called multiple times for reconnection.
     fn new_stream(
         &self,
-        initial_requests: Vec<Bytes>,
-    ) -> impl Future<Output = Result<Self::Stream>> + Send;
+        method: &'static str,
+    ) -> impl Future<Output = Result<(Self::Sender, Self::Receiver)>> + Send;
 }
 
-/// A bidirectional byte stream for xDS ADS communication.
-///
-/// Raw byte transport where the bytes are serialized DiscoveryRequest/DiscoveryResponse
-/// (de)serialization is handled at the xDS client worker layer.
-// Sealed for now to limit API surface.
-pub trait TransportStream: sealed::Sealed + Send + 'static {
-    /// Send serialized DiscoveryRequest bytes to the server.
+/// Sending half of a bidirectional xDS stream.
+pub trait TransportSender: Send + 'static {
+    /// Submit a serialized request message to the transport.
+    ///
+    /// Completion does not guarantee network delivery.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not intended to be cancellation safe.  If the returned
+    /// future is not polled to completion, the behavior of any subsequent calls
+    /// to the TransportSender are undefined and data may be lost.
     fn send(&mut self, request: Bytes) -> impl Future<Output = Result<()>> + Send;
+}
 
-    /// Receive serialized DiscoveryResponse bytes from the server.
+/// Receiving half of a bidirectional xDS stream.
+pub trait TransportReceiver: Send + 'static {
+    /// Receive a serialized response message from the server.
     ///
     /// Returns:
     /// - `Ok(Some(bytes))` - Received a response.
     /// - `Ok(None)` - Stream closed normally.
     /// - `Err(_)` - Stream error (connection dropped, etc.)
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not intended to be cancellation safe.  If the returned
+    /// future is not polled to completion, the behavior of any subsequent calls
+    /// to the TransportReceiver are undefined and data may be lost.
     fn recv(&mut self) -> impl Future<Output = Result<Option<Bytes>>> + Send;
 }
-
-#[cfg(feature = "transport-tonic")]
-impl sealed::Sealed for tonic::TonicAdsStream {}
 
 /// Factory for creating transports to xDS servers.
 ///
@@ -125,19 +132,20 @@ pub trait TransportBuilder: Send + Sync + 'static {
 
 /// In-crate mock transport for worker tests.
 ///
-/// Lives here because [`TransportStream`] is sealed: test code outside this
-/// module cannot implement it.
+/// Lives here because the traits used to be sealed.
 #[cfg(test)]
 pub(crate) mod mock {
-    use super::{Transport, TransportBuilder, TransportStream, sealed};
+    use super::{Transport, TransportBuilder, TransportReceiver, TransportSender};
     use crate::client::config::ServerConfig;
     use crate::error::{Error, Result};
     use bytes::Bytes;
     use tokio::sync::mpsc;
 
-    /// Test-side handle to one mock ADS stream.
+    /// Test-side handle to one mock stream.
     pub(crate) struct MockServer {
-        /// Requests the worker sent (initial requests, ACKs, subscription changes).
+        /// The gRPC method the stream was opened for.
+        pub(crate) method: &'static str,
+        /// Requests the worker sent.
         pub(crate) requests: mpsc::UnboundedReceiver<Bytes>,
         /// Responses to push to the worker.
         pub(crate) responses: mpsc::UnboundedSender<Result<Option<Bytes>>>,
@@ -174,39 +182,41 @@ pub(crate) mod mock {
     }
 
     impl Transport for MockTransport {
-        type Stream = MockStream;
+        type Sender = MockSender;
+        type Receiver = MockReceiver;
 
-        async fn new_stream(&self, initial_requests: Vec<Bytes>) -> Result<Self::Stream> {
+        async fn new_stream(&self, method: &'static str) -> Result<(Self::Sender, Self::Receiver)> {
             let (req_tx, req_rx) = mpsc::unbounded_channel();
             let (resp_tx, resp_rx) = mpsc::unbounded_channel();
-            for request in initial_requests {
-                let _ = req_tx.send(request);
-            }
             let _ = self.servers.send(MockServer {
+                method,
                 requests: req_rx,
                 responses: resp_tx,
             });
-            Ok(MockStream {
-                requests: req_tx,
-                responses: resp_rx,
-            })
+            Ok((
+                MockSender { requests: req_tx },
+                MockReceiver { responses: resp_rx },
+            ))
         }
     }
 
-    pub(crate) struct MockStream {
+    pub(crate) struct MockSender {
         requests: mpsc::UnboundedSender<Bytes>,
-        responses: mpsc::UnboundedReceiver<Result<Option<Bytes>>>,
     }
 
-    impl sealed::Sealed for MockStream {}
-
-    impl TransportStream for MockStream {
+    impl TransportSender for MockSender {
         async fn send(&mut self, request: Bytes) -> Result<()> {
             self.requests
                 .send(request)
                 .map_err(|_| Error::Connection("mock stream closed".into()))
         }
+    }
 
+    pub(crate) struct MockReceiver {
+        responses: mpsc::UnboundedReceiver<Result<Option<Bytes>>>,
+    }
+
+    impl TransportReceiver for MockReceiver {
         async fn recv(&mut self) -> Result<Option<Bytes>> {
             match self.responses.recv().await {
                 Some(result) => result,

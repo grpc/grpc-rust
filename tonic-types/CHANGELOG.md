@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.10](https://github.com/grpc/grpc-rust/compare/tonic-types-v0.14.9...tonic-types-v0.14.10) - 2026-12-09
+
+### Other
+
+- declare all dependencies in [workspace.dependencies]
+- updates for Rust 1.100 warnings ([#3063](https://github.com/grpc/grpc-rust/pull/3063))
+
+## [0.14.7](https://github.com/grpc/grpc-rust/compare/tonic-types-v0.14.6...tonic-types-v0.14.7) - 2026-10-26
+
+### Fixed
+
+- *(types)* Serialize `BadRequest::FieldViolation` `reason` and `localized_message` ([#2461](https://github.com/grpc/grpc-rust/pull/2461))
+- fix/silence all clippy warnings ([#2807](https://github.com/grpc/grpc-rust/pull/2807))
+
+### Other
+
+- fix changelog duplicate and update repository URLs ([#2943](https://github.com/grpc/grpc-rust/pull/2943))
+- License update ([#2749](https://github.com/grpc/grpc-rust/pull/2749))
+
 ## [0.14.6](https://github.com/hyperium/tonic/compare/tonic-types-v0.14.5...tonic-types-v0.14.6) - 2026-05-06
 
 ### Other

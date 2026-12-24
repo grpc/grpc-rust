@@ -22,16 +22,10 @@
  *
  */
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use serde::Deserialize;
 
 use super::duration::GrpcDuration;
-use crate::client::load_balancing::DynLbConfig;
-use crate::client::load_balancing::DynLbPolicyBuilder;
-use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
-use crate::client::load_balancing::ParsedJsonLbConfig;
+use crate::client::load_balancing::ParsedLbConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,17 +82,12 @@ fn default_max_connections_per_subchannel() -> SerdeU32 {
     SerdeU32(10)
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct LbInnerConfig {
-    pub(crate) builder: Arc<DynLbPolicyBuilder>,
-    pub(crate) config: Option<DynLbConfig>,
-}
-
+// Required to cleanly wrap the deserialization of child lb policy array.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LbConfigSerde(Option<LbInnerConfig>);
+pub(crate) struct LbConfigSerde(Option<ParsedLbConfig>);
 
 impl LbConfigSerde {
-    pub(crate) fn as_ref(&self) -> Option<&LbInnerConfig> {
+    pub(crate) fn as_ref(&self) -> Option<&ParsedLbConfig> {
         self.0.as_ref()
     }
 
@@ -116,37 +105,9 @@ impl<'de> Deserialize<'de> for LbConfigSerde {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw_entries =
-            Option::<Vec<HashMap<String, serde_json::Value>>>::deserialize(deserializer)?
-                .unwrap_or_default();
-
-        if raw_entries.is_empty() {
-            return Ok(LbConfigSerde(None));
-        }
-
-        for map in raw_entries {
-            let mut iter = map.into_iter();
-            let (Some((name, raw_config)), None) = (iter.next(), iter.next()) else {
-                return Err(serde::de::Error::custom(
-                    "Each load balancing config entry must contain exactly one policy name.",
-                ));
-            };
-
-            if let Some(builder) = GLOBAL_LB_REGISTRY.get_policy(&name) {
-                let parsed_json = ParsedJsonLbConfig::from_value(raw_config);
-                let parsed_config = builder
-                    .parse_config(&parsed_json)
-                    .map_err(serde::de::Error::custom)?;
-                return Ok(LbConfigSerde(Some(LbInnerConfig {
-                    builder,
-                    config: parsed_config,
-                })));
-            }
-        }
-
-        Err(serde::de::Error::custom(
-            "No supported load balancing policy found in config.",
-        ))
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let parsed = ParsedLbConfig::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(LbConfigSerde(parsed))
     }
 }
 
@@ -212,6 +173,18 @@ impl ServiceConfigSerde {
     }
 }
 
+fn parse_int_str<T, E>(v: &str) -> Result<T, E>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    E: serde::de::Error,
+{
+    if v.starts_with('+') {
+        return Err(E::custom("leading '+' is not allowed"));
+    }
+    v.parse().map_err(E::custom)
+}
+
 // Wraps a u32 to provide custom serialization and deserialization.
 // Specifically supports the deserialization of u32 values that may be
 // represented as strings in JSON.
@@ -244,11 +217,93 @@ impl<'de> Deserialize<'de> for SerdeU32 {
                 v.try_into().map(SerdeU32).map_err(serde::de::Error::custom)
             }
 
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v.is_sign_positive() && v.fract() == 0.0 && v <= f64::from(u32::MAX) {
+                    Ok(SerdeU32(v as u32))
+                } else {
+                    Err(E::custom(format!("invalid u32 value: {v}")))
+                }
+            }
+
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                v.parse().map(SerdeU32).map_err(serde::de::Error::custom)
+                parse_int_str(v).map(SerdeU32)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+// Wraps an i64 to provide custom deserialization for ProtoJSON fields where
+// 64-bit integers may be represented as strings or numbers in JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerdeI64(i64);
+
+impl From<SerdeI64> for i64 {
+    fn from(v: SerdeI64) -> Self {
+        v.0
+    }
+}
+
+impl From<i64> for SerdeI64 {
+    fn from(v: i64) -> Self {
+        Self(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for SerdeI64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = SerdeI64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an i64 or a string representing an i64")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SerdeI64(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                v.try_into().map(SerdeI64).map_err(E::custom)
+            }
+
+            #[allow(clippy::cast_possible_truncation)]
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                // 2^63 is exact in f64; the strict upper bound rejects
+                // i64::MAX + 1 (which i64::MAX rounds up to in f64).
+                const TWO_POW_63: f64 = (1u64 << 63) as f64;
+                if v.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&v) {
+                    Ok(SerdeI64(v as i64))
+                } else {
+                    Err(E::custom(format!("invalid i64 value: {v}")))
+                }
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                parse_int_str(v).map(SerdeI64)
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -327,6 +382,13 @@ mod test {
     use serde_json::json;
 
     use super::*;
+    use crate::client::load_balancing::ChannelController;
+    use crate::client::load_balancing::GLOBAL_LB_REGISTRY;
+    use crate::client::load_balancing::LbPolicy;
+    use crate::client::load_balancing::LbPolicyBuilder;
+    use crate::client::load_balancing::LbPolicyOptions;
+    use crate::client::load_balancing::WorkData;
+    use crate::client::name_resolution::ResolverUpdate;
 
     #[test]
     fn test_serde_u32() {
@@ -347,11 +409,99 @@ mod test {
         let val: TestStruct = serde_json::from_value(json!({})).unwrap();
         assert_eq!(val.val, None);
 
+        let val: TestStruct = serde_json::from_value(json!({ "val": 1024.0 })).unwrap();
+        assert_eq!(val.val, Some(SerdeU32(1024)));
+
+        let val: TestStruct = serde_json::from_str(r#"{"val": 1e3}"#).unwrap();
+        assert_eq!(val.val, Some(SerdeU32(1000)));
+
         let res: Result<TestStruct, _> = serde_json::from_value(json!({ "val": "invalid" }));
+        assert!(res.is_err());
+
+        let res: Result<TestStruct, _> = serde_json::from_value(json!({ "val": "+5" }));
+        assert!(res.is_err());
+
+        let res: Result<TestStruct, _> = serde_json::from_value(json!({ "val": 1.5 }));
         assert!(res.is_err());
 
         let res: Result<TestStruct, _> = serde_json::from_value(json!({ "val": -1 }));
         assert!(res.is_err());
+
+        let res: Result<TestStruct, _> = serde_json::from_str(r#"{"val": -0}"#);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_serde_i64() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct TestStruct {
+            val: Option<SerdeI64>,
+        }
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": 123 })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(123)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": -123 })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(-123)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": "456" })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(456)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": "-456" })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(-456)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": i64::MAX })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MAX)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": i64::MIN })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
+
+        let val: TestStruct =
+            serde_json::from_value(json!({ "val": i64::MAX.to_string() })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MAX)));
+
+        let val: TestStruct =
+            serde_json::from_value(json!({ "val": i64::MIN.to_string() })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": null })).unwrap();
+        assert_eq!(val.val, None);
+
+        let val: TestStruct = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(val.val, None);
+
+        let val: TestStruct = serde_json::from_value(json!({ "val": 1024.0 })).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(1024)));
+
+        let val: TestStruct = serde_json::from_str(r#"{"val": 1e3}"#).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(1000)));
+
+        let val: TestStruct = serde_json::from_str(r#"{"val": -0}"#).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(0)));
+
+        let val: TestStruct =
+            serde_json::from_str(&format!(r#"{{"val": {}.0}}"#, i64::MIN)).unwrap();
+        assert_eq!(val.val, Some(SerdeI64::from(i64::MIN)));
+
+        let i64_max_plus_one = i128::from(i64::MAX) + 1;
+        let i64_min_minus_one = i128::from(i64::MIN) - 1;
+        let below_i64_min_f64 = (i64::MIN as f64).next_down();
+        for invalid in [
+            r#"{"val": "invalid"}"#.to_string(),         // non-numeric string
+            r#"{"val": ""}"#.to_string(),                // empty string
+            r#"{"val": "+5"}"#.to_string(), // leading '+' is disallowed in JSON numbers (RFC 8259 §6)
+            r#"{"val": 1.5}"#.to_string(),  // non-zero fractional part
+            format!(r#"{{"val": {i64_max_plus_one}}}"#), // i64::MAX + 1 (overflows i64)
+            format!(r#"{{"val": "{i64_max_plus_one}"}}"#), // i64::MAX + 1 as string (overflows i64)
+            format!(r#"{{"val": "{i64_min_minus_one}"}}"#), // i64::MIN - 1 as string (underflows i64)
+            format!(r#"{{"val": {i64_max_plus_one}.0}}"#), // 2^63 as f64 (i64::MAX + 1; exact in f64)
+            format!(r#"{{"val": {below_i64_min_f64:.1}}}"#), // next f64 below -2^63 (i64::MIN)
+            r#"{"val": 1e20}"#.to_string(),                // exceeds i64::MAX
+            r#"{"val": -1e20}"#.to_string(),               // below i64::MIN
+        ] {
+            let res: Result<TestStruct, _> = serde_json::from_str(&invalid);
+            assert!(res.is_err(), "expected error for {invalid}");
+        }
     }
 
     #[test]
@@ -379,7 +529,59 @@ mod test {
 
     #[test]
     fn test_load_balancing_config_serde() {
-        use crate::client::load_balancing::pick_first::PickFirstConfig;
+        #[derive(Debug)]
+        struct TestPolicyBuilder;
+        impl LbPolicyBuilder for TestPolicyBuilder {
+            type LbPolicy = TestPolicy;
+
+            fn build(&self, options: LbPolicyOptions) -> Self::LbPolicy {
+                TestPolicy
+            }
+
+            fn name(&self) -> &'static str {
+                "serde_bindings_test_policy"
+            }
+
+            fn parse_config(
+                &self,
+                config: &crate::client::load_balancing::LbConfigJson,
+            ) -> Result<<Self::LbPolicy as crate::client::load_balancing::LbPolicy>::LbConfig, String>
+            {
+                let config: TestPolicyConfig = config.convert_to().map_err(|e| e.to_string())?;
+                Ok(config)
+            }
+        }
+        #[derive(Debug)]
+        struct TestPolicy;
+        impl LbPolicy for TestPolicy {
+            type LbConfig = TestPolicyConfig;
+
+            fn resolver_update(
+                &mut self,
+                update: ResolverUpdate,
+                config: &Self::LbConfig,
+                channel_controller: &mut dyn ChannelController,
+            ) -> Result<(), String> {
+                unimplemented!()
+            }
+
+            fn work(
+                &mut self,
+                data: Option<WorkData>,
+                channel_controller: &mut dyn ChannelController,
+            ) {
+                unimplemented!()
+            }
+
+            fn exit_idle(&mut self, channel_controller: &mut dyn ChannelController) {
+                unimplemented!()
+            }
+        }
+        #[derive(Debug, Deserialize, Clone, Default)]
+        struct TestPolicyConfig {
+            #[serde(default, rename = "testField")]
+            test_field: bool,
+        }
 
         #[derive(Deserialize, Debug)]
         #[serde(rename_all = "camelCase")]
@@ -387,6 +589,7 @@ mod test {
             #[serde(default)]
             load_balancing_config: LbConfigSerde,
         }
+        GLOBAL_LB_REGISTRY.add_builder(TestPolicyBuilder);
 
         // Single supported policy without config (round_robin)
         let val: TestConfig = serde_json::from_value(json!({
@@ -395,30 +598,28 @@ mod test {
         .unwrap();
         let selected = val.load_balancing_config.as_ref().unwrap();
         assert_eq!(selected.builder.name(), "round_robin");
-        assert!(selected.config.is_none());
 
-        // Multiple policies; picks first supported with parsed config (pick_first)
+        // Multiple policies; picks first supported with parsed config (serde_bindings_test_policy)
         let val: TestConfig = serde_json::from_value(json!({
             "loadBalancingConfig": [
                 { "unsupported_lb_1": { "key": "val" } },
-                { "pick_first": { "shuffleAddressList": true } },
+                { "serde_bindings_test_policy": { "testField": true } },
                 { "round_robin": {} }
             ]
         }))
         .unwrap();
         let selected = val.load_balancing_config.as_ref().unwrap();
-        assert_eq!(selected.builder.name(), "pick_first");
+        assert_eq!(selected.builder.name(), "serde_bindings_test_policy");
         let pf_cfg = selected
             .config
             .as_ref()
-            .unwrap()
-            .downcast_ref::<PickFirstConfig>()
+            .downcast_ref::<TestPolicyConfig>()
             .unwrap();
-        assert!(pf_cfg.shuffle_address_list);
+        assert!(pf_cfg.test_field);
 
         // Invalid config for supported policy fails deserialization
         let res: Result<TestConfig, _> = serde_json::from_value(json!({
-            "loadBalancingConfig": [{ "pick_first": { "shuffleAddressList": "not_a_bool" } }]
+            "loadBalancingConfig": [{ "serde_bindings_test_policy": { "testField": "not_a_bool" } }]
         }));
         assert!(res.is_err());
 
@@ -451,14 +652,14 @@ mod test {
         // Multiple policies; trailing entries after first supported are ignored
         let val: TestConfig = serde_json::from_value(json!({
             "loadBalancingConfig": [
-                { "pick_first": { "shuffleAddressList": true } },
+                { "serde_bindings_test_policy": { "testField": true } },
                 { "unsupported": { "invalid": 123 }, "other": {} },
                 {}
             ]
         }))
         .unwrap();
         let selected = val.load_balancing_config.as_ref().unwrap();
-        assert_eq!(selected.builder.name(), "pick_first");
+        assert_eq!(selected.builder.name(), "serde_bindings_test_policy");
 
         // Invalid entry with multiple keys in single object -> Error
         let res: Result<TestConfig, _> = serde_json::from_value(json!({

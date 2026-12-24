@@ -37,7 +37,7 @@
 //!
 //! The generated service code implements the appropriate method trait. The
 //! corresponding adapter wraps the method implementation and implements
-//! [`grpc::server::DynHandle`] to handle incoming RPC requests.
+//! [`grpc::server::Handle`] to handle incoming RPC requests.
 //!
 //! # Streaming
 //!
@@ -50,10 +50,14 @@
 
 use std::marker::PhantomData;
 
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::core::StreamEnded;
+use grpc::core::StreamError;
+use grpc::server::RecvStream;
 use grpc::server::ResponseStreamItem;
 use grpc::server::SendOptions;
+use grpc::server::SendStream;
+use grpc::server::boxed::BoxRecvStream;
+use grpc::server::boxed::RefSendStream;
 use protobuf::AsMut;
 use protobuf::AsView;
 use protobuf::Message;
@@ -73,45 +77,43 @@ pub use unary::*;
 
 /// Allows receiving streaming RPC protobuf request messages on the server.
 pub struct GrpcStreamingRequest<M> {
-    rx: BoxedRecvStream,
+    rx: BoxRecvStream,
     _phantom: PhantomData<M>,
 }
-
-type BoxedRecvStream = Box<dyn DynRecvStream>;
 
 impl<M> GrpcStreamingRequest<M>
 where
     M: Message,
 {
-    /// Creates a new [`GrpcStreamingRequest`].
-    pub(crate) fn new(rx: BoxedRecvStream) -> Self {
+    /// Creates a new [`GrpcStreamingRequest`] receiving from `rx`.
+    pub(crate) fn new(rx: impl RecvStream + 'static) -> Self {
         Self {
-            rx,
+            rx: BoxRecvStream::new(rx),
             _phantom: PhantomData,
         }
     }
 
     /// Receives the next request message from the stream into `req`.
     ///
-    /// Returns `Some(Ok(()))` on success, `Some(Err(()))` if the stream
-    /// encountered an error, or `None` if the client has closed the stream.
+    /// Returns `Some(Ok(()))` on success, `Some(Err(StreamError))` if the
+    /// stream encountered an error, or `None` if the client has closed the stream.
     pub async fn recv_into(
         &mut self,
         req: &mut impl AsMut<MutProxied = M>,
-    ) -> Option<Result<(), ()>> {
+    ) -> Option<Result<(), StreamError>> {
         let mut req_view = ProtoRecvMessage::from_mut(req);
-        self.rx.dyn_next(&mut req_view).await
+        self.rx.recv(&mut req_view).await
     }
 
     /// Receives the next request message from the stream.
     ///
-    /// Returns `Some(Ok(msg))` on success, `Some(Err(()))` if the stream
-    /// encountered an error, or `None` if the client has closed the stream.
-    pub async fn recv(&mut self) -> Option<Result<M, ()>> {
+    /// Returns `Some(Ok(msg))` on success, `Some(Err(StreamError))` if the
+    /// stream encountered an error, or `None` if the client has closed the stream.
+    pub async fn recv(&mut self) -> Option<Result<M, StreamError>> {
         let mut req = M::default();
         match self.recv_into(&mut req).await {
             Some(Ok(())) => Some(Ok(req)),
-            Some(Err(())) => Some(Err(())),
+            Some(Err(e)) => Some(Err(e)),
             None => None,
         }
     }
@@ -119,7 +121,7 @@ where
 
 /// Allows sending streaming RPC protobuf response messages from the server.
 pub struct GrpcStreamingResponse<'a, M> {
-    tx: &'a mut dyn DynSendStream,
+    tx: RefSendStream<'a>,
     _phantom: PhantomData<M>,
 }
 
@@ -127,9 +129,9 @@ impl<'a, M> GrpcStreamingResponse<'a, M>
 where
     M: Message,
 {
-    pub(crate) fn new(tx: &'a mut dyn DynSendStream) -> Self {
+    pub(crate) fn new(tx: &'a mut impl SendStream) -> Self {
         Self {
-            tx,
+            tx: RefSendStream::new(tx),
             _phantom: PhantomData,
         }
     }
@@ -141,11 +143,10 @@ where
     ///
     /// Note: success does *not* indicate successful receipt of the response by
     /// the client; it only indicates that the stream has not yet terminated.
-    #[allow(clippy::result_unit_err)]
-    pub async fn send(&mut self, resp: &impl AsView<Proxied = M>) -> Result<(), ()> {
+    pub async fn send(&mut self, resp: impl AsView<Proxied = M>) -> Result<(), StreamEnded> {
         self.tx
-            .dyn_send(
-                ResponseStreamItem::Message(&ProtoSendMessage::from_view(resp)),
+            .send(
+                ResponseStreamItem::Message(&ProtoSendMessage::from_view(&resp)),
                 SendOptions::default(),
             )
             .await

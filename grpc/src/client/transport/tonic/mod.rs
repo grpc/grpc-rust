@@ -24,15 +24,13 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::marker::PhantomData;
 use std::pin::Pin;
-use std::str::FromStr;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
 use bytes::Buf;
-use bytes::BufMut as _;
 use bytes::Bytes;
 use http::Request as HttpRequest;
 use http::Response as HttpResponse;
@@ -52,23 +50,10 @@ use tonic::Streaming;
 use tonic::body::Body;
 use tonic::client::Grpc;
 use tonic::client::GrpcService;
-use tonic::codec::Codec;
-use tonic::codec::Decoder;
-use tonic::codec::EncodeBuf;
-use tonic::codec::Encoder;
 use tonic::metadata::MetadataMap as TonicMeta;
-use tower::ServiceBuilder;
-use tower::buffer::Buffer;
-use tower::buffer::future::ResponseFuture as BufferResponseFuture;
-use tower::limit::ConcurrencyLimitLayer;
-use tower::limit::RateLimitLayer;
-use tower::util::BoxService;
-use tower_service::Service as TowerService;
 
 use crate::StatusCodeError;
 use crate::StatusError;
-use crate::attributes::Attributes;
-use crate::byte_str::ByteStr;
 use crate::client::CallOptions;
 use crate::client::Invoke;
 use crate::client::RecvStream;
@@ -78,18 +63,24 @@ use crate::client::ResponseStreamItem;
 use crate::client::SendOptions;
 use crate::client::SendStream;
 use crate::client::Trailers;
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
-use crate::client::name_resolution::UNIX_NETWORK_TYPE;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::Transport;
 use crate::client::transport::TransportOptions;
-use crate::client::transport::registry::GLOBAL_TRANSPORT_REGISTRY;
+use crate::client::transport::TransportRegistry;
+use crate::client::transport::http_connect::HttpConnectHandshaker;
+use crate::codec::BufCodec;
 use crate::core::Address;
 use crate::core::ConnectionInfo;
+use crate::core::HttpProxyAddress;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
+use crate::core::StreamEnded;
+use crate::core::TcpAddress;
+use crate::core::UnixAddress;
+use crate::credentials::ChannelCredentials;
 use crate::private;
 use crate::rt::BoxedTaskHandle;
+use crate::rt::GrpcEndpoint;
 use crate::rt::GrpcRuntime;
 use crate::rt::TcpOptions;
 use crate::rt::UnixSocketOptions;
@@ -100,36 +91,104 @@ use crate::rt::hyper_wrapper::HyperStream;
 #[cfg(test)]
 mod test;
 
-const DEFAULT_BUFFER_SIZE: usize = 1024;
-
 type BoxError = Box<dyn Error + Send + Sync>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, TonicStatus>> + Send>>;
 type BoxBuf = Box<dyn Buf + Send + Sync>;
 
-pub(crate) fn reg() {
-    GLOBAL_TRANSPORT_REGISTRY.add_transport(
-        TCP_IP_NETWORK_TYPE,
-        TransportBuilder {
-            network_type: NetworkType::Tcp,
-        },
-    );
-    GLOBAL_TRANSPORT_REGISTRY.add_transport(
-        UNIX_NETWORK_TYPE,
-        TransportBuilder {
-            network_type: NetworkType::Unix,
-        },
-    );
+pub(super) fn reg(registry: &TransportRegistry) {
+    registry.add_transport(TransportBuilder::<TcpAddress>::new());
+    registry.add_transport(TransportBuilder::<UnixAddress>::new());
+    registry.add_transport(TransportBuilder::<HttpProxyAddress>::new());
 }
 
-#[derive(Debug, Copy, Clone)]
-enum NetworkType {
-    Tcp,
-    Unix,
+type ConnectFuture = BoxFuture<'static, Result<Box<dyn GrpcEndpoint>, String>>;
+
+/// An address type that the tonic transport can open a byte stream to.
+trait StreamAddress: Address {
+    /// Opens a byte stream for connecting to this address.
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String>;
+
+    /// Returns the credentials used to perform the handshake on the stream
+    /// returned by [`connect_stream`](Self::connect_stream).
+    fn handshake_credentials(
+        &self,
+        credentials: &Arc<dyn ChannelCredentials>,
+    ) -> Arc<dyn ChannelCredentials> {
+        credentials.clone()
+    }
 }
 
-struct TransportBuilder {
-    network_type: NetworkType,
+impl StreamAddress for TcpAddress {
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String> {
+        Ok(runtime.tcp_stream(
+            self.socket_addr(),
+            TcpOptions {
+                enable_nodelay: opts.tcp_nodelay,
+                keepalive: opts.tcp_keepalive,
+            },
+        ))
+    }
+}
+
+impl StreamAddress for UnixAddress {
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        _opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String> {
+        Ok(runtime.unix_stream(self.to_path_buf()?, UnixSocketOptions::default()))
+    }
+}
+
+/// Proxied addresses are dialed at the proxy, and the tunnel through the proxy
+/// is established with HTTP CONNECT as part of the credentials handshake.
+impl StreamAddress for HttpProxyAddress {
+    fn connect_stream(
+        &self,
+        runtime: &GrpcRuntime,
+        opts: &TransportOptions,
+    ) -> Result<ConnectFuture, String> {
+        let proxy = self.proxy_address();
+        if let Some(tcp) = proxy.downcast_ref::<TcpAddress>() {
+            return tcp.connect_stream(runtime, opts);
+        }
+        if let Some(unix) = proxy.downcast_ref::<UnixAddress>() {
+            return unix.connect_stream(runtime, opts);
+        }
+        Err(format!("unsupported proxy address type: {proxy:?}"))
+    }
+
+    fn handshake_credentials(
+        &self,
+        credentials: &Arc<dyn ChannelCredentials>,
+    ) -> Arc<dyn ChannelCredentials> {
+        Arc::new(HttpConnectHandshaker::new(
+            credentials.clone(),
+            self.options(),
+        ))
+    }
+}
+
+/// The tonic-based HTTP/2 transport for addresses of type `A`.
+struct TransportBuilder<A> {
+    _address: PhantomData<fn(&A)>,
+}
+
+impl<A> TransportBuilder<A> {
+    fn new() -> Self {
+        Self {
+            _address: PhantomData,
+        }
+    }
 }
 
 struct TonicTransport {
@@ -175,6 +234,19 @@ impl Invoke for TonicTransport {
             ));
         }
 
+        // Compute the timeout as late as possible.  The stream may still block
+        // on quota beyond here, but there is currently no way to avoid this.
+        if let Some(deadline) = options.deadline() {
+            let timeout = deadline.saturating_duration_since(self.runtime.now());
+            if timeout.is_zero() {
+                return self.local_err_streams(StatusError::new(
+                    StatusCodeError::DeadlineExceeded,
+                    "deadline exceeded",
+                ));
+            }
+            request.set_timeout(timeout);
+        }
+
         // Note that Tonic's streaming call blocks until the server's headers
         // are received.  The client needs a SendStream to provide the request
         // message(s), which the server may be awaiting before sending its
@@ -217,7 +289,11 @@ struct TonicSendStream {
 }
 
 impl SendStream for TonicSendStream {
-    async fn send(&mut self, msg: &dyn SendMessage, options: SendOptions) -> Result<(), ()> {
+    async fn send(
+        &mut self,
+        msg: &dyn SendMessage,
+        options: SendOptions,
+    ) -> Result<(), StreamEnded> {
         if let Ok(tx) = &self.sender
             && let Ok(buf) = msg.encode()
             && tx.send(buf).await.is_ok()
@@ -227,7 +303,7 @@ impl SendStream for TonicSendStream {
             }
             return Ok(());
         }
-        Err(())
+        Err(StreamEnded)
     }
 }
 
@@ -367,10 +443,9 @@ impl RecvStream for TonicRecvStream {
                         None,
                     ),
                 },
-                Err(status) => {
+                Err(mut status) => {
                     // Stay closed after sending trailers (do not set self.state).
-                    let trailers = stream.trailers().await;
-                    let md = trailers.unwrap_or_default().unwrap_or_default();
+                    let md = std::mem::take(status.metadata_mut());
                     self.trailers_from_tonic_status(&status, md)
                 }
                 Ok(None) => {
@@ -392,12 +467,13 @@ impl Drop for TonicRecvStream {
     }
 }
 
-impl Transport for TransportBuilder {
+impl<A: StreamAddress> Transport for TransportBuilder<A> {
+    type Address = A;
     type Service = TonicTransport;
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &A,
         runtime: GrpcRuntime,
         security_info: &SecurityOpts,
         opts: &TransportOptions,
@@ -420,6 +496,14 @@ impl Transport for TransportBuilder {
         .initial_connection_window_size(opts.init_connection_window_size)
         .adaptive_window(opts.http2_adaptive_window)
         .keep_alive_interval(opts.http2_keep_alive_interval)
+        // Start with 0 send streams to prevent a race where the server uses
+        // zero or a low value in its initial settings and hyper/h2 can't
+        // process it before we start using the connection.
+        //
+        // This value is always updated when hyper/h2 receives the initial
+        // SETTINGS frame.  If the initial SETTINGS does not include
+        // MAX_CONCURRENT_STREAMS, then it raises the limit to usize::MAX
+        .initial_max_send_streams(0)
         .clone();
 
         if let Some(val) = opts.http2_keep_alive_timeout {
@@ -434,47 +518,24 @@ impl Transport for TransportBuilder {
             settings.max_header_list_size(val);
         }
 
-        let transport_fut = match self.network_type {
-            NetworkType::Tcp => {
-                let addr: SocketAddr =
-                    SocketAddr::from_str(&address.address).map_err(|err| err.to_string())?;
-                runtime.tcp_stream(
-                    addr,
-                    TcpOptions {
-                        enable_nodelay: opts.tcp_nodelay,
-                        keepalive: opts.tcp_keepalive,
-                    },
-                )
-            }
-            NetworkType::Unix => runtime.unix_stream(
-                PathBuf::from(&*address.address),
-                UnixSocketOptions::default(),
-            ),
-        };
+        let transport_fut = address.connect_stream(&runtime, opts)?;
         let transport = transport_fut.await?;
-        let credentials = &security_info.credentials;
-        let handshake_ouput = credentials
+        let credentials = address.handshake_credentials(&security_info.credentials);
+        let handshake_output = credentials
             .connect(
                 &security_info.authority,
                 transport,
                 &security_info.handshake_info,
                 &runtime,
-                private::Internal,
+                private::UnstableToken,
             )
             .await?;
 
-        let local_address = Address {
-            network_type: handshake_ouput.endpoint.get_network_type(),
-            address: ByteStr::from(handshake_ouput.endpoint.get_local_address().to_string()),
-            attributes: Attributes::new(),
-        };
-        let remote_address = Address {
-            network_type: handshake_ouput.endpoint.get_network_type(),
-            address: ByteStr::from(handshake_ouput.endpoint.get_peer_address().to_string()),
-            attributes: Attributes::new(),
-        };
+        let local_address = handshake_output.endpoint.local_address().clone();
+        let remote_address = handshake_output.endpoint.peer_address().clone();
 
-        let transport = HyperStream::new(handshake_ouput.endpoint);
+        let (transport, initial_settings) =
+            HyperStream::with_initial_settings(handshake_output.endpoint);
 
         let (sender, connection) = settings
             .handshake(transport)
@@ -489,26 +550,16 @@ impl Transport for TransportBuilder {
                 let _ = tx.send(Ok(()));
             }
         }));
-        let sender = SendRequestWrapper::from(sender);
-
-        let service = ServiceBuilder::new()
-            .option_layer(opts.concurrency_limit.map(ConcurrencyLimitLayer::new))
-            .option_layer(opts.rate_limit.map(|(l, d)| RateLimitLayer::new(l, d)))
-            .map_err(Into::<BoxError>::into)
-            .service(sender);
-
-        let service = BoxService::new(service);
-        let (service, worker) = Buffer::pair(service, DEFAULT_BUFFER_SIZE);
-        runtime.spawn(Box::pin(worker));
         let authority = &security_info.authority.host_port_string();
-        let uri = Uri::from_maybe_shared(format!("http://{}", authority))
-            .map_err(|e| format!("failed to create URL with authority {}: {}", authority, e))?;
-        let grpc = Grpc::with_origin(TonicService { inner: service }, uri);
+        let scheme = handshake_output.security_info.scheme();
+        let uri = Uri::from_maybe_shared(format!("{scheme}://{authority}"))
+            .map_err(|e| format!("failed to create URL {scheme}://{authority}: {e}"))?;
+        let grpc = Grpc::with_origin(TonicService { inner: sender }, uri);
 
         let connection_info = ConnectionInfo::new(
             local_address,
             remote_address,
-            handshake_ouput.security_info.clone(),
+            handshake_output.security_info.clone(),
         );
 
         let service = TonicTransport {
@@ -517,111 +568,39 @@ impl Transport for TransportBuilder {
             runtime,
             connection_info: connection_info.clone(),
         };
+
+        // Wait until the initial SETTINGS frame is received.  Without this, the
+        // connection is considered usable even if the server is not an HTTP/2
+        // server, and the reconnect backoff would be reset immediately.  This
+        // operation is time-bounded only by the subchannel's connect timeout.
+        initial_settings.await.unwrap_or_else(|_| {
+            Err("connection closed before receiving the server's HTTP/2 SETTINGS".to_string())
+        })?;
         Ok((service, connection_info, rx))
     }
 }
 
-struct SendRequestWrapper {
-    inner: SendRequest<Body>,
-}
-
-impl From<SendRequest<Body>> for SendRequestWrapper {
-    fn from(inner: SendRequest<Body>) -> Self {
-        Self { inner }
-    }
-}
-
-impl TowerService<HttpRequest<Body>> for SendRequestWrapper {
-    type Response = HttpResponse<Body>;
-    type Error = BoxError;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(Into::into)
-    }
-
-    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
-        let fut = self.inner.send_request(req);
-        Box::pin(async move { fut.await.map_err(Into::into).map(|res| res.map(Body::new)) })
-    }
-}
-
+/// Adapts hyper's HTTP/2 [`SendRequest`] to tonic's [`GrpcService`].
+///
+/// `SendRequest` is cheaply cloneable, and HTTP/2 multiplexes requests over the
+/// connection, so no additional buffering or concurrency limiting is needed:
+/// hyper/h2 queue streams that exceed the peer's `MAX_CONCURRENT_STREAMS`.
 #[derive(Clone)]
 struct TonicService {
-    inner: Buffer<http::Request<Body>, BoxFuture<'static, Result<http::Response<Body>, BoxError>>>,
+    inner: SendRequest<Body>,
 }
 
 impl GrpcService<Body> for TonicService {
     type ResponseBody = Body;
     type Error = BoxError;
-    type Future = ResponseFuture;
+    type Future = BoxFuture<'static, Result<HttpResponse<Body>, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        tower::Service::poll_ready(&mut self.inner, cx)
+        self.inner.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        ResponseFuture {
-            inner: tower::Service::call(&mut self.inner, request),
-        }
-    }
-}
-
-/// A future that resolves to an HTTP response.
-///
-/// This is returned by the `Service::call` on [`Channel`].
-pub(crate) struct ResponseFuture {
-    inner: BufferResponseFuture<BoxFuture<'static, Result<HttpResponse<Body>, BoxError>>>,
-}
-
-impl Future for ResponseFuture {
-    type Output = Result<http::Response<Body>, BoxError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.inner).poll(cx)
-    }
-}
-
-pub(crate) struct BufCodec {}
-
-impl Codec for BufCodec {
-    type Encode = BoxBuf;
-    type Decode = Bytes;
-    type Encoder = BufEncoder;
-    type Decoder = BytesDecoder;
-
-    fn encoder(&mut self) -> Self::Encoder {
-        BufEncoder {}
-    }
-
-    fn decoder(&mut self) -> Self::Decoder {
-        BytesDecoder {}
-    }
-}
-
-pub struct BufEncoder {}
-
-impl Encoder for BufEncoder {
-    type Item = BoxBuf;
-    type Error = TonicStatus;
-
-    fn encode(&mut self, mut item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-        dst.put(&mut *item);
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct BytesDecoder {}
-
-impl Decoder for BytesDecoder {
-    type Item = Bytes;
-    type Error = TonicStatus;
-
-    fn decode(
-        &mut self,
-        src: &mut tonic::codec::DecodeBuf<'_>,
-    ) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(Some(src.copy_to_bytes(src.remaining())))
+    fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
+        let fut = self.inner.send_request(request);
+        Box::pin(async move { fut.await.map_err(Into::into).map(|res| res.map(Body::new)) })
     }
 }

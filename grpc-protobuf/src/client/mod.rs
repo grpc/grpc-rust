@@ -56,7 +56,9 @@ use grpc::client::interceptor::IntoOnce;
 use grpc::client::interceptor::InvokeOnceExt as _;
 use grpc::client::stream_util::RecvStreamValidator;
 use grpc::core::RecvMessage;
+use grpc::core::StreamEnded;
 use protobuf::AsMut;
+use protobuf::AsView;
 use protobuf::Message;
 
 use crate::ProtoRecvMessage;
@@ -106,7 +108,7 @@ where
     /// Note: success does *not* indicate successful transmission of the request
     /// or successful receipt of the request by the server.  Success only
     /// indicates that the stream has not yet terminated.
-    pub async fn send(&mut self, message: M) -> Result<(), ()> {
+    pub async fn send(&mut self, message: impl AsView<Proxied = M>) -> Result<(), StreamEnded> {
         self.tx
             .send(
                 &ProtoSendMessage::from_view(&message),
@@ -146,7 +148,10 @@ where
 
     /// Receives the next response message from the stream into `res` and
     /// returns `Ok` on success or `Err` if the stream has ended.
-    pub async fn recv_into(&mut self, res: &mut impl AsMut<MutProxied = M>) -> Result<(), ()> {
+    pub async fn recv_into(
+        &mut self,
+        res: &mut impl AsMut<MutProxied = M>,
+    ) -> Result<(), StreamEnded> {
         let mut res_view = ProtoRecvMessage::from_mut(res);
         let mut i = self.rx.recv(&mut res_view).await;
 
@@ -166,9 +171,9 @@ where
             ResponseStreamItem::Message => Ok(()),
             ResponseStreamItem::Trailers(trailers) => {
                 self.status = Some(status_from_trailers(trailers));
-                Err(())
+                Err(StreamEnded)
             }
-            ResponseStreamItem::StreamClosed => Err(()),
+            ResponseStreamItem::StreamClosed => Err(StreamEnded),
         }
     }
 
@@ -211,9 +216,38 @@ impl RecvMessage for NopRecvMessage {
 /// Common trait for configuring an RPC call.  Implemented by all gRPC protobuf
 /// call builders.
 pub trait CallBuilder<C: InvokeOnce>: Sized {
-    /// Applies the timeout `t` to the call.
-    fn with_timeout(mut self, t: Duration) -> Self {
-        self.args_mut(Internal).set_deadline(Instant::now() + t);
+    /// Configures the call with a deadline of `Instant::now() + timeout`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `timeout` is so large that the deadline cannot hold the
+    /// resulting [`Instant`], e.g. if `timeout` is [`Duration::MAX`].
+    fn with_timeout(self, timeout: Duration) -> Self {
+        self.with_deadline(Instant::now() + timeout)
+    }
+
+    /// Configures the call to have the specified deadline.  If a call does not
+    /// complete by then, it will be failed with DEADLINE_EXCEEDED.  This
+    /// replaces any previously set deadline.
+    fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.args_mut(Internal).set_deadline(deadline);
+        self
+    }
+
+    /// Configures whether the call is ["wait-for-ready"][wait-for-ready].
+    ///
+    /// When enabled, the call will not fail if the channel is in a transient
+    /// failure state; instead, it waits until the channel is able to connect to
+    /// a server, or until the call's deadline is reached (see
+    /// [`with_deadline`](Self::with_deadline)).  When disabled (the default),
+    /// the call will queue while attempting to connect, but will fail without
+    /// sending if connection attempts have failed.
+    ///
+    /// A value set here takes precedence over the service config.
+    ///
+    /// [wait-for-ready]: https://grpc.io/docs/guides/wait-for-ready/
+    fn with_wait_for_ready(mut self, enabled: bool) -> Self {
+        self.args_mut(Internal).set_wait_for_ready(enabled);
         self
     }
 

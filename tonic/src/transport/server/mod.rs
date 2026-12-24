@@ -234,7 +234,42 @@ impl<L> Server<L> {
         Server { load_shed, ..self }
     }
 
-    /// Set a timeout on for all request handlers.
+    /// Set a maximum duration for each request handler.
+    ///
+    /// If [`timeout`] is not called, the server does not impose a per-request deadline.
+    /// Clients may still send a [`grpc-timeout`][spec] metadata header (for example via
+    /// [`Request::set_timeout`]), which is enforced even when no server timeout is configured.
+    ///
+    /// # Precedence
+    ///
+    /// When both the server and the client set a deadline, the shorter duration is used.
+    ///
+    /// # Error behavior
+    ///
+    /// The timeout applies to the wall-clock time for the request handler future to
+    /// complete. If the handler does not finish within the budget, the request fails with
+    /// [`TimeoutExpired`], which surfaces to clients as a [`Status`] with code
+    /// [`Code::Cancelled`] and message `"Timeout expired"`.
+    ///
+    /// # Streaming note
+    ///
+    /// The deadline applies to the handler future returned by the service, not to
+    /// individual messages within a streaming RPC. Streaming timeouts may therefore differ
+    /// from per-message expectations.
+    ///
+    /// # Graceful shutdown
+    ///
+    /// When using [`Server::serve_with_shutdown`] or [`Server::serve_with_incoming_shutdown`],
+    /// completing the shutdown signal stops accepting new connections and begins draining
+    /// in-flight requests. Active unary handlers may continue until they finish or their
+    /// configured timeout elapses. Streaming connections are drained by hyper's graceful
+    /// shutdown and are not bounded by this timeout in the same way as unary requests.
+    ///
+    /// # Related APIs
+    ///
+    /// Prefer this method over wrapping the service with `tower::timeout::TimeoutLayer`
+    /// via [`Server::layer`]. `TimeoutLayer` can produce different error types than
+    /// [`TimeoutExpired`].
     ///
     /// # Example
     ///
@@ -245,6 +280,16 @@ impl<L> Server<L> {
     /// # let builder = Server::builder();
     /// builder.timeout(Duration::from_secs(30));
     /// ```
+    ///
+    /// [`timeout`]: Server::timeout
+    /// [`Request::set_timeout`]: crate::Request::set_timeout
+    /// [`TimeoutExpired`]: crate::TimeoutExpired
+    /// [`Status`]: crate::Status
+    /// [`Code::Cancelled`]: crate::Code::Cancelled
+    /// [`Server::serve_with_shutdown`]: Server::serve_with_shutdown
+    /// [`Server::serve_with_incoming_shutdown`]: Server::serve_with_incoming_shutdown
+    /// [`Server::layer`]: Server::layer
+    /// [spec]: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
     #[must_use]
     pub fn timeout(self, timeout: Duration) -> Self {
         Server {
@@ -256,7 +301,8 @@ impl<L> Server<L> {
     /// Sets the [`SETTINGS_INITIAL_WINDOW_SIZE`][spec] option for HTTP2
     /// stream-level flow control.
     ///
-    /// Default is 65,535
+    /// If unset, hyper's default is used (currently 1 MiB). Has no effect when
+    /// [`Server::http2_adaptive_window`] is enabled.
     ///
     /// [spec]: https://httpwg.org/specs/rfc9113.html#InitialWindowSize
     #[must_use]
@@ -269,7 +315,8 @@ impl<L> Server<L> {
 
     /// Sets the max connection-level flow control for HTTP2
     ///
-    /// Default is 65,535
+    /// If unset, hyper's default is used (currently 1 MiB). Has no effect when
+    /// [`Server::http2_adaptive_window`] is enabled.
     #[must_use]
     pub fn initial_connection_window_size(self, sz: impl Into<Option<u32>>) -> Self {
         Server {
@@ -376,8 +423,9 @@ impl<L> Server<L> {
     }
 
     /// Sets whether to use an adaptive flow control. Defaults to false.
-    /// Enabling this will override the limits set in http2_initial_stream_window_size and
-    /// http2_initial_connection_window_size.
+    /// Enabling this will override the limits set in
+    /// [`Server::initial_stream_window_size`] and
+    /// [`Server::initial_connection_window_size`].
     #[must_use]
     pub fn http2_adaptive_window(self, enabled: Option<bool>) -> Self {
         Server {
@@ -850,6 +898,9 @@ impl<L> Server<L> {
                 builder.http2().max_header_list_size(max_header_list_size);
             }
 
+            // hyper only enforces its default HTTP/1 header read timeout (30s) when a timer is set.
+            builder.http1().timer(TokioTimer::new());
+
             builder
         };
 
@@ -1103,11 +1154,14 @@ impl<L> Router<L> {
     /// gracefully shutdown the server.
     ///
     /// When `signal` completes, `incoming` is dropped immediately (closing a
-    /// TCP listener) and already-accepted connections are then drained.
+    /// TCP listener) and already-accepted connections are then drained. Active
+    /// unary handlers respect [`Server::timeout`] (if configured) while
+    /// connections close.
     ///
     /// This method discards any provided [`Server`] TCP configuration.
     ///
     /// [`Server`]: struct.Server.html
+    /// [`Server::timeout`]: Server::timeout
     pub async fn serve_with_incoming_shutdown<I, IO, IE, F, ResBody>(
         self,
         incoming: I,
@@ -1526,6 +1580,40 @@ mod tests {
         assert_eq!(
             server_via_builder.tcp_keepalive_retries,
             Some(EXAMPLE_TCP_KEEPALIVE_RETRIES)
+        );
+    }
+
+    #[tokio::test]
+    async fn http1_header_read_timeout_is_enforced() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            Server::builder()
+                .accept_http1(true)
+                .add_routes(Routes::default())
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+
+        // Let the server start reading the request head, then jump past hyper's default 30s
+        // header read timeout. Auto-advance is avoided on purpose: it races with socket I/O.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+        assert!(
+            read.is_ok(),
+            "connection with unfinished HTTP/1 headers was not closed"
         );
     }
 }

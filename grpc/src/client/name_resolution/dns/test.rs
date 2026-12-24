@@ -28,11 +28,11 @@ use std::time::Duration;
 
 use url::Host;
 
+use crate::backoff::BackoffConfig;
+use crate::backoff::ExponentialBackoff;
 use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::Target;
-use crate::client::name_resolution::backoff::BackoffConfig;
-use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
 use crate::client::name_resolution::dns::DnsOptions;
 use crate::client::name_resolution::dns::DnsResolver;
 use crate::client::name_resolution::dns::HostPort;
@@ -40,10 +40,10 @@ use crate::client::name_resolution::dns::ParseResult;
 use crate::client::name_resolution::dns::get_min_resolution_interval;
 use crate::client::name_resolution::dns::get_resolving_timeout;
 use crate::client::name_resolution::dns::parse_endpoint_and_authority;
-use crate::client::name_resolution::dns::reg;
 use crate::client::name_resolution::global_registry;
 use crate::client::name_resolution::test_utils::TestChannelController;
 use crate::client::name_resolution::test_utils::TestWorkScheduler;
+use crate::private::UnstableToken;
 use crate::rt;
 use crate::rt::GrpcEndpoint;
 use crate::rt::GrpcRuntime;
@@ -51,7 +51,7 @@ use crate::rt::Runtime;
 use crate::rt::Sleep;
 use crate::rt::TaskHandle;
 use crate::rt::TcpOptions;
-use crate::rt::default_runtime;
+use crate::rt::test_runtime;
 use crate::rt::tokio::TokioRuntime;
 
 const DEFAULT_TEST_SHORT_TIMEOUT: Duration = Duration::from_millis(10);
@@ -174,13 +174,12 @@ pub(crate) fn target_parsing() {
 
 #[tokio::test]
 pub(crate) async fn dns_basic() {
-    reg();
     let builder = global_registry().get("dns").unwrap();
     let target = &"dns:///localhost:1234".parse().unwrap();
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: default_runtime(),
+        runtime: test_runtime(),
         work_scheduler: work_scheduler.clone(),
     };
     let mut resolver = builder.build(target, opts);
@@ -196,13 +195,12 @@ pub(crate) async fn dns_basic() {
 
 #[tokio::test]
 pub(crate) async fn invalid_target() {
-    reg();
     let builder = global_registry().get("dns").unwrap();
     let target = &"dns:///:1234".parse().unwrap();
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: default_runtime(),
+        runtime: test_runtime(),
         work_scheduler: work_scheduler.clone(),
     };
     let mut resolver = builder.build(target, opts);
@@ -231,7 +229,7 @@ struct FakeDns {
 #[crate::async_trait]
 impl rt::DnsResolver for FakeDns {
     async fn lookup_host_name(&self, _: &str) -> Result<Vec<std::net::IpAddr>, String> {
-        tokio::time::sleep(self.latency).await;
+        test_runtime().sleep(self.latency).await;
         self.lookup_result.clone()
     }
 
@@ -262,6 +260,10 @@ impl Runtime for FakeRuntime {
         self.inner.sleep(duration)
     }
 
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+
     fn tcp_stream(
         &self,
         target: std::net::SocketAddr,
@@ -270,25 +272,24 @@ impl Runtime for FakeRuntime {
         self.inner.tcp_stream(target, opts)
     }
 
-    fn tcp_listener(
+    fn tcp_listener_from_std(
         &self,
-        addr: std::net::SocketAddr,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn rt::EndpointListener>, String>> + Send>> {
-        self.inner.tcp_listener(addr)
+        listener: std::net::TcpListener,
+    ) -> Result<Box<dyn rt::EndpointListener>, String> {
+        self.inner.tcp_listener_from_std(listener)
     }
 
-    fn unix_listener(
+    #[cfg(unix)]
+    fn unix_listener_from_std(
         &self,
-        path: std::path::PathBuf,
-        opts: rt::UnixSocketOptions,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn rt::EndpointListener>, String>> + Send>> {
-        self.inner.unix_listener(path, opts)
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Box<dyn rt::EndpointListener>, String> {
+        self.inner.unix_listener_from_std(listener)
     }
 }
 
 #[tokio::test]
 pub(crate) async fn dns_lookup_error() {
-    reg();
     let builder = global_registry().get("dns").unwrap();
     let target = &"dns:///grpc.io:1234".parse().unwrap();
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
@@ -301,7 +302,7 @@ pub(crate) async fn dns_lookup_error() {
     };
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: GrpcRuntime::new(runtime),
+        runtime: GrpcRuntime::new(runtime, UnstableToken),
         work_scheduler: work_scheduler.clone(),
     };
     let mut resolver = builder.build(target, opts);
@@ -328,13 +329,13 @@ pub(crate) async fn dns_lookup_timeout() {
     let dns_client = runtime.dns.clone();
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: GrpcRuntime::new(runtime),
+        runtime: GrpcRuntime::new(runtime, UnstableToken),
         work_scheduler: work_scheduler.clone(),
     };
     let dns_opts = DnsOptions {
         min_resolution_interval: get_min_resolution_interval(),
         resolving_timeout: DEFAULT_TEST_SHORT_TIMEOUT,
-        backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+        backoff: ExponentialBackoff::default(),
         host: "grpc.io".to_string(),
         port: 1234,
     };
@@ -355,7 +356,7 @@ pub(crate) async fn rate_limit() {
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: default_runtime(),
+        runtime: test_runtime(),
         work_scheduler: work_scheduler.clone(),
     };
     let dns_client = opts
@@ -365,7 +366,7 @@ pub(crate) async fn rate_limit() {
     let dns_opts = DnsOptions {
         min_resolution_interval: Duration::from_secs(20),
         resolving_timeout: get_resolving_timeout(),
-        backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+        backoff: ExponentialBackoff::default(),
         host: "localhost".to_string(),
         port: 1234,
     };
@@ -386,7 +387,7 @@ pub(crate) async fn rate_limit() {
             _ = work_rx.recv() => {
                 panic!("Received unexpected work request from resolver");
             }
-            _ = tokio::time::sleep(DEFAULT_TEST_SHORT_TIMEOUT) => {
+            _ = test_runtime().sleep(DEFAULT_TEST_SHORT_TIMEOUT) => {
                 println!("No work requested from resolver.");
             }
         };
@@ -398,13 +399,13 @@ pub(crate) async fn re_resolution_after_success() {
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: default_runtime(),
+        runtime: test_runtime(),
         work_scheduler: work_scheduler.clone(),
     };
     let dns_opts = DnsOptions {
         min_resolution_interval: Duration::from_millis(1),
         resolving_timeout: get_resolving_timeout(),
-        backoff_config: DEFAULT_EXPONENTIAL_CONFIG,
+        backoff: ExponentialBackoff::default(),
         host: "localhost".to_string(),
         port: 1234,
     };
@@ -435,19 +436,20 @@ pub(crate) async fn backoff_on_error() {
     let (work_scheduler, mut work_rx) = TestWorkScheduler::new_pair();
     let opts = ResolverOptions {
         authority: "ignored".to_string(),
-        runtime: default_runtime(),
+        runtime: test_runtime(),
         work_scheduler: work_scheduler.clone(),
     };
     let dns_opts = DnsOptions {
         min_resolution_interval: Duration::from_millis(1),
         resolving_timeout: get_resolving_timeout(),
         // Speed up the backoffs to make the test run faster.
-        backoff_config: BackoffConfig {
+        backoff: ExponentialBackoff::new(BackoffConfig {
             base_delay: Duration::from_millis(1),
             multiplier: 1.0,
             jitter: 0.0,
             max_delay: Duration::from_millis(1),
-        },
+        })
+        .unwrap(),
         host: "localhost".to_string(),
         port: 1234,
     };
@@ -483,7 +485,7 @@ pub(crate) async fn backoff_on_error() {
         _ = work_rx.recv() => {
             panic!("Received unexpected work request from resolver.");
         }
-        _ = tokio::time::sleep(DEFAULT_TEST_SHORT_TIMEOUT) => {
+        _ = test_runtime().sleep(DEFAULT_TEST_SHORT_TIMEOUT) => {
             println!("No event received from resolver.");
         }
     };

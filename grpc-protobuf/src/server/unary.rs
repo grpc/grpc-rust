@@ -22,14 +22,13 @@
  *
  */
 
-use grpc::async_trait;
 use grpc::server::CallOptions;
-use grpc::server::DynHandle;
-use grpc::server::DynRecvStream;
-use grpc::server::DynSendStream;
+use grpc::server::Handle;
+use grpc::server::RecvStream;
 use grpc::server::RequestHeaders;
 use grpc::server::ResponseStreamItem;
 use grpc::server::SendOptions;
+use grpc::server::SendStream;
 use grpc::server::Trailers;
 use protobuf::AsMut;
 use protobuf::AsView;
@@ -80,24 +79,23 @@ impl<M> UnaryAdapter<M> {
     }
 }
 
-#[async_trait]
-impl<M> DynHandle for UnaryAdapter<M>
+impl<M> Handle for UnaryAdapter<M>
 where
     M: UnaryMethod,
 {
-    async fn dyn_handle(
+    async fn handle(
         &self,
         _headers: RequestHeaders,
         _options: CallOptions,
-        tx: &mut dyn DynSendStream,
-        mut rx: Box<dyn DynRecvStream>,
+        tx: &mut impl SendStream,
+        mut rx: impl RecvStream + 'static,
     ) -> Trailers {
         // TODO: Allocate both the request and response messages together in an
         // arena.
         let mut req = <M::Request as Default>::default();
         let mut resp = <M::Response as Default>::default();
 
-        match rx.dyn_next(&mut ProtoRecvMessage::from_mut(&mut req)).await {
+        match rx.recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
             None => {
                 return trailers_from_status(Err(ServerStatusError::new(
                     StatusCodeError::Internal,
@@ -113,7 +111,7 @@ where
             Some(Ok(_)) => {}
         }
 
-        match rx.dyn_next(&mut ProtoRecvMessage::from_mut(&mut req)).await {
+        match rx.recv(&mut ProtoRecvMessage::from_mut(&mut req)).await {
             None => {}
             Some(Err(_)) => {
                 return trailers_from_status(Err(ServerStatusError::new(
@@ -140,9 +138,7 @@ where
             let mut options = SendOptions::default();
             options.final_msg = true;
 
-            let _ = tx
-                .dyn_send(ResponseStreamItem::Message(&send), options)
-                .await;
+            let _ = tx.send(ResponseStreamItem::Message(&send), options).await;
         }
 
         trailers_from_status(status)
@@ -156,9 +152,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use grpc::core::Address;
+    use grpc::core::ArcAddress;
     use grpc::core::ConnectionInfo;
     use grpc::core::RecvMessage;
+    use grpc::core::StreamEnded;
+    use grpc::core::StreamError;
+    use grpc::core::UnixAddress;
     use grpc::credentials::SecurityInfo;
     use grpc::server::RecvStream;
     use grpc::server::SendStream;
@@ -191,17 +190,17 @@ mod tests {
             &mut self,
             _item: ResponseStreamItem<'a>,
             _options: SendOptions,
-        ) -> Result<(), ()> {
+        ) -> Result<(), StreamEnded> {
             Ok(())
         }
     }
 
     struct MockRecvStream {
-        items: VecDeque<Option<Result<(), ()>>>,
+        items: VecDeque<Option<Result<(), StreamError>>>,
     }
 
     impl MockRecvStream {
-        fn new(items: impl IntoIterator<Item = Option<Result<(), ()>>>) -> Self {
+        fn new(items: impl IntoIterator<Item = Option<Result<(), StreamError>>>) -> Self {
             Self {
                 items: items.into_iter().collect(),
             }
@@ -209,31 +208,31 @@ mod tests {
     }
 
     impl RecvStream for MockRecvStream {
-        async fn next(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), ()>> {
+        async fn recv(&mut self, _msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
             self.items.pop_front().unwrap_or(None)
         }
     }
 
     async fn run_test(
         called: &Arc<AtomicBool>,
-        items: impl IntoIterator<Item = Option<Result<(), ()>>>,
+        items: impl IntoIterator<Item = Option<Result<(), StreamError>>>,
     ) -> Trailers {
         let adapter = UnaryAdapter::new(TestUnaryMethod {
             called: called.clone(),
         });
 
         let connection_info = ConnectionInfo::new(
-            Address::default(),
-            Address::default(),
+            ArcAddress::new(UnixAddress::unnamed()),
+            ArcAddress::new(UnixAddress::unnamed()),
             SecurityInfo::new(""),
         );
         let headers = RequestHeaders::new("/test.TestService/TestMethod", connection_info);
 
         let mut tx = MockSendStream;
-        let rx: Box<dyn DynRecvStream> = Box::new(MockRecvStream::new(items));
+        let rx = MockRecvStream::new(items);
 
         adapter
-            .dyn_handle(headers, CallOptions::default(), &mut tx, rx)
+            .handle(headers, CallOptions::default(), &mut tx, rx)
             .await
     }
 
@@ -274,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn test_unary_stream_failure_on_first_message_returns_error() {
         let called = Arc::new(AtomicBool::new(false));
-        let trailers = run_test(&called, [Some(Err(()))]).await;
+        let trailers = run_test(&called, [Some(Err(StreamError))]).await;
 
         let status = trailers
             .status()
@@ -291,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn test_unary_stream_failure_on_second_message_returns_error() {
         let called = Arc::new(AtomicBool::new(false));
-        let trailers = run_test(&called, [Some(Ok(())), Some(Err(()))]).await;
+        let trailers = run_test(&called, [Some(Ok(())), Some(Err(StreamError))]).await;
 
         let status = trailers
             .status()

@@ -30,6 +30,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::StatusCodeError;
 use crate::StatusError;
 use crate::client::RequestHeaders;
 use crate::client::boxed::ArcInterceptor;
@@ -102,6 +103,27 @@ impl ConfigSelector for DefaultConfigSelector {
         // TODO: Return a MethodConfig derived from the channel's default
         // service config.
         Ok(RpcConfig::default())
+    }
+}
+
+/// A config selector that fails every RPC with UNAVAILABLE.
+#[derive(Debug)]
+pub(crate) struct FailingConfigSelector {
+    error: String,
+}
+
+impl FailingConfigSelector {
+    pub(crate) fn new(error: String) -> Self {
+        Self { error }
+    }
+}
+
+impl ConfigSelector for FailingConfigSelector {
+    fn select_config(&self, _options: SelectConfigOptions<'_>) -> Result<RpcConfig, StatusError> {
+        Err(StatusError::new(
+            StatusCodeError::Unavailable,
+            self.error.clone(),
+        ))
     }
 }
 

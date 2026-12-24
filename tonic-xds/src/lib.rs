@@ -349,7 +349,7 @@ pub use client::retry::{
     GrpcRetryClassifierFactory, RetryClassifier, RetryClassifierFactory, RetryOutcome,
     is_retryable_connection_error,
 };
-pub use client::route::PreRouteInterceptor;
+pub use client::route::{PreRouteContext, PreRouteInterceptor};
 pub use common::async_util::BoxFuture;
 pub use csds::CsdsService;
 pub use shared_http_body::SharedBody;

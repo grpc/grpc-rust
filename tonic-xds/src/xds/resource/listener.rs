@@ -37,7 +37,7 @@ use xds_client::resource::TypeUrl;
 use xds_client::{Error, Resource};
 
 use super::proto_duration;
-use super::route_config::RouteConfigResource;
+use super::route_config::{RouteConfigMetadata, RouteConfigResource};
 
 /// How the listener obtains its route configuration.
 #[derive(Debug)]
@@ -56,6 +56,8 @@ pub(crate) enum RouteSource {
 pub(crate) struct ListenerResource {
     pub name: String,
     pub route_source: RouteSource,
+    /// Listener-level metadata, shared with every snapshot using this listener.
+    pub metadata: Arc<RouteConfigMetadata>,
     /// gRFC A31 default max stream duration from
     /// `HttpConnectionManager.common_http_protocol_options.max_stream_duration`,
     /// applied to routes that set no `RouteAction.max_stream_duration`. `None`
@@ -113,29 +115,32 @@ impl Resource for ListenerResource {
             Error::Validation("HttpConnectionManager missing route_specifier".into())
         })?;
 
-        match route_specifier {
+        let route_source = match route_specifier {
             RouteSpecifier::Rds(rds) => {
                 if rds.route_config_name.is_empty() {
                     return Err(Error::Validation("RDS route_config_name is empty".into()));
                 }
-                Ok(ListenerResource {
-                    name,
-                    route_source: RouteSource::Rds(rds.route_config_name),
-                    max_stream_duration,
-                })
+                RouteSource::Rds(rds.route_config_name)
             }
             RouteSpecifier::RouteConfig(route_config) => {
-                let validated = RouteConfigResource::validate(route_config)?;
-                Ok(ListenerResource {
-                    name,
-                    route_source: RouteSource::Inline(Arc::new(validated)),
-                    max_stream_duration,
-                })
+                RouteSource::Inline(Arc::new(RouteConfigResource::validate(route_config)?))
             }
-            RouteSpecifier::ScopedRoutes(_) => Err(Error::Validation(
-                "scoped_routes not supported for gRPC".into(),
-            )),
-        }
+            RouteSpecifier::ScopedRoutes(_) => {
+                return Err(Error::Validation(
+                    "scoped_routes not supported for gRPC".into(),
+                ));
+            }
+        };
+        let metadata = message
+            .metadata
+            .map(RouteConfigMetadata::from_proto)
+            .unwrap_or_default();
+        Ok(ListenerResource {
+            name,
+            route_source,
+            metadata: Arc::new(metadata),
+            max_stream_duration,
+        })
     }
 }
 

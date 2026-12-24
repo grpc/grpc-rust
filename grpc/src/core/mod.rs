@@ -33,23 +33,33 @@
 //!
 //! # Key Concepts
 //!
+//! - **[`Address`]:** Trait representing network addresses (with built-in
+//!   [`TcpAddress`] and [`UnixAddress`]), passed around type-erased as
+//!   [`ArcAddress`].
+//! - **[`ConnectionInfo`]:** Local/remote addresses and security info for an
+//!   established connection.
 //! - **[`SendMessage`] / [`RecvMessage`]:** Traits for encoding and decoding
 //!   messages.
 //! - **[`StreamEnded`]:** Returned when sending on a stream that has ended.
 //! - **[`StreamError`]:** Returned when receiving on a server stream that
 //!   terminated early.
 
+mod address;
+
 use std::any::TypeId;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
-use std::hash::Hash;
 
 use bytes::Buf;
 
-use crate::attributes::Attributes;
-use crate::byte_str::ByteStr;
 use crate::credentials::SecurityInfo;
+pub use address::Address;
+pub use address::ArcAddress;
+pub(crate) use address::HttpProxyAddress;
+pub(crate) use address::ProxyOptions;
+pub use address::TcpAddress;
+pub use address::UnixAddress;
 
 /// Represents a message sent by either a client or a server.
 pub trait SendMessage: Send + Sync {
@@ -229,51 +239,20 @@ mod downcast_tests;
 #[cfg(doctest)]
 mod downcast_compile_fail;
 
-/// An Address is an identifier that indicates how to connect to a server.
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Address {
-    /// The network type is used to identify what kind of transport to create
-    /// when connecting to this address.  Typically TCP_IP_ADDRESS_TYPE.
-    pub network_type: &'static str,
-
-    /// The address itself is passed to the transport in order to create a
-    /// connection to it.
-    pub address: ByteStr,
-
-    /// Attributes contains arbitrary data about this address intended for
-    /// consumption by the subchannel.
-    pub attributes: Attributes,
-}
-
-impl Hash for Address {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.network_type.hash(state);
-        self.address.hash(state);
-    }
-}
-
-impl Display for Address {
-    #[allow(clippy::to_string_in_format_args)]
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(f, "{}:{}", self.network_type, self.address.to_string())
-    }
-}
-
 /// Information about the connection to the RPC's peer (from the client/server
 /// pair).
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
-    local_address: Address,
-    remote_address: Address,
+    local_address: ArcAddress,
+    remote_address: ArcAddress,
     security_info: SecurityInfo,
 }
 
 impl ConnectionInfo {
     /// Constructs a new instance with the given fields.
     pub fn new(
-        local_address: Address,
-        remote_address: Address,
+        local_address: ArcAddress,
+        remote_address: ArcAddress,
         security_info: SecurityInfo,
     ) -> Self {
         Self {
@@ -284,12 +263,12 @@ impl ConnectionInfo {
     }
 
     /// Returns the connection's local address.
-    pub fn local_address(&self) -> &Address {
+    pub fn local_address(&self) -> &ArcAddress {
         &self.local_address
     }
 
     /// Returns the peer's address.
-    pub fn remote_address(&self) -> &Address {
+    pub fn remote_address(&self) -> &ArcAddress {
         &self.remote_address
     }
 
@@ -301,17 +280,10 @@ impl ConnectionInfo {
 
 #[cfg(test)]
 pub(crate) fn test_connection_info() -> ConnectionInfo {
+    let addr = ArcAddress::new(UnixAddress::unnamed());
     ConnectionInfo {
-        local_address: Address {
-            network_type: "",
-            address: ByteStr::default(),
-            attributes: Attributes::new(),
-        },
-        remote_address: Address {
-            network_type: "",
-            address: ByteStr::default(),
-            attributes: Attributes::new(),
-        },
+        local_address: addr.clone(),
+        remote_address: addr,
         security_info: SecurityInfo::new(""),
     }
 }

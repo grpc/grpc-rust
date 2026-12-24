@@ -46,3 +46,4 @@ grpc-protobuf-build = { workspace = true }
 protoc-gen-grpc-rust = { workspace = true, optional = true }
 
 [lints]
+workspace = true

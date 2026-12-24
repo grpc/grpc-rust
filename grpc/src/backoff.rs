@@ -52,7 +52,7 @@ pub struct ExponentialBackoff {
 }
 
 /// This is a backoff configuration with the default values specified
-/// at https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md.
+/// at <https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md>.
 const DEFAULT_EXPONENTIAL_CONFIG: BackoffConfig = BackoffConfig {
     base_delay: Duration::from_secs(1),
     multiplier: 1.6,
@@ -117,11 +117,7 @@ impl Default for ExponentialBackoff {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use crate::client::name_resolution::backoff::BackoffConfig;
-    use crate::client::name_resolution::backoff::DEFAULT_EXPONENTIAL_CONFIG;
-    use crate::client::name_resolution::backoff::ExponentialBackoff;
+    use super::*;
 
     // Epsilon for floating point comparisons if needed, though Duration
     // comparisons are often better.

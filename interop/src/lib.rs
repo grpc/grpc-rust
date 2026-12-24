@@ -31,12 +31,12 @@ pub mod server_prost;
 pub mod server_protobuf;
 
 pub mod pb {
-    #![allow(dead_code, unused_imports, clippy::all)]
+    #![allow(dead_code, clippy::all)]
     include!(concat!(env!("OUT_DIR"), "/grpc.testing.rs"));
 }
 
 pub mod grpc_pb {
-    #![allow(dead_code, unused_imports, clippy::all)]
+    #![allow(dead_code)]
     grpc::include_proto!("grpc/testing", "test");
 }
 

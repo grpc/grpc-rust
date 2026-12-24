@@ -261,18 +261,14 @@ mod tests {
     use http::Request;
 
     use super::*;
-    use crate::attributes::Attributes;
-    use crate::core::Address;
+    use crate::core::ArcAddress;
+    use crate::core::TcpAddress;
     use crate::credentials::SecurityInfo;
     use crate::credentials::SecurityLevel;
     use crate::rt::test_runtime;
 
     fn test_connection_info() -> ConnectionInfo {
-        let addr = Address {
-            network_type: "tcp",
-            address: "127.0.0.1:50051".to_string().into(),
-            attributes: Attributes::new(),
-        };
+        let addr = ArcAddress::new(TcpAddress::new("127.0.0.1:50051".parse().unwrap()));
         ConnectionInfo::new(
             addr.clone(),
             addr,

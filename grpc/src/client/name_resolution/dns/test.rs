@@ -28,11 +28,11 @@ use std::time::Duration;
 
 use url::Host;
 
+use crate::backoff::BackoffConfig;
+use crate::backoff::ExponentialBackoff;
 use crate::client::name_resolution::Resolver;
 use crate::client::name_resolution::ResolverOptions;
 use crate::client::name_resolution::Target;
-use crate::client::name_resolution::backoff::BackoffConfig;
-use crate::client::name_resolution::backoff::ExponentialBackoff;
 use crate::client::name_resolution::dns::DnsOptions;
 use crate::client::name_resolution::dns::DnsResolver;
 use crate::client::name_resolution::dns::HostPort;

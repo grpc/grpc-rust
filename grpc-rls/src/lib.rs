@@ -47,7 +47,16 @@ mod cache;
     not(test),
     expect(
         dead_code,
-        reason = "no caller until the RLS LB policy config and picker are implemented."
+        reason = "no caller until the RLS LB policy is implemented."
+    )
+)]
+mod config;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the RLS LB policy picker is implemented."
     )
 )]
 mod keys;
@@ -56,18 +65,7 @@ mod keys;
 /// `RouteLookupService` client stub for the `grpc.lookup.v1` package. They are
 /// an implementation detail consumed only within grpc-rls. The blanket `allow`
 /// covers machine-generated code, which `build.rs` writes into `OUT_DIR`.
-#[allow(
-    missing_docs,
-    missing_debug_implementations,
-    unreachable_pub,
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals,
-    unused,
-    clippy::all,
-    // Denied by the workspace lints but not covered by `clippy::all`.
-    clippy::uninlined_format_args
-)]
+#[allow(missing_docs, missing_debug_implementations, dead_code)]
 mod generated {
     grpc::include_proto!("grpc/lookup/v1", "rls");
 }

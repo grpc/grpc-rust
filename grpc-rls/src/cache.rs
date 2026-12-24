@@ -33,7 +33,7 @@ use std::fmt;
 use std::time::Duration;
 use std::time::Instant;
 
-use grpc::__internal::client::name_resolution::backoff::ExponentialBackoff;
+use grpc::__internal::backoff::ExponentialBackoff;
 use grpc::StatusError;
 use lru::LruCache;
 
@@ -468,7 +468,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use grpc::__internal::client::name_resolution::backoff::BackoffConfig;
+    use grpc::__internal::backoff::BackoffConfig;
     use grpc::StatusCodeError;
     use grpc::metadata::MetadataMap;
     use serde_json::json;

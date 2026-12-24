@@ -35,8 +35,10 @@ use arc_swap::ArcSwap;
 use tokio::sync::Notify;
 use tokio::sync::SetOnce;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::StatusError;
+use crate::backoff::ExponentialBackoff;
 use crate::client::CallOptions;
 use crate::client::ConnectivityState;
 use crate::client::Invoke;
@@ -70,6 +72,7 @@ use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel_sharing::SubchannelSharing;
 use crate::client::load_balancing::{self};
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
@@ -85,11 +88,10 @@ use crate::client::service_config::ServiceConfig;
 use crate::client::stream_util::CompletionRecvStream;
 use crate::client::stream_util::FailingRecvStream;
 use crate::client::subchannel::InternalSubchannel;
-use crate::client::subchannel::NopBackoff;
+use crate::client::transport::ArcTransport;
 use crate::client::transport::GLOBAL_TRANSPORT_REGISTRY;
 use crate::client::transport::SecurityOpts;
 use crate::client::transport::TransportRegistry;
-use crate::core::Address;
 use crate::core::RecvMessage;
 use crate::core::SendMessage;
 use crate::core::StreamEnded;
@@ -606,6 +608,9 @@ struct ResolverChannelController {
     lb_work_scheduler: Arc<LbWorkScheduler>,
     lb_channel_controller: LbChannelController,
     config_selector: SharedConfigSelector,
+    /// The health checking service name from the service config.  Subchannels
+    /// are given receivers for their health check providers.
+    health_service_name_tx: watch::Sender<Option<String>>,
 }
 
 impl ResolverChannelController {
@@ -617,12 +622,14 @@ impl ResolverChannelController {
         config_selector: SharedConfigSelector,
     ) -> Self {
         let lb_work_scheduler = Arc::new(LbWorkScheduler { wqtx: wqtx.clone() });
+        let (health_service_name_tx, health_service_name_rx) = watch::channel(None);
         let lb_channel_controller = LbChannelController {
             lb_work_scheduler: lb_work_scheduler.clone(),
             transport_registry: GLOBAL_TRANSPORT_REGISTRY.clone(),
             lb_watcher,
             runtime: runtime.clone(),
             security_opts,
+            health_service_name_rx,
         };
         Self {
             lb_policy: SubchannelSharing::new(
@@ -634,6 +641,7 @@ impl ResolverChannelController {
             wqtx: wqtx.clone(),
             runtime: runtime.clone(),
             config_selector,
+            health_service_name_tx,
         }
     }
 }
@@ -681,28 +689,28 @@ struct LbChannelController {
     lb_watcher: Arc<Watcher<LbState>>,
     runtime: GrpcRuntime, // For creating subchannels
     security_opts: SecurityOpts,
+    health_service_name_rx: watch::Receiver<Option<String>>, // For creating subchannels
 }
 
 impl load_balancing::ChannelController for LbChannelController {
     fn new_subchannel(
         &mut self,
-        address: &Address,
+        address: &EndpointAddress,
         work_scheduler: Arc<dyn WorkScheduler>,
     ) -> (Arc<dyn Subchannel>, SubchannelState) {
         let transport = self
             .transport_registry
-            .get_transport(address.network_type)
-            .unwrap();
+            .get_transport(&address.address)
+            .unwrap_or_else(ArcTransport::failing);
         (
             InternalSubchannel::new_arc(
                 address.clone(),
                 transport,
-                Arc::new(NopBackoff {
-                    runtime: self.runtime.clone(),
-                }),
+                ExponentialBackoff::default(),
                 self.runtime.clone(),
                 self.security_opts.clone(),
                 work_scheduler,
+                self.health_service_name_rx.clone(),
             ),
             SubchannelState::idle(),
         )
@@ -1278,11 +1286,9 @@ mod tests {
         resolver
             .update(ResolverUpdate {
                 endpoints: Ok(vec![Endpoint {
-                    addresses: vec![Address {
-                        network_type: name_resolution::TCP_IP_NETWORK_TYPE,
-                        address: "127.0.0.1:1".to_string().into(),
-                        ..Default::default()
-                    }],
+                    addresses: vec![EndpointAddress::new(crate::core::TcpAddress::new(
+                        "127.0.0.1:1".parse().unwrap(),
+                    ))],
                     ..Default::default()
                 }]),
                 service_config: Ok(Some(
@@ -1296,6 +1302,64 @@ mod tests {
             .await
             .unwrap();
         channel
+    }
+
+    // A subchannel for an address of a type with no registered transport
+    // reports TRANSIENT_FAILURE, failing RPCs, instead of panicking the
+    // channel.
+    #[tokio::test]
+    async fn address_without_transport_fails_rpcs() {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct UnknownAddress;
+        impl std::fmt::Display for UnknownAddress {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("unknown")
+            }
+        }
+        impl crate::core::Address for UnknownAddress {}
+
+        let runtime = test_runtime();
+        let (scheme, mut resolver_rx) = FakeResolverBuilder::register();
+        let mut channel = Channel::builder(
+            format!("{scheme}:///unused"),
+            Arc::new(LocalChannelCredentials::new()),
+            runtime.clone(),
+        )
+        .build();
+        channel.get_state(true);
+        let resolver = runtime
+            .timeout(Duration::from_secs(5), resolver_rx.recv())
+            .await
+            .expect("timed out waiting for the channel to build its resolver")
+            .unwrap();
+        resolver
+            .update(ResolverUpdate {
+                endpoints: Ok(vec![Endpoint {
+                    addresses: vec![EndpointAddress::new(UnknownAddress)],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let (_tx, mut rx) = runtime
+            .timeout(
+                Duration::from_secs(5),
+                channel.invoke(RequestHeaders::new(), CallOptions::default()),
+            )
+            .await
+            .expect("the RPC should fail");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        let err = trailers.status().as_ref().unwrap_err();
+        assert_eq!(err.code(), StatusCodeError::Unavailable);
+        assert!(
+            err.message().contains("no transport found"),
+            "unexpected error: {}",
+            err.message()
+        );
     }
 
     // A pick of a subchannel that is no longer READY (the LB policy hasn't

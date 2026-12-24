@@ -28,3 +28,4 @@ default = ["build-plugin"]
 build-plugin = ["protoc-gen-grpc-rust"]
 
 [lints]
+workspace = true

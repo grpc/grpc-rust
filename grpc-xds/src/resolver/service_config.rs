@@ -38,7 +38,7 @@ const CLUSTER_MANAGER_POLICY_NAME: &str = "xds_cluster_manager_experimental";
 const CDS_POLICY_NAME: &str = "cds_experimental";
 
 /// Returns a service config that uses the cluster manager policy, with one
-/// child per cluster in `clusters` named "cluster:<name>", whose child policy
+/// child per cluster in `clusters` named `"cluster:<name>"`, whose child policy
 /// is CDS for that cluster.
 pub(super) fn cds_cluster_manager_service_config<'a>(
     clusters: impl IntoIterator<Item = &'a str>,

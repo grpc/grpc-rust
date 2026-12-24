@@ -14,11 +14,8 @@ categories = ["web-programming", "network-programming", "asynchronous"]
 rust-version = { workspace = true }
 edition = "2024"
 
-[lints.clippy]
-elidable_lifetime_names = "deny"
-semicolon_if_nothing_returned = "deny"
-unnecessary_semicolon = "deny"
-disallowed_methods = "deny"
+[lints]
+workspace = true
 
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [

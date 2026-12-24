@@ -341,8 +341,8 @@ hyper-util = { workspace = true, optional = true }
 listenfd = { workspace = true, optional = true }
 bytes = { workspace = true, default-features = true, optional = true }
 h2 = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, features = ["ring", "tls12"], optional = true }
-hyper-rustls = { workspace = true, features = ["http2", "ring", "tls12"], optional = true }
+tokio-rustls = { workspace = true, features = ["aws-lc-rs", "tls12"], optional = true }
+hyper-rustls = { workspace = true, features = ["http2", "aws-lc-rs", "tls12"], optional = true }
 tower-http = { workspace = true, optional = true }
 grpc-google-cloud-auth = { workspace = true, optional = true }
 grpc-protobuf = { workspace = true, optional = true }
@@ -360,3 +360,4 @@ protoc-gen-grpc-rust = { workspace = true, optional = true }
 protobuf-well-known-types = { workspace = true }
 
 [lints]
+workspace = true

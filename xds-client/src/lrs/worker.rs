@@ -248,10 +248,14 @@ where
     }
 
     /// Runs a single `StreamLoadStats` stream until it fails or `self.shutdown`
-    /// fires. On shutdown, if a config was received, finishes any in-flight
-    /// report, sends any loads recorded since the previous report, half-closes
-    /// the stream, and waits up to [`FINAL_REPORT_TIMEOUT`] for the server to
-    /// end it before cancelling.
+    /// fires.
+    ///
+    /// On shutdown, if a config was received and there is a report in flight or
+    /// new load to report, finishes sending them, half-closes the stream, and
+    /// waits up to [`FINAL_REPORT_TIMEOUT`] for the server to end it before
+    /// cancelling. Otherwise, drops the stream right away. That may discard a
+    /// periodic report that was just handed to the transport, which is
+    /// acceptable as reporting is best-effort.
     async fn run_stream(
         &mut self,
         stream_tx: <TB::Transport as Transport>::Sender,
@@ -499,12 +503,11 @@ mod tests {
             servers: mpsc::UnboundedReceiver<MockServer>,
         ) -> Self {
             let node = Node::new("test", "1.0").with_id("node-1");
-            let retry_policy = RetryPolicy::default()
+            let mut builder = LrsClient::builder(node, transport_builder, ProstCodec, TokioRuntime);
+            builder.retry_policy = RetryPolicy::default()
                 .with_jitter(0.0)
                 .expect("valid jitter");
-            let client = LrsClient::builder(node, transport_builder, ProstCodec, TokioRuntime)
-                .with_retry_policy(retry_policy)
-                .build();
+            let client = builder.build();
             Self { client, servers }
         }
 

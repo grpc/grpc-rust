@@ -73,17 +73,17 @@ pub trait LrsCodec: Send + Sync + 'static {
     fn decode_load_stats_response(&self, bytes: Bytes) -> Result<LoadStatsResponse>;
 }
 
-/// Builder for [`LrsClient`].
+/// Builder for [`LrsClient`], created with [`LrsClient::builder`].
 #[derive(Debug)]
 pub struct LrsClientBuilder<TB, C, R> {
     /// Identity of the client application reporting load to the LRS server.
     node: Node,
 
     /// Used to connect to the LRS server.
-    transport_builder: TB,
+    transport_builder: Arc<TB>,
 
     /// Used to encode/decode LRS messages.
-    codec: C,
+    codec: Arc<C>,
 
     /// Used to spawn background tasks, and measure time.
     runtime: R,
@@ -98,24 +98,14 @@ where
     C: LrsCodec,
     R: Runtime,
 {
-    /// Create a new builder with the given node, transport builder, codec, and runtime.
-    pub fn new(node: Node, transport_builder: TB, codec: C, runtime: R) -> Self {
+    fn new(node: Node, transport_builder: TB, codec: C, runtime: R) -> Self {
         Self {
             node,
-            transport_builder,
-            codec,
+            transport_builder: Arc::new(transport_builder),
+            codec: Arc::new(codec),
             runtime,
             retry_policy: RetryPolicy::default(),
         }
-    }
-
-    /// Set the retry policy for reconnecting to LRS servers after stream
-    /// failures.
-    ///
-    /// Defaults to [`RetryPolicy::default`] (gRFC A6).
-    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
-        self.retry_policy = retry_policy;
-        self
     }
 
     /// Build the client.
@@ -123,32 +113,38 @@ where
     /// No background task is started until
     /// [`load_store`](LrsClient::load_store) is called.
     pub fn build(self) -> LrsClient {
-        let Self {
-            node,
-            transport_builder,
-            codec,
-            runtime,
-            retry_policy,
-        } = self;
-        let transport_builder = Arc::new(transport_builder);
-        let codec = Arc::new(codec);
-        let spawn = move |server: &ServerConfig, turn: Arc<AsyncMutex<()>>| {
-            spawn_worker(WorkerConfig {
-                server: server.clone(),
-                node: node.clone(),
-                transport_builder: transport_builder.clone(),
-                codec: codec.clone(),
-                runtime: runtime.clone(),
-                retry_policy: retry_policy.clone(),
-                turn,
-            })
-        };
         LrsClient {
             inner: Arc::new(LrsClientInner {
                 workers: Mutex::new(HashMap::new()),
-                spawn: Box::new(spawn),
+                spawner: Box::new(self),
             }),
         }
+    }
+}
+
+/// Spawns workers, hiding the transport builder, codec, and runtime types from
+/// [`LrsClient`].
+trait SpawnWorker: Send + Sync {
+    /// Spawns the worker for `server`, and returns its first `LoadStore`.
+    fn spawn(&self, server: &ServerConfig, turn: Arc<AsyncMutex<()>>) -> LoadStore;
+}
+
+impl<TB, C, R> SpawnWorker for LrsClientBuilder<TB, C, R>
+where
+    TB: TransportBuilder,
+    C: LrsCodec,
+    R: Runtime,
+{
+    fn spawn(&self, server: &ServerConfig, turn: Arc<AsyncMutex<()>>) -> LoadStore {
+        spawn_worker(WorkerConfig {
+            server: server.clone(),
+            node: self.node.clone(),
+            transport_builder: self.transport_builder.clone(),
+            codec: self.codec.clone(),
+            runtime: self.runtime.clone(),
+            retry_policy: self.retry_policy.clone(),
+            turn,
+        })
     }
 }
 
@@ -177,14 +173,11 @@ struct WorkerEntry {
     turn: Weak<AsyncMutex<()>>,
 }
 
-type SpawnWorker = Box<dyn Fn(&ServerConfig, Arc<AsyncMutex<()>>) -> LoadStore + Send + Sync>;
-
 struct LrsClientInner {
     /// Active or draining workers, by server URI.
     workers: Mutex<HashMap<String, WorkerEntry>>,
 
-    /// Spawns the worker for a server, and returns its first `LoadStore`.
-    spawn: SpawnWorker,
+    spawner: Box<dyn SpawnWorker>,
 }
 
 /// Prints only the address of the worker map, which identifies the client,
@@ -240,7 +233,7 @@ impl LrsClient {
         // without polling it while callers still hold the store.
         workers.retain(|_, entry| entry.store.strong_count() > 0 || entry.turn.strong_count() > 0);
         let turn = existing_turn.unwrap_or_default();
-        let load_store = (self.inner.spawn)(server, turn.clone());
+        let load_store = self.inner.spawner.spawn(server, turn.clone());
         workers.insert(
             server.uri().to_owned(),
             WorkerEntry {

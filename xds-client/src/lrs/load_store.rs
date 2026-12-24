@@ -83,9 +83,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// Reporting to the server continues while any `LoadStore` for it, or any
 /// recorder or [`CallTracker`] created from one, exists, so that calls in
-/// progress when the last `LoadStore` is dropped are still reported. Recorders
-/// still work if reporting stops abnormally (for example, if the worker task
-/// panics), but their loads are never reported.
+/// progress when the last `LoadStore` is dropped can still be reported.
+///
+/// Reporting is best-effort. When the last of these is dropped, any unreported
+/// loads are lost if the server hasn't responded on the current stream yet.
+/// This can affect short-lived `LoadStore`s, especially those created while a
+/// previous worker for the same server is still sending its final report.
+///
+/// Recorders still work if reporting stops abnormally (for example, if the
+/// worker task panics), but their loads are never reported.
 #[derive(Debug, Clone)]
 pub struct LoadStore {
     inner: Arc<LoadStoreInner>,

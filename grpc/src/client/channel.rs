@@ -26,7 +26,6 @@
 
 use core::panic;
 use std::error::Error;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -73,6 +72,7 @@ use crate::client::load_balancing::subchannel::SubchannelState;
 use crate::client::load_balancing::subchannel_sharing::SubchannelSharing;
 use crate::client::load_balancing::{self};
 use crate::client::name_resolution::EndpointAddress;
+use crate::client::name_resolution::NopResolver;
 use crate::client::name_resolution::ResolverBuilder;
 use crate::client::name_resolution::ResolverUpdate;
 use crate::client::name_resolution::Target;
@@ -127,11 +127,9 @@ impl Channel {
     ///
     /// The [target name](https://github.com/grpc/grpc/blob/master/doc/naming.md)
     /// is a fully qualified, self contained URI defined by [rfc3986](https://datatracker.ietf.org/doc/html/rfc3986).
-    /// The target's scheme determines the name resolver used. If none is
-    /// detected the default name resolver ("dns") is used, unless overridden
-    /// by the user. Valid examples of target names include:
+    /// The target's scheme determines the name resolver used. Valid examples of
+    /// target names include:
     ///
-    /// "foo.googleapis.com:8080"
     /// "dns:///foo.googleapis.com:8080"
     /// "dns:///foo.googleapis.com"
     /// "dns:///10.0.0.213:8080"
@@ -139,6 +137,10 @@ impl Channel {
     /// "dns://8.8.8.8/foo.googleapis.com:8080"
     /// "dns://8.8.8.8/foo.googleapis.com"
     /// "zookeeper://zk.example.com:9900/example_service"
+    ///
+    /// If the target is not a valid URI, or no name resolver is registered for
+    /// its scheme, the channel is still created, but its RPCs fail with an
+    /// `UNAVAILABLE` status describing the problem.
     ///
     /// Credentials must implement the [`ChannelCredentials`] trait.
     ///
@@ -273,27 +275,25 @@ impl ChannelBuilder {
         // The design of PersistentChannel and how and where it is initialized
         // will be finalized with the 'Internal Channel Design' with
         // consideration for:
-        // - error handling (inc. always-failing resolvers due to invalid targets))
+        // - error handling
         // - testing (inc. credential and transport configuration)
 
-        // TODO(nathanielford): Return errors here instead of panicking.
-        let target = Target::from_str(self.target.as_str()).unwrap();
-        let resolver_builder = global_registry().get(target.scheme()).unwrap();
-        let resolver_builder = proxy_resolver::Builder::new_arc(resolver_builder);
+        let resolver_config = ResolverConfig::from_target(&self.target);
 
-        let authority = self
-            .authority
-            .unwrap_or_else(|| resolver_builder.default_authority(&target).to_owned());
+        let authority = self.authority.unwrap_or_else(|| match &resolver_config {
+            Ok(config) => config.builder.default_authority(&config.target),
+            // Never used: a channel without a resolver makes no connections.
+            Err(_) => String::new(),
+        });
         let security_opts = SecurityOpts {
             credentials: self.credentials,
             authority: Authority::from_host_port_str(&authority),
             handshake_info: ClientHandshakeInfo::default(),
         };
         let active_channel_builder = ActiveChannelBuilder {
-            target,
             security_opts,
             runtime: self.runtime.clone(),
-            resolver_builder,
+            resolver_config,
         };
         let persistent = PersistentChannel {
             idle: IdleManager::new(
@@ -388,15 +388,40 @@ impl Invoke for PersistentChannel {
     }
 }
 
+/// A channel's parsed target and the builder of the resolver that handles it.
+struct ResolverConfig {
+    target: Target,
+    builder: Arc<dyn ResolverBuilder>,
+}
+
+impl ResolverConfig {
+    /// Parses `target` and finds the resolver registered for its scheme.
+    fn from_target(target: &str) -> Result<Self, String> {
+        let parsed: Target = target
+            .parse()
+            .map_err(|err| format!("invalid target URI {target:?}: {err}"))?;
+        let builder = global_registry().get(parsed.scheme()).ok_or_else(|| {
+            format!(
+                "no resolver registered for scheme {:?} of target URI {target:?}",
+                parsed.scheme()
+            )
+        })?;
+        Ok(Self {
+            target: parsed,
+            builder: proxy_resolver::Builder::new_arc(builder),
+        })
+    }
+}
+
 /// Configuration used to build an [`ActiveChannel`] when exiting idle.
 struct ActiveChannelBuilder {
     // Configuration
-    target: Target,
     security_opts: SecurityOpts,
     runtime: GrpcRuntime,
 
     // Inferred Configuration
-    resolver_builder: Arc<dyn ResolverBuilder>,
+    /// If this is an error, the channel fails RPCs with it.
+    resolver_config: Result<ResolverConfig, String>,
 }
 
 impl ActiveStateBuilder for ActiveChannelBuilder {
@@ -426,7 +451,10 @@ impl ActiveStateBuilder for ActiveChannelBuilder {
             work_scheduler,
             runtime: runtime.clone(),
         };
-        let mut resolver = self.resolver_builder.build(&self.target, resolver_opts);
+        let mut resolver = match &self.resolver_config {
+            Ok(config) => config.builder.build(&config.target, resolver_opts),
+            Err(err) => NopResolver::new_with_err(err.clone(), resolver_opts),
+        };
 
         let abort_handle = runtime.spawn(Box::pin(async move {
             while let Some(w) = wqrx.recv().await {
@@ -1059,6 +1087,113 @@ mod tests {
         drop(rx);
         runtime.sleep(TIMEOUT + Duration::from_millis(1)).await;
         assert_eq!(channel.get_state(false), ConnectivityState::Idle);
+    }
+
+    fn channel_builder(target: &str) -> ChannelBuilder {
+        Channel::builder(
+            target,
+            Arc::new(LocalChannelCredentials::new()),
+            test_runtime(),
+        )
+    }
+
+    // Starts an RPC and returns the error it fails with. Fails the test instead
+    // of hanging if the RPC is queued.
+    async fn rpc_error(channel: &Channel, options: CallOptions) -> StatusError {
+        let (_tx, mut rx) = test_runtime()
+            .timeout(
+                Duration::from_secs(5),
+                channel.invoke(RequestHeaders::new(), options),
+            )
+            .await
+            .expect("the RPC should fail");
+        let ResponseStreamItem::Trailers(trailers) = rx.recv(&mut NopRecvMessage).await else {
+            std::panic!("expected trailers");
+        };
+        trailers.status().clone().unwrap_err()
+    }
+
+    // A channel whose target has no usable resolver is created successfully,
+    // but fails its RPCs.
+    #[tokio::test]
+    async fn invalid_target_fails_rpcs() {
+        let test_cases = [
+            ("", "invalid target URI"),
+            ("10.0.0.1:80", "invalid target URI"),
+            ("dns:///foo%FFbar", "invalid UTF-8 character in target path"),
+            (
+                "unregistered-scheme:///foo",
+                "no resolver registered for scheme \"unregistered-scheme\"",
+            ),
+            (
+                "localhost:50051",
+                "no resolver registered for scheme \"localhost\"",
+            ),
+        ];
+        for (target, want_message) in test_cases {
+            let mut channel = channel_builder(target).build();
+            assert_eq!(channel.get_state(false), ConnectivityState::Idle);
+
+            let err = rpc_error(&channel, CallOptions::default()).await;
+            assert_eq!(err.code(), StatusCodeError::Unavailable, "{target:?}");
+            assert!(
+                err.message().contains(want_message),
+                "unexpected error for {target:?}: {}",
+                err.message()
+            );
+            assert_eq!(
+                channel.get_state(false),
+                ConnectivityState::TransientFailure,
+                "{target:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_target_with_explicit_authority_fails_rpcs() {
+        let channel = channel_builder("10.0.0.1:80")
+            .authority("example.com")
+            .build();
+        let err = rpc_error(&channel, CallOptions::default()).await;
+        assert_eq!(err.code(), StatusCodeError::Unavailable);
+        assert!(err.message().contains("invalid target URI"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_target_fails_rpcs_after_idle() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        let mut channel = channel_builder("10.0.0.1:80").idle_timeout(TIMEOUT).build();
+        rpc_error(&channel, CallOptions::default()).await;
+
+        test_runtime()
+            .sleep(TIMEOUT + Duration::from_millis(1))
+            .await;
+        assert_eq!(channel.get_state(false), ConnectivityState::Idle);
+
+        let err = rpc_error(&channel, CallOptions::default()).await;
+        assert_eq!(err.code(), StatusCodeError::Unavailable);
+        assert!(err.message().contains("invalid target URI"));
+    }
+
+    // Wait-for-ready RPCs aren't queued when the target can never work,
+    // whether the channel or the resolver rejects it.
+    #[tokio::test]
+    async fn invalid_target_fails_wait_for_ready_rpcs() {
+        let test_cases = [
+            ("10.0.0.1:80", "invalid target URI"),
+            #[cfg(unix)]
+            ("unix://authority/path", "invalid (non-empty) authority"),
+        ];
+        for (target, want_message) in test_cases {
+            let channel = channel_builder(target).build();
+            let err = rpc_error(&channel, wait_for_ready_call_option()).await;
+            assert_eq!(err.code(), StatusCodeError::Unavailable, "{target:?}");
+            assert!(
+                err.message().contains(want_message),
+                "unexpected error for {target:?}: {}",
+                err.message()
+            );
+        }
     }
 
     // Fails the test instead of hanging if next() never resolves.

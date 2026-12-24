@@ -43,6 +43,7 @@ use url::Url;
 use crate::attributes::AnyAttribute;
 use crate::attributes::Attributes;
 use crate::attributes::RawAttributes;
+use crate::client::name_resolution::config_selector::FailingConfigSelector;
 use crate::client::service_config::ParseResult;
 use crate::client::service_config::ServiceConfig;
 use crate::core::ArcAddress;
@@ -442,7 +443,7 @@ impl Display for EndpointAddress {
 // A resolver that returns the same result every time its work method is called.
 // It can be used to return an error to the channel when a resolver fails to
 // build.
-struct NopResolver {
+pub(crate) struct NopResolver {
     pub update: Option<ResolverUpdate>,
 }
 
@@ -457,13 +458,17 @@ impl Resolver for NopResolver {
 }
 
 impl NopResolver {
-    fn new_with_err(err: String, options: ResolverOptions) -> Box<dyn Resolver> {
+    /// Returns a resolver that permanently fails with `err`. All RPCs fail,
+    /// including wait-for-ready ones, as waiting can't help.
+    pub(crate) fn new_with_err(err: String, options: ResolverOptions) -> Box<dyn Resolver> {
         options.work_scheduler.schedule_work();
+        let update = ResolverUpdate {
+            endpoints: Err(err.clone()),
+            ..Default::default()
+        }
+        .with_config_selector(Arc::new(FailingConfigSelector::new(err)));
         Box::new(NopResolver {
-            update: Some(ResolverUpdate {
-                endpoints: Err(err),
-                ..Default::default()
-            }),
+            update: Some(update),
         })
     }
 

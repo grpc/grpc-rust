@@ -34,6 +34,7 @@ use xds_test_util::XdsTestControlPlaneService;
 use xds_test_util::config::AdsTypeUrl;
 use xds_test_util::config::build_cla;
 use xds_test_util::config::build_cluster;
+use xds_test_util::config::build_logical_dns_cluster;
 use xds_test_util::config::build_rds_listener;
 use xds_test_util::config::build_route_config_with_clusters;
 
@@ -108,6 +109,19 @@ impl TestControlPlane {
     /// The control plane's service, for inspecting its subscribers.
     pub(crate) fn service(&self) -> &XdsTestControlPlaneService {
         self.control_plane.get_service()
+    }
+
+    /// Replaces the CDS resources with LogicalDNS clusters given as `(name, host, port)`.
+    pub(crate) fn set_dns_clusters(&self, clusters: &[(&str, &str, u16)]) {
+        self.service().set_xds_config(
+            &AdsTypeUrl::Cds,
+            clusters
+                .iter()
+                .map(|&(name, host, port)| {
+                    (name.to_owned(), build_logical_dns_cluster(name, host, port))
+                })
+                .collect(),
+        );
     }
 
     /// Serves the RouteConfiguration with one virtual host, which matches

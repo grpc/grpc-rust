@@ -30,6 +30,9 @@ rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, default-features = true }
 
+[dev-dependencies]
+grpc = { workspace = true, features = ["__internal-test-utils"] }
+
 [build-dependencies]
 grpc-protobuf-build = { workspace = true, default-features = true }
 protobuf-well-known-types = { workspace = true }

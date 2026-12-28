@@ -27,21 +27,22 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
-use std::sync::Weak;
 
 use bytes::Bytes;
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::client::config::ServerConfig;
 use crate::client::retry::RetryPolicy;
 use crate::error::Result;
-use crate::lrs::load_store::LoadStoreInner;
+use crate::lrs::load_store::Clock;
+use crate::lrs::load_store::LoadReporter;
+use crate::lrs::load_store::ServerEntry;
 use crate::lrs::message::LoadStatsRequest;
 use crate::lrs::message::LoadStatsResponse;
+use crate::lrs::worker::EntryGuard;
+use crate::lrs::worker::ServerMap;
 use crate::lrs::worker::WorkerConfig;
 use crate::lrs::worker::spawn_worker;
 use crate::message::Node;
@@ -113,9 +114,13 @@ where
     /// No background task is started until
     /// [`load_store`](LrsClient::load_store) is called.
     pub fn build(self) -> LrsClient {
+        // Load report intervals are measured with the runtime's clock, like the
+        // report timers.
+        let runtime = self.runtime.clone();
         LrsClient {
             inner: Arc::new(LrsClientInner {
-                workers: Mutex::new(HashMap::new()),
+                servers: Arc::new(Mutex::new(HashMap::new())),
+                clock: Arc::new(move || runtime.now()),
                 spawner: Box::new(self),
             }),
         }
@@ -125,8 +130,8 @@ where
 /// Spawns workers, hiding the transport builder, codec, and runtime types from
 /// [`LrsClient`].
 trait SpawnWorker: Send + Sync {
-    /// Spawns the worker for `server`, and returns its first `LoadStore`.
-    fn spawn(&self, server: &ServerConfig, turn: Arc<AsyncMutex<()>>) -> LoadStore;
+    /// Spawns the worker for `server`, which owns its `entry_guard`.
+    fn spawn(&self, server: &ServerConfig, entry_guard: EntryGuard);
 }
 
 impl<TB, C, R> SpawnWorker for LrsClientBuilder<TB, C, R>
@@ -135,7 +140,7 @@ where
     C: LrsCodec,
     R: Runtime,
 {
-    fn spawn(&self, server: &ServerConfig, turn: Arc<AsyncMutex<()>>) -> LoadStore {
+    fn spawn(&self, server: &ServerConfig, entry_guard: EntryGuard) {
         spawn_worker(WorkerConfig {
             server: server.clone(),
             node: self.node.clone(),
@@ -143,8 +148,8 @@ where
             codec: self.codec.clone(),
             runtime: self.runtime.clone(),
             retry_policy: self.retry_policy.clone(),
-            turn,
-        })
+            entry_guard,
+        });
     }
 }
 
@@ -157,35 +162,23 @@ pub struct LrsClient {
     inner: Arc<LrsClientInner>,
 }
 
-/// Entry for an LRS server in [`LrsClientInner::workers`].
-struct WorkerEntry {
-    /// The latest worker's `LoadStore`, if any strong handle remains.
-    store: Weak<LoadStoreInner>,
-    /// Shared per-server async mutex held by a worker while running and
-    /// draining, so a replacement worker waits for a previous draining worker
-    /// to finish before opening a new transport and stream.
-    ///
-    /// Stored as a `Weak` (every live worker holds an `Arc` clone) so it is
-    /// freed once the last worker for this server exits. If a waiting worker is
-    /// dropped before acquiring the lock, cancelling its wait lets it exit
-    /// immediately while any subsequent worker still blocks behind the worker
-    /// currently holding the lock.
-    turn: Weak<AsyncMutex<()>>,
-}
-
 struct LrsClientInner {
-    /// Active or draining workers, by server URI.
-    workers: Mutex<HashMap<String, WorkerEntry>>,
+    /// The servers with a running worker. Each worker removes its own entry
+    /// when it stops.
+    servers: Arc<ServerMap>,
+
+    /// Measures load report intervals.
+    clock: Clock,
 
     spawner: Box<dyn SpawnWorker>,
 }
 
-/// Prints only the address of the worker map, which identifies the client,
+/// Prints only the address of the server map, which identifies the client,
 /// rather than its contents: printing it would lock the mutex.
 impl fmt::Debug for LrsClientInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LrsClientInner")
-            .field("workers", &ptr::from_ref(&self.workers))
+            .field("servers", &Arc::as_ptr(&self.servers))
             .finish()
     }
 }
@@ -209,38 +202,36 @@ impl LrsClient {
     /// Returns a handle for recording loads reported to `server`.
     ///
     /// The first call for a server starts reporting to it, in a background
-    /// task. Reporting stops after a final report once every [`LoadStore`]
-    /// for the server, and every recorder and call tracker created from them,
-    /// has been dropped.
+    /// task. Once every [`LoadStore`] for the server, and every recorder and
+    /// call tracker created from them, has been dropped, the task sends any
+    /// remaining loads and stops. It gives up on them after a few seconds if
+    /// the server doesn't respond.
     pub fn load_store(&self, server: &ServerConfig) -> LoadStore {
-        let mut workers = self
-            .inner
-            .workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let existing_turn = match workers.get(server.uri()) {
-            Some(entry) => {
-                if let Some(load_store) = LoadStore::upgrade(&entry.store) {
-                    return load_store;
-                }
-                entry.turn.upgrade()
+        let (load_store, entry_guard) = {
+            let mut servers = self
+                .inner
+                .servers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = servers.get_mut(server.uri()) {
+                return entry.load_store();
             }
-            None => None,
+            let reporter = Arc::new(LoadReporter::new(self.inner.clock.clone()));
+            let load_store = servers
+                .entry(server.uri().to_owned())
+                .or_insert(ServerEntry(reporter.clone()))
+                .load_store();
+            let entry_guard = EntryGuard {
+                servers: self.inner.servers.clone(),
+                uri: server.uri().to_owned(),
+                reporter,
+            };
+            (load_store, entry_guard)
         };
-        // Keep entries while a worker task is still alive (e.g. draining its
-        // final report) so a new worker shares its `turn` mutex. Checking
-        // `store` too guards against a runtime that drops the spawned future
-        // without polling it while callers still hold the store.
-        workers.retain(|_, entry| entry.store.strong_count() > 0 || entry.turn.strong_count() > 0);
-        let turn = existing_turn.unwrap_or_default();
-        let load_store = self.inner.spawner.spawn(server, turn.clone());
-        workers.insert(
-            server.uri().to_owned(),
-            WorkerEntry {
-                store: load_store.downgrade(),
-                turn: Arc::downgrade(&turn),
-            },
-        );
+        // Spawn without holding the lock: a runtime that is shutting down may
+        // drop the worker right away, and dropping `entry_guard` locks
+        // `servers`.
+        self.inner.spawner.spawn(server, entry_guard);
         load_store
     }
 }

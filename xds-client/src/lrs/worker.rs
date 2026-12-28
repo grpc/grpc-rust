@@ -25,14 +25,9 @@
 //! The LRS worker: one background task per LRS server, which reports the loads
 //! recorded in its [`LoadReporter`] over a `StreamLoadStats` stream.
 //!
-//! The task owns the connection, its retries, and the stream I/O. All the
-//! [`LoadStore`](crate::lrs::LoadStore)s for the server, and the recorders and
-//! call trackers created from them, hold a lease on the reporter.
-//!
-//! When the last lease is dropped, the worker reports the remaining loads, and
-//! stops. A `LoadStore` created before it has stopped uses the same worker and
-//! counters, so there is never more than one stream per server, and no loads
-//! are left behind with a previous worker.
+//! The worker runs while there are any [`LoadStore`](crate::lrs::LoadStore)s
+//! for the server. When the last one is dropped, it reports the remaining
+//! loads, or gives up on them after a timeout, and stops.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -74,13 +69,13 @@ const MIN_LOAD_REPORTING_INTERVAL: Duration = Duration::from_secs(1);
 /// Client feature that lets the server set `send_all_clusters`.
 const SEND_ALL_CLUSTERS_FEATURE: &str = "envoy.lrs.supports_send_all_clusters";
 
-/// How long to wait for the server to end the stream after the final report,
-/// before cancelling the stream anyway.
+/// How long to wait for the last report to be sent, and for the server to end
+/// the stream after that, before cancelling the stream anyway.
 const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long to keep trying to get a config from the server after the last lease
-/// is dropped, before discarding the remaining loads. They can't be reported
-/// without a config, which says which clusters to report.
+/// How long to keep trying to get a config from the server after the last
+/// `LoadStore` is dropped, before discarding the remaining loads. They can't be
+/// reported without a config, which says which clusters to report.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The servers with a running worker, by URI.
@@ -96,39 +91,43 @@ pub(super) struct EntryGuard {
 }
 
 impl EntryGuard {
-    /// Removes the entry if there are no leases, and no loads left to report
-    /// unless `discard_loads` is set. Returns whether it was removed, in which
-    /// case the worker must stop.
+    /// Removes the entry if there are no `LoadStore`s, and no loads left to
+    /// report unless `discard_loads` is set. Returns whether it was removed, in
+    /// which case the worker must stop.
     #[must_use = "the worker must stop if the entry was removed"]
     fn try_remove(&self, discard_loads: bool) -> bool {
         let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
-        // Leases are only created with `servers` locked, and loads are only
-        // recorded with a lease, so neither can appear after these checks.
-        if self.reporter.has_leases() || (!discard_loads && self.reporter.has_loads()) {
+        // If there are no `LoadStore`s, one can only be created with `servers`
+        // locked, and loads are only recorded through one, so neither can
+        // appear after these checks.
+        if self.reporter.has_stores() || (!discard_loads && self.reporter.has_loads()) {
             return false;
         }
         servers.remove(&self.uri);
         true
     }
 
-    /// Waits until there are no leases, and either no loads left to report or
-    /// [`FLUSH_TIMEOUT`] has passed, then removes the entry. The worker must
-    /// stop when this completes.
+    /// Waits until there are no `LoadStore`s, and either no loads left to
+    /// report or [`FLUSH_TIMEOUT`] has passed, then removes the entry. The
+    /// worker must stop when this completes.
     async fn expired<R: Runtime>(&self, runtime: R) {
-        let mut timed_out = false;
-        // Leases can be created again until the entry is removed, so start over
-        // whenever that happens.
+        // `LoadStore`s can be created again until the entry is removed, so
+        // start over whenever that happens.
         loop {
-            self.reporter.leases_dropped().await;
-            if self.try_remove(timed_out) {
+            self.reporter.stores_dropped().await;
+            let store_created = self.reporter.store_created();
+            if self.try_remove(false) {
                 return;
             }
-            timed_out = tokio::select! {
+            tokio::select! {
                 biased;
-                // The timeout restarts when the new lease is dropped.
-                () = self.reporter.lease_created() => false,
-                () = runtime.sleep(FLUSH_TIMEOUT) => true,
-            };
+                () = store_created => {}
+                () = runtime.sleep(FLUSH_TIMEOUT) => {
+                    if self.try_remove(true) {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -182,7 +181,7 @@ type ReportTimer = Pin<Box<dyn Future<Output = ()> + Send>>;
 enum StreamEnd {
     /// [`EntryGuard::expired`] completed; stop the worker.
     Expired,
-    /// The last lease was dropped, and the remaining loads were reported.
+    /// The last `LoadStore` was dropped, and the remaining loads were reported.
     Flushed,
     /// The stream failed, ended, or received an invalid response; reconnect.
     Failed { saw_response: bool },
@@ -252,8 +251,8 @@ where
     R: Runtime,
 {
     /// Connects and runs streams (reconnecting with backoff) until there are no
-    /// leases, and the remaining loads were reported or [`FLUSH_TIMEOUT`] has
-    /// passed.
+    /// `LoadStore`s, and the remaining loads were reported or
+    /// [`FLUSH_TIMEOUT`] has passed.
     async fn run(mut self, entry_guard: EntryGuard) {
         let mut expired = pin!(entry_guard.expired(self.runtime.clone()));
         loop {
@@ -296,13 +295,14 @@ where
     }
 
     /// Runs a single `StreamLoadStats` stream until it fails, or there are no
-    /// leases.
+    /// `LoadStore`s.
     ///
-    /// Without leases, first waits for a config, until `expired` completes.
-    /// Then, finishes any in-flight report, sends any remaining loads,
-    /// half-closes the stream, and waits up to [`FINAL_REPORT_TIMEOUT`] for the
-    /// server to end it before cancelling. If no reports were sent on the
-    /// stream, drops it right away instead.
+    /// Without `LoadStore`s, first waits for a config, until `expired`
+    /// completes. Then, finishes any in-flight report, sends any remaining
+    /// loads, half-closes the stream, and waits up to [`FINAL_REPORT_TIMEOUT`]
+    /// for the server to end it before cancelling. If there are no loads to
+    /// send, and no reports were sent on the stream before, drops it right away
+    /// instead.
     async fn run_stream(
         &mut self,
         stream_tx: <TB::Transport as Transport>::Sender,
@@ -372,7 +372,7 @@ where
                 // Without a config, wait for one until `expired`. With one,
                 // start draining.
                 () = &mut expired, if config.is_none() => return StreamEnd::Expired,
-                () = self.reporter.leases_dropped(), if config.is_some() => {
+                () = self.reporter.stores_dropped(), if config.is_some() => {
                     if let Some(config) = config.take() {
                         break config;
                     }

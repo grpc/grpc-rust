@@ -72,11 +72,11 @@ use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchPol
 use grpc::__unstable::client::load_balancing::registry::GLOBAL_LB_REGISTRY;
 use grpc::__unstable::client::load_balancing::subchannel::Subchannel;
 use grpc::__unstable::client::load_balancing::subchannel::SubchannelState;
+use grpc::__unstable::client::name_resolution::EndpointAddress;
 use grpc::__unstable::client::name_resolution::ResolverUpdate;
 use grpc::StatusCodeError;
 use grpc::StatusError;
 use grpc::client::ConnectivityState;
-use grpc::core::Address;
 use serde::Deserialize;
 
 use crate::load_balancing::always_idle::AlwaysIdleBuilder;
@@ -450,7 +450,7 @@ struct InterceptingController<'a> {
 impl ChannelController for InterceptingController<'_> {
     fn new_subchannel(
         &mut self,
-        address: &Address,
+        address: &EndpointAddress,
         work_scheduler: Arc<dyn WorkScheduler>,
     ) -> (Arc<dyn Subchannel>, SubchannelState) {
         // TODO: attach cluster transport security configuration to subchannel
@@ -1692,7 +1692,7 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct DummySubchannel {
-        address: Address,
+        address: EndpointAddress,
     }
 
     impl ForwardingSubchannel for DummySubchannel {
@@ -1700,7 +1700,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn address(&self) -> Address {
+        fn address(&self) -> EndpointAddress {
             self.address.clone()
         }
 
@@ -1737,7 +1737,9 @@ mod tests {
             });
             PickResult::Pick(Pick {
                 subchannel: Arc::new(DummySubchannel {
-                    address: Address::default(),
+                    address: EndpointAddress::new(grpc::core::TcpAddress::new(
+                        "127.0.0.1:1".parse().unwrap(),
+                    )),
                 }),
                 metadata: MetadataMap::new(),
                 on_complete,
@@ -1764,7 +1766,7 @@ mod tests {
     impl ChannelController for MockChannelController {
         fn new_subchannel(
             &mut self,
-            address: &Address,
+            address: &EndpointAddress,
             _work_scheduler: Arc<dyn WorkScheduler>,
         ) -> (Arc<dyn Subchannel>, SubchannelState) {
             (

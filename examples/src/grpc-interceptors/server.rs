@@ -109,8 +109,8 @@ struct TaggingRecvStream<R> {
 }
 
 impl<R: RecvStream> RecvStream for TaggingRecvStream<R> {
-    async fn next(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
-        let result = self.inner.next(msg).await;
+    async fn recv(&mut self, msg: &mut dyn RecvMessage) -> Option<Result<(), StreamError>> {
+        let result = self.inner.recv(msg).await;
         if let Some(Ok(())) = result {
             // `msg` now contains the decoded request.  Received messages are
             // decoded in place, so we can edit them via a mutable view.
@@ -157,7 +157,7 @@ async fn main() {
     let addr = "[::1]:50051";
 
     let server = Server::builder()
-        .interceptor(TaggingInterceptor)
+        .with_interceptor(TaggingInterceptor)
         .add_service(GreeterServer::new(MyGreeter))
         .build();
 

@@ -42,7 +42,8 @@ use std::time::Instant;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
-use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
+use crate::core::ArcAddress;
+use crate::core::TcpAddress;
 use crate::private::UnstableTrait;
 use crate::rt::BoxEndpoint;
 use crate::rt::BoxFuture;
@@ -58,8 +59,6 @@ use crate::rt::TaskHandle;
 use crate::rt::TcpOptions;
 #[cfg(unix)]
 use crate::rt::UnixSocketOptions;
-use crate::server::ListenerAddress;
-use crate::server::TcpAddress;
 
 #[derive(Debug, Default)]
 pub(crate) struct TokioRuntime {
@@ -154,7 +153,9 @@ impl Runtime for TokioRuntime {
     ) -> Result<Box<dyn EndpointListener>, String> {
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        let local_addr = TcpAddress(listener.local_addr().map_err(|e| e.to_string())?);
+        let local_addr = ArcAddress::new(TcpAddress::new(
+            listener.local_addr().map_err(|e| e.to_string())?,
+        ));
         Ok(Box::new(TokioTcpListener {
             listener,
             local_addr,
@@ -166,13 +167,12 @@ impl Runtime for TokioRuntime {
         &self,
         listener: std::os::unix::net::UnixListener,
     ) -> Result<Box<dyn EndpointListener>, String> {
-        use crate::private::UnstableToken;
-        use crate::server::UnixListenerAddress;
+        use crate::core::UnixAddress;
 
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
         let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let local_addr = UnixListenerAddress::new(unix::address_string(&local_addr), UnstableToken);
+        let local_addr = ArcAddress::new(UnixAddress::from_socket_addr(&local_addr.into()));
         Ok(Box::new(unix::TokioUnixListener {
             listener,
             local_addr,
@@ -186,16 +186,15 @@ impl StreamEndpoint<TcpStream> {
         let peer_addr = stream.peer_addr().map_err(|err| err.to_string())?;
         Ok(StreamEndpoint::new(
             stream,
-            local_addr.to_string().into_boxed_str(),
-            peer_addr.to_string().into_boxed_str(),
-            TCP_IP_NETWORK_TYPE,
+            ArcAddress::new(TcpAddress::new(local_addr)),
+            ArcAddress::new(TcpAddress::new(peer_addr)),
         ))
     }
 }
 
 struct TokioTcpListener {
     listener: tokio::net::TcpListener,
-    local_addr: TcpAddress,
+    local_addr: ArcAddress,
 }
 
 #[crate::async_trait]
@@ -210,14 +209,13 @@ impl EndpointListener for TokioTcpListener {
             };
             return Ok(Box::new(StreamEndpoint::new(
                 stream,
-                local_addr.to_string().into_boxed_str(),
-                peer_addr.to_string().into_boxed_str(),
-                TCP_IP_NETWORK_TYPE,
+                ArcAddress::new(TcpAddress::new(local_addr)),
+                ArcAddress::new(TcpAddress::new(peer_addr)),
             )));
         }
     }
 
-    fn local_addr(&self) -> &dyn ListenerAddress {
+    fn local_address(&self) -> &ArcAddress {
         &self.local_addr
     }
 }

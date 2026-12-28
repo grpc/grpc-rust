@@ -26,13 +26,13 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::HeaderValue;
 use tokio::sync::oneshot;
 
 use crate::async_trait;
 use crate::client::Invoke;
 use crate::client::boxed::BoxInvoker;
 use crate::core::Address;
+use crate::core::ArcAddress;
 use crate::core::ConnectionInfo;
 use crate::credentials::ChannelCredentials;
 use crate::credentials::client::ClientHandshakeInfo;
@@ -44,23 +44,23 @@ mod registry;
 
 pub(crate) mod tonic;
 
-pub(crate) use registry::GLOBAL_TRANSPORT_REGISTRY;
-pub(crate) use registry::TransportRegistry;
+pub use registry::GLOBAL_TRANSPORT_REGISTRY;
+pub use registry::TransportRegistry;
 
 // TODO: The following options are specific to HTTP/2. We should
 // instead pass an `Attribute` like struct to the connect method instead which
 // can hold config relevant to a particular transport.
 #[derive(Clone)]
-pub(crate) struct TransportOptions {
-    pub(crate) init_stream_window_size: Option<u32>,
-    pub(crate) init_connection_window_size: Option<u32>,
-    pub(crate) http2_keep_alive_interval: Option<Duration>,
-    pub(crate) http2_keep_alive_timeout: Option<Duration>,
-    pub(crate) http2_keep_alive_while_idle: Option<bool>,
-    pub(crate) http2_max_header_list_size: Option<u32>,
-    pub(crate) http2_adaptive_window: bool,
-    pub(crate) tcp_keepalive: Option<Duration>,
-    pub(crate) tcp_nodelay: bool,
+pub struct TransportOptions {
+    pub init_stream_window_size: Option<u32>,
+    pub init_connection_window_size: Option<u32>,
+    pub http2_keep_alive_interval: Option<Duration>,
+    pub http2_keep_alive_timeout: Option<Duration>,
+    pub http2_keep_alive_while_idle: Option<bool>,
+    pub http2_max_header_list_size: Option<u32>,
+    pub http2_adaptive_window: bool,
+    pub tcp_keepalive: Option<Duration>,
+    pub tcp_nodelay: bool,
 }
 
 impl Default for TransportOptions {
@@ -79,13 +79,21 @@ impl Default for TransportOptions {
     }
 }
 
+/// A client transport that connects to addresses of type
+/// [`Transport::Address`].
+///
+/// Transports are registered in a [`TransportRegistry`] keyed by their address
+/// type, and the channel selects the transport for a subchannel based on the
+/// concrete type of the subchannel's address.
 #[trait_variant::make(Send)]
-pub(crate) trait Transport: Sync {
+pub trait Transport: Sync {
+    /// The concrete address type this transport connects to.
+    type Address: Address;
     type Service: Invoke + 'static;
 
     async fn connect(
         &self,
-        address: &Address,
+        address: &Self::Address,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -106,7 +114,7 @@ pub(crate) trait Transport: Sync {
 trait DynTransport: Send + Sync {
     async fn dyn_connect(
         &self,
-        address: &Address,
+        address: &ArcAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -126,7 +134,7 @@ trait DynTransport: Send + Sync {
 impl<T: Transport> DynTransport for T {
     async fn dyn_connect(
         &self,
-        address: &Address,
+        address: &ArcAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
@@ -138,6 +146,12 @@ impl<T: Transport> DynTransport for T {
         ),
         String,
     > {
+        let address = address.downcast_ref::<T::Address>().ok_or_else(|| {
+            format!(
+                "transport for {} cannot connect to address {address:?}",
+                std::any::type_name::<T::Address>()
+            )
+        })?;
         let (i, sc, rx) = self.connect(address, runtime, security_opts, opts).await?;
         Ok((BoxInvoker::new(i), sc, rx))
     }
@@ -164,18 +178,25 @@ impl Debug for ArcTransport {
     }
 }
 
-impl Transport for ArcTransport {
-    type Service = BoxInvoker;
+impl ArcTransport {
+    /// Returns an `ArcTransport` whose connection attempts always fail with
+    /// `err`.  Used when no transport is available for an address, so that
+    /// its subchannel reports TRANSIENT_FAILURE instead of panicking.
+    pub(crate) fn failing(err: String) -> Self {
+        Self(Arc::new(FailingTransport(err)))
+    }
 
-    async fn connect(
+    /// Connects to `address`, which must be of the wrapped transport's
+    /// [`Transport::Address`] type.
+    pub(crate) async fn connect(
         &self,
-        address: &Address,
+        address: &ArcAddress,
         runtime: GrpcRuntime,
         security_opts: &SecurityOpts,
         opts: &TransportOptions,
     ) -> Result<
         (
-            Self::Service,
+            BoxInvoker,
             ConnectionInfo,
             oneshot::Receiver<Result<(), String>>,
         ),
@@ -187,59 +208,32 @@ impl Transport for ArcTransport {
     }
 }
 
+/// A [`DynTransport`] whose connection attempts always fail.
+struct FailingTransport(String);
+
+#[async_trait]
+impl DynTransport for FailingTransport {
+    async fn dyn_connect(
+        &self,
+        _address: &ArcAddress,
+        _runtime: GrpcRuntime,
+        _security_opts: &SecurityOpts,
+        _opts: &TransportOptions,
+    ) -> Result<
+        (
+            BoxInvoker,
+            ConnectionInfo,
+            oneshot::Receiver<Result<(), String>>,
+        ),
+        String,
+    > {
+        Err(self.0.clone())
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct SecurityOpts {
-    pub(crate) credentials: Arc<dyn ChannelCredentials>,
-    pub(crate) authority: Authority,
-    pub(crate) handshake_info: ClientHandshakeInfo,
-}
-
-/// Configuration options for establishing an HTTP `CONNECT` proxy tunnel.
-///
-/// This may be added as an [`Address`] attribute by a
-/// [`crate::client::name_resolution::Resolver`]. If present, the subchannel
-/// will automatically handle the HTTP `CONNECT` handshake.
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub(crate) struct ProxyOptions {
-    proxy_authorization_header: Option<HeaderValue>,
-    target_authority: String,
-}
-
-impl ProxyOptions {
-    /// Creates a new `ProxyOptions`.
-    ///
-    /// # Arguments
-    /// * `target_authority` - The address of the target server to connect to
-    ///   (host:port). Must be a valid hostname.
-    /// * `proxy_authorization_header` - The value of the `Proxy-Authorization` header, if present.
-    pub(crate) fn new(
-        target_authority: String,
-        proxy_authorization_header: Option<HeaderValue>,
-    ) -> Self {
-        Self {
-            proxy_authorization_header,
-            target_authority,
-        }
-    }
-
-    /// Returns the value of the `Proxy-Authorization` header, if present.
-    pub(crate) fn proxy_authorization_header(&self) -> Option<&HeaderValue> {
-        self.proxy_authorization_header.as_ref()
-    }
-
-    /// Returns the address of the proxy server to connect to (host:port).
-    /// This is Punycode-encoded, i.e., it's a valid URL host:port.
-    pub(crate) fn target_authority(&self) -> &str {
-        &self.target_authority
-    }
-
-    /// Extracts `ProxyOptions` from the given `Address` attributes, if present.
-    pub(crate) fn from_addr(addr: &Address) -> Option<&Self> {
-        addr.attributes.get::<Arc<Self>>().map(AsRef::as_ref)
-    }
-
-    /// Adds these `ProxyOptions` to the given `Address` attributes.
-    pub(crate) fn add_to_addr(addr: &mut Address, options: Arc<Self>) {
-        addr.attributes = addr.attributes.add(options);
-    }
+pub struct SecurityOpts {
+    pub credentials: Arc<dyn ChannelCredentials>,
+    pub authority: Authority,
+    pub handshake_info: ClientHandshakeInfo,
 }

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use crate::client::ConnectivityState;
-use crate::core::Address;
+use crate::client::name_resolution::EndpointAddress;
 
 /// Represents the current state of a Subchannel.
 #[derive(Debug, Clone)]
@@ -157,7 +157,7 @@ pub(crate) mod private {
 pub trait Subchannel: private::Sealed + DynHash + DynPartialEq + Any + Send + Sync {
     /// Returns the address of the Subchannel.
     /// TODO: Consider whether this should really be public.
-    fn address(&self) -> Address;
+    fn address(&self) -> EndpointAddress;
 
     /// Returns the value of an attribute for this subchannel corresponding to
     /// the `id`, or `None` if no attribute exists for it.  Values returned here
@@ -249,10 +249,20 @@ impl PartialEq for WeakSubchannel {
 
 impl Eq for WeakSubchannel {}
 
+/// A subchannel that wraps another, forwarding every method to it by default.
+///
+/// Parent LB policies use this to give their children subchannels with their
+/// own identity, attributes or behavior.
+///
+/// An implementation's `Drop` must not drop a
+/// [`WatchHandle`](crate::client::load_balancing::producer::WatchHandle) or
+/// otherwise call into the wrapped subchannel synchronously, since the last
+/// reference to a wrapper can be released while the subchannel holds a lock.
+/// Defer such work through the policy's work scheduler.
 pub trait ForwardingSubchannel: DynHash + DynPartialEq + Any + Send + Sync {
     fn delegate(&self) -> &Arc<dyn Subchannel>;
 
-    fn address(&self) -> Address {
+    fn address(&self) -> EndpointAddress {
         self.delegate().address()
     }
 
@@ -266,7 +276,7 @@ pub trait ForwardingSubchannel: DynHash + DynPartialEq + Any + Send + Sync {
 }
 
 impl<T: ForwardingSubchannel> Subchannel for T {
-    fn address(&self) -> Address {
+    fn address(&self) -> EndpointAddress {
         self.address()
     }
 

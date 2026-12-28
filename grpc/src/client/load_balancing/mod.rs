@@ -36,11 +36,12 @@ use crate::client::ConnectivityState;
 use crate::client::RequestHeaders;
 use crate::client::load_balancing::subchannel::Subchannel;
 use crate::client::load_balancing::subchannel::SubchannelState;
+use crate::client::name_resolution::EndpointAddress;
 use crate::client::name_resolution::ResolverUpdate;
-use crate::core::Address;
 use crate::metadata::MetadataMap;
 use crate::rt::GrpcRuntime;
 
+pub(crate) mod producer;
 pub(crate) mod subchannel_sharing;
 pub(crate) mod weighted_target;
 
@@ -332,7 +333,7 @@ pub trait ChannelController: Send + Sync {
     /// expected.
     fn new_subchannel(
         &mut self,
-        address: &Address,
+        address: &EndpointAddress,
         work_scheduler: Arc<dyn WorkScheduler>,
     ) -> (Arc<dyn Subchannel>, SubchannelState);
 

@@ -94,6 +94,11 @@
 //! decoding size. This will ensure that an incoming gRPC message will not exhaust the systems
 //! memory. By default, the decoding message limit is `4MB` and the encoding limit is `usize::MAX`.
 //!
+//! Both generated clients and generated servers expose `max_decoding_message_size` and
+//! `max_encoding_message_size` builder methods, delegating to
+//! [`client::Grpc::max_decoding_message_size`], [`client::Grpc::max_encoding_message_size`],
+//! [`server::Grpc::max_decoding_message_size`], and [`server::Grpc::max_encoding_message_size`]:
+//!
 //! [gRPC]: https://grpc.io
 //! [`tonic`]: https://github.com/grpc/grpc-rust
 //! [`tokio`]: https://docs.rs/tokio

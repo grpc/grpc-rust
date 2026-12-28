@@ -97,7 +97,7 @@ pub(crate) struct LbEndpoint {
     pub(crate) load_balancing_weight: u32,
 }
 
-// TODO: reuse `grpc::client::name_resolution::Address` when wiring resolver.
+// TODO: reuse `grpc::core::TcpAddress` when wiring resolver.
 /// A resolved `host:port` endpoint address extracted from a `SocketAddress`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct EndpointAddress {

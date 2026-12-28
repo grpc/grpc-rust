@@ -74,6 +74,12 @@ impl BootstrapConfig {
         self
     }
 
+    /// Returns the ID of the node identity sent to the xDS server, if it has
+    /// one.
+    pub fn node_id(&self) -> Option<&str> {
+        self.node.id.as_deref()
+    }
+
     /// Converts this bootstrap configuration into an [`xds_client::ClientConfig`]
     /// configured with the first server in `xds_servers`.
     pub fn to_client_config(&self) -> xds_client::ClientConfig {
@@ -118,8 +124,9 @@ impl XdsServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use grpc::credentials::LocalChannelCredentials;
+
+    use super::*;
 
     #[test]
     fn bootstrap_config_new_uses_default_node() {

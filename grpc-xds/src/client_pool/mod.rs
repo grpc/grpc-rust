@@ -26,8 +26,6 @@
 //! string. Callers with the same target share clients, and clients are
 //! discarded when unused.
 
-#![allow(dead_code)] // TODO: remove once the xDS resolver uses the pool.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;

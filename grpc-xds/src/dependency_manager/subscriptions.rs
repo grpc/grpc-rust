@@ -107,8 +107,6 @@ impl ClusterSubscriber {
     /// starting any watches or publishing updates.
     ///
     /// [`XdsDependencyManager`]: super::XdsDependencyManager
-    // TODO: remove once the xds resolver / cds LB policy uses subscriptions.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn subscribe_to_cluster(&self, cluster_name: &str) -> ClusterSubscription {
         let mut state = lock(&self.shared);
         if let Some(entry) = state.entries.get(cluster_name).and_then(Weak::upgrade) {

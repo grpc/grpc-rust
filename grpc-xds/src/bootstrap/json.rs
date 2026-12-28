@@ -217,8 +217,11 @@ fn select_channel_credentials(
     for cred in channel_creds {
         match cred.cred_type.as_str() {
             "tls" => {
+                // TODO: allow applications to choose the crypto provider used
+                // for credentials created from the bootstrap config.
+                let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
                 let tls_creds =
-                RustlsChannelCredentials::new(ClientTlsConfig::new()).map_err(|e| {
+                RustlsChannelCredentials::new(ClientTlsConfig::new(crypto_provider)).map_err(|e| {
                     BootstrapError::Validation(format!(
                         "xds_servers[{server_index}].channel_creds failed to initialize tls credentials: {e}"
                     ))
@@ -294,20 +297,10 @@ fn json_value_to_metadata_value(val: serde_json::Value) -> Result<MetadataValue,
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Once;
-
     use super::*;
-
-    fn init_tls_provider() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        });
-    }
 
     #[test]
     fn parse_minimal_bootstrap() {
-        init_tls_provider();
         let json = r#"{
             "xds_servers": [{
                 "server_uri": "xds.example.com:443",
@@ -330,7 +323,6 @@ mod tests {
 
     #[test]
     fn parse_full_bootstrap() {
-        init_tls_provider();
         let json = r#"{
             "xds_servers": [{
                 "server_uri": "xds.example.com:443",

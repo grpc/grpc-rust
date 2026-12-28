@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.11](https://github.com/grpc/grpc-rust/compare/tonic-prost-v0.14.10...tonic-prost-v0.14.11) - 2026-12-15
+
+### Other
+
+- preallocate item size in ProstEncoder ([#3136](https://github.com/grpc/grpc-rust/pull/3136))
+
 ## [0.14.10](https://github.com/grpc/grpc-rust/compare/tonic-prost-v0.14.9...tonic-prost-v0.14.10) - 2026-12-09
 
 ### Fixed

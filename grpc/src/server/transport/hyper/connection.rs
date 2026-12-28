@@ -35,8 +35,6 @@ use hyper::server::conn::http2::Builder as Http2Builder;
 use hyper::server::conn::http2::Connection as Http2Connection;
 use rand::RngExt;
 
-use crate::attributes::Attributes;
-use crate::core::Address;
 use crate::core::ConnectionInfo;
 use crate::credentials::ServerCredentials;
 use crate::credentials::server::HandshakeOutput;
@@ -49,9 +47,9 @@ use crate::rt::Sleep;
 use crate::rt::hyper_wrapper::HyperCompatExec;
 use crate::rt::hyper_wrapper::HyperCompatTimer;
 use crate::rt::hyper_wrapper::HyperStream;
-use crate::server::DynHandle;
 use crate::server::GracefulConnection;
 use crate::server::Transport;
+use crate::server::boxed::ArcHandler;
 use crate::server::http2_config::Http2Config;
 
 use super::service::HyperGrpcService;
@@ -102,7 +100,7 @@ impl Http2Transport {
 impl Transport for Http2Transport {
     type Connection = HyperServingConnection;
 
-    fn serve(self, handler: Arc<dyn DynHandle>, _token: SealedToken) -> HyperServingConnection {
+    fn serve(self, handler: ArcHandler, _token: SealedToken) -> HyperServingConnection {
         HyperServingConnection::new(self.io, self.creds, self.config, handler, self.runtime)
     }
 }
@@ -113,7 +111,7 @@ enum ServingPhase {
     Handshaking {
         handshake_fut: BoxFuture<Result<HandshakeOutput, String>>,
         handshake_timer: Pin<Box<dyn Sleep>>,
-        handler: Arc<dyn DynHandle>,
+        handler: ArcHandler,
         shutdown_requested: bool,
     },
     /// Actively serving HTTP/2 RPC streams over the established connection.
@@ -181,7 +179,7 @@ impl HyperServingConnection {
         io: BoxEndpoint,
         creds: Arc<dyn ServerCredentials>,
         config: Arc<Http2Config>,
-        handler: Arc<dyn DynHandle>,
+        handler: ArcHandler,
         runtime: GrpcRuntime,
     ) -> Self {
         let age_jitter = match config.get_max_connection_age() {
@@ -197,7 +195,7 @@ impl HyperServingConnection {
         io: BoxEndpoint,
         creds: Arc<dyn ServerCredentials>,
         config: Arc<Http2Config>,
-        handler: Arc<dyn DynHandle>,
+        handler: ArcHandler,
         runtime: GrpcRuntime,
         age_jitter: f64,
     ) -> Self {
@@ -236,24 +234,16 @@ impl HyperServingConnection {
     /// Constructs a configured Hyper HTTP/2 server connection from a completed credential handshake.
     fn build_h2_connection(
         handshake: HandshakeOutput,
-        handler: Arc<dyn DynHandle>,
+        handler: ArcHandler,
         config: &Http2Config,
         runtime: &GrpcRuntime,
     ) -> HyperH2Connection {
         let endpoint = handshake.endpoint;
-        let network_type = endpoint.get_network_type();
-        let local_address = Address {
-            network_type,
-            address: endpoint.get_local_address().to_string().into(),
-            attributes: Attributes::new(),
-        };
-        let remote_address = Address {
-            network_type,
-            address: endpoint.get_peer_address().to_string().into(),
-            attributes: Attributes::new(),
-        };
-        let connection_info =
-            ConnectionInfo::new(local_address, remote_address, handshake.security);
+        let connection_info = ConnectionInfo::new(
+            endpoint.local_address().clone(),
+            endpoint.peer_address().clone(),
+            handshake.security,
+        );
 
         let service = HyperGrpcService::new(
             handler,
@@ -441,7 +431,7 @@ mod tests {
         let creds = Arc::new(StubHandshakeCreds(HandshakeBehavior::Fail));
         let transport =
             Http2Transport::new(server_ep, creds, Arc::new(Http2Config::new()), rt.clone());
-        let serving = transport.serve(Arc::new(DummyHandle), SealedToken);
+        let serving = transport.serve(ArcHandler::new(DummyHandle), SealedToken);
         assert_eq!(serving.await, Err("simulated handshake error".to_string()));
     }
 
@@ -452,7 +442,7 @@ mod tests {
         let creds = Arc::new(StubHandshakeCreds(HandshakeBehavior::Stall));
         let config = Http2Config::new().with_handshake_timeout(Duration::from_millis(30));
         let transport = Http2Transport::new(server_ep, creds, Arc::new(config), rt.clone());
-        let serving = transport.serve(Arc::new(DummyHandle), SealedToken);
+        let serving = transport.serve(ArcHandler::new(DummyHandle), SealedToken);
         assert_eq!(serving.await, Err("handshake timed out".to_string()));
     }
 
@@ -463,7 +453,7 @@ mod tests {
         let creds = Arc::new(StubHandshakeCreds(HandshakeBehavior::Stall));
         let transport =
             Http2Transport::new(server_ep, creds, Arc::new(Http2Config::new()), rt.clone());
-        let mut serving = pin!(transport.serve(Arc::new(DummyHandle), SealedToken));
+        let mut serving = pin!(transport.serve(ArcHandler::new(DummyHandle), SealedToken));
 
         poll_fn(|cx| {
             assert_eq!(serving.as_mut().poll(cx), Poll::Pending);
@@ -480,7 +470,7 @@ mod tests {
         let rt = test_runtime();
         let (server_ep, client_ep) = endpoint_pair();
         let creds = Arc::new(InsecureTestCreds);
-        let handler = Arc::new(SlowHandle(Duration::from_secs(60)));
+        let handler = ArcHandler::new(SlowHandle(Duration::from_secs(60)));
 
         let transport =
             Http2Transport::new(server_ep, creds, Arc::new(Http2Config::new()), rt.clone());
@@ -532,7 +522,7 @@ mod tests {
         let (server_ep, client_ep) = endpoint_pair();
         let creds = Arc::new(InsecureTestCreds);
         let config = Http2Config::new().with_max_connection_age(Duration::from_millis(30));
-        let handler = Arc::new(SlowHandle(Duration::from_secs(60)));
+        let handler = ArcHandler::new(SlowHandle(Duration::from_secs(60)));
 
         let serving = HyperServingConnection::with_age_jitter(
             server_ep,
@@ -588,7 +578,7 @@ mod tests {
             server_ep,
             creds,
             Arc::new(config),
-            Arc::new(PendingStreamHandle),
+            ArcHandler::new(PendingStreamHandle),
             rt.clone(),
             1.0,
         );
@@ -661,7 +651,7 @@ mod tests {
             server_ep,
             creds,
             Arc::new(config),
-            Arc::new(DummyHandle),
+            ArcHandler::new(DummyHandle),
             test_runtime(),
             0.5,
         );

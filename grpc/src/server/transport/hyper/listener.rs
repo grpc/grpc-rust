@@ -28,12 +28,12 @@ use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 use super::connection::Http2Transport;
+use crate::core::ArcAddress;
 use crate::credentials::ServerCredentials;
 use crate::private::SealedToken;
 use crate::rt::EndpointListener;
 use crate::rt::GrpcRuntime;
 use crate::server::Listener;
-use crate::server::ListenerAddress;
 use crate::server::http2_config::Http2Config;
 
 /// A gRPC [`Listener`] that accepts HTTP/2 connections on a socket.
@@ -173,14 +173,13 @@ impl Listener for Http2Listener {
         &self.runtime
     }
 
-    fn local_addr(&self) -> &dyn ListenerAddress {
-        self.listener.local_addr()
+    fn local_address(&self) -> &ArcAddress {
+        self.listener.local_address()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::net::IpAddr;
     use std::net::Ipv4Addr;
     use std::net::SocketAddr;
@@ -189,6 +188,8 @@ mod tests {
 
     use super::Http2Listener;
     use crate::async_trait;
+    use crate::core::ArcAddress;
+    use crate::core::TcpAddress;
     use crate::credentials::LocalServerCredentials;
     use crate::private::SealedToken;
     use crate::rt::BoxEndpoint;
@@ -196,8 +197,6 @@ mod tests {
     use crate::rt::TcpOptions;
     use crate::rt::test_runtime;
     use crate::server::Listener;
-    use crate::server::ListenerAddress;
-    use crate::server::TcpAddress;
     use crate::server::http2_config::Http2Config;
 
     const FAKE_ACCEPT_ERROR: &str = "fake accept error";
@@ -205,7 +204,7 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50051);
 
     /// An [`EndpointListener`] whose `accept` always fails and whose
-    /// `local_addr` is a fixed TEST-NET-1 address.
+    /// `local_address` is a fixed TEST-NET-1 address.
     struct FakeEndpointListener;
 
     #[async_trait]
@@ -214,8 +213,10 @@ mod tests {
             Err(FAKE_ACCEPT_ERROR.to_string())
         }
 
-        fn local_addr(&self) -> &dyn ListenerAddress {
-            &TcpAddress(FAKE_LOCAL_ADDR)
+        fn local_address(&self) -> &ArcAddress {
+            static ADDR: std::sync::LazyLock<ArcAddress> =
+                std::sync::LazyLock::new(|| ArcAddress::new(TcpAddress::new(FAKE_LOCAL_ADDR)));
+            &ADDR
         }
     }
 
@@ -234,10 +235,11 @@ mod tests {
 
     /// Returns the TCP address `listener` is bound to.
     fn tcp_addr(listener: &Http2Listener) -> SocketAddr {
-        (listener.local_addr() as &dyn Any)
+        listener
+            .local_address()
             .downcast_ref::<TcpAddress>()
             .expect("expected a TcpAddress")
-            .0
+            .socket_addr()
     }
 
     // `TcpListener::bind` returns a socket in blocking mode, so this
@@ -306,10 +308,10 @@ mod tests {
     fn local_addr_returns_endpoint_listener_address() {
         let listener = fake_listener();
 
-        let local_addr = listener.local_addr();
+        let local_addr = listener.local_address();
 
-        let addr = (local_addr as &dyn Any).downcast_ref::<TcpAddress>();
-        assert_eq!(addr, Some(&TcpAddress(FAKE_LOCAL_ADDR)));
+        let addr = local_addr.downcast_ref::<TcpAddress>();
+        assert_eq!(addr, Some(&TcpAddress::new(FAKE_LOCAL_ADDR)));
     }
 
     #[tokio::test]

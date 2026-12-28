@@ -35,3 +35,4 @@ grpc-protobuf-build = { workspace = true }
 protobuf-well-known-types = { workspace = true }
 
 [lints]
+workspace = true

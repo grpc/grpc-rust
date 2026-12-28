@@ -22,6 +22,7 @@
  *
  */
 
+#[allow(rustdoc::bare_urls)]
 pub mod api {
     tonic::include_proto!("google.pubsub.v1");
 }

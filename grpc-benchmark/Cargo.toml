@@ -42,3 +42,4 @@ protoc-gen-grpc-rust = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [lints]
+workspace = true

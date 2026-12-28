@@ -30,7 +30,7 @@ use protobuf_well_known_types::Any;
 
 use crate::status::*;
 
-#[allow(dead_code, clippy::all)]
+#[allow(dead_code)]
 mod google_rpc {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -28,16 +28,7 @@
 /// mirroring the vendored proto package tree. The messages are an implementation detail
 /// consumed only within grpc-xds. The blanket `allow` covers machine-generated code;
 /// the tree is built into `OUT_DIR` by `build.rs` and its root `mod.rs` is included here.
-#[allow(
-    missing_docs,
-    missing_debug_implementations,
-    unreachable_pub,
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals,
-    unused,
-    clippy::all
-)]
+#[allow(missing_docs, missing_debug_implementations, dead_code)]
 mod generated {
     include!(concat!(
         env!("OUT_DIR"),
@@ -68,15 +59,10 @@ mod load_balancing;
 mod xds_config;
 
 /// The xDS resolver, which routes each RPC to a cluster.
-// TODO: remove once the resolver builds config selectors from `XdsConfig`
-// updates.
-#[cfg_attr(not(test), expect(dead_code))]
 mod resolver;
 
 /// Weighted random sampling, shared by the resolver's config selector and LB
 /// pickers.
-// TODO: remove once the resolver is no longer dead code.
-#[cfg_attr(not(test), expect(dead_code))]
 mod sampling;
 
 /// `grpc` crate based [`xds_client::Transport`] implementation.

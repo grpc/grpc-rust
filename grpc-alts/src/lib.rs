@@ -38,4 +38,8 @@
 //!
 //! [ALTS]: https://cloud.google.com/docs/security/encryption-in-transit/application-layer-transport-security
 
+#[allow(dead_code)]
+mod crypt;
 mod proto;
+#[allow(dead_code)]
+mod record;

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.11](https://github.com/grpc/grpc-rust/compare/tonic-v0.14.10...tonic-v0.14.11) - 2026-12-15
+
+### Other
+
+- Add helpers to avoid certificate copies. ([#3056](https://github.com/grpc/grpc-rust/pull/3056))
+- Add documentation aronud max en/decoding size. ([#3096](https://github.com/grpc/grpc-rust/pull/3096))
+- Documentation fix for hyper window sizes. ([#3053](https://github.com/grpc/grpc-rust/pull/3053))
+- stop using rustls APIs deprecated in 0.23.49 ([#3137](https://github.com/grpc/grpc-rust/pull/3137))
+
 ## [0.14.10](https://github.com/grpc/grpc-rust/compare/tonic-v0.14.9...tonic-v0.14.10) - 2026-12-09
 
 ### Fixed

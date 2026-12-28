@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.11](https://github.com/grpc/grpc-rust/compare/tonic-prost-build-v0.14.10...tonic-prost-build-v0.14.11) - 2026-12-15
+
+### Other
+
+- add doc comments around tonic use of prost-types. ([#3050](https://github.com/grpc/grpc-rust/pull/3050))
+
 ## [0.14.10](https://github.com/grpc/grpc-rust/compare/tonic-prost-build-v0.14.9...tonic-prost-build-v0.14.10) - 2026-12-09
 
 ### Other

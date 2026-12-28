@@ -179,15 +179,25 @@ public:
 
   explicit Method(const MethodDescriptor *method) : method_(method) {}
 
-  // The name of the method in Rust snake-case style.
+  // The name of the method in Rust snake-case style.  `new` is reserved for
+  // the generated client's constructor, so a method with that name gets a
+  // trailing underscore, like keywords such as `self` do in RsSafeName.  The
+  // same name is used for the server trait method for consistency.
   std::string NameSnakeCase() const {
-    return rust::RsSafeName(rust::CamelToSnakeCase(method_->name()));
+    std::string name = rust::RsSafeName(rust::CamelToSnakeCase(method_->name()));
+    // TODO: In Protobuf v34.0, RsSafeName("new") appends the underscore; remove
+    // this special case (and update the comment above) when we upgrade.
+    if (name == "new") {
+      name += "_";
+    }
+    return name;
   };
 
-  // The name of the method in Rust camel-case style.
-  std::string NameCamelCase() const {
-    return rust::RsSafeName(rust::SnakeToUpperCamelCase(method_->name()));
-  };
+  // The name of the server-side wrapper struct generated for this method.  The
+  // suffix ensures it can never equal the wrapper's generic parameter (`T`).
+  std::string WrapperStructName() const {
+    return absl::StrCat(rust::SnakeToUpperCamelCase(method_->name()), "Method");
+  }
 
   // The fully-qualified name of the method, scope delimited by periods.
   absl::string_view FullName() const { return method_->full_name(); }
@@ -316,10 +326,10 @@ static void GenerateMethods(Printer &printer, const Service &service,
     pub fn $ident$<ReqMsgView>(
         &self,
         request: ReqMsgView,
-    ) -> UnaryCallBuilder<'_, &T, ReqMsgView, $response$>
+    ) -> ::grpc_protobuf::client::UnaryCallBuilder<'_, &T, ReqMsgView, $response$>
     where
-      ReqMsgView: protobuf::AsView<Proxied = $request$> + Send + Sync {
-      UnaryCallBuilder::new(&self.channel, "/$service_name$/$method_name$", request)
+      ReqMsgView: ::protobuf::AsView<Proxied = $request$> + ::std::marker::Send + ::std::marker::Sync {
+      ::grpc_protobuf::client::UnaryCallBuilder::new(&self.channel, "/$service_name$/$method_name$", request)
     }
   )rs";
 
@@ -327,22 +337,22 @@ static void GenerateMethods(Printer &printer, const Service &service,
     pub fn $ident$<ReqMsgView>(
         &self,
         request: ReqMsgView,
-    ) -> ServerStreamingCallBuilder<'_, &T, ReqMsgView, $response$>
+    ) -> ::grpc_protobuf::client::ServerStreamingCallBuilder<'_, &T, ReqMsgView, $response$>
     where
-      ReqMsgView: protobuf::AsView<Proxied = $request$> + Send + Sync {
-      ServerStreamingCallBuilder::new(&self.channel, "/$service_name$/$method_name$", request)
+      ReqMsgView: ::protobuf::AsView<Proxied = $request$> + ::std::marker::Send + ::std::marker::Sync {
+      ::grpc_protobuf::client::ServerStreamingCallBuilder::new(&self.channel, "/$service_name$/$method_name$", request)
     }
   )rs";
 
   static const std::string client_streaming_format = R"rs(
-    pub fn $ident$(&self) -> ClientStreamingCallBuilder<'_, &T, $request$, $response$> {
-      ClientStreamingCallBuilder::new(&self.channel, "/$service_name$/$method_name$")
+    pub fn $ident$(&self) -> ::grpc_protobuf::client::ClientStreamingCallBuilder<'_, &T, $request$, $response$> {
+      ::grpc_protobuf::client::ClientStreamingCallBuilder::new(&self.channel, "/$service_name$/$method_name$")
     }
   )rs";
 
   static const std::string streaming_format = R"rs(
-    pub fn $ident$(&self) -> BidiCallBuilder<'_, &T, $request$, $response$> {
-      BidiCallBuilder::new(&self.channel, "/$service_name$/$method_name$")
+    pub fn $ident$(&self) -> ::grpc_protobuf::client::BidiCallBuilder<'_, &T, $request$, $response$> {
+      ::grpc_protobuf::client::BidiCallBuilder::new(&self.channel, "/$service_name$/$method_name$")
     }
   )rs";
 
@@ -395,24 +405,18 @@ static void GenerateClient(const Service &service, Printer &printer,
       /// Generated client implementations.
       pub mod $client_mod$ {
           #![allow(
-              unused_imports,
               dead_code,
               missing_docs,
-              clippy::wildcard_imports,
           )]
-          use grpc::client::*;
-          use grpc_protobuf::*;
-          use grpc_protobuf::client::*;
-
           $service_doc$
-          #[derive(Debug, Clone)]
+          #[derive(::std::fmt::Debug, ::std::clone::Clone)]
           pub struct $service_ident$<T> {
               channel: T,
           }
 
           impl<T> $service_ident$<T>
           where
-              T: grpc::client::Invoke,
+              T: ::grpc::client::Invoke,
           {
               pub fn new(channel: T) -> Self {
                   Self { channel }
@@ -431,44 +435,44 @@ static void GenerateTraitMethods(Printer &printer, const Service &service,
   static const std::string unary_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
+        &self,
         request: $request$View<'_>,
         response: $response$Mut<'_>,
-    ) -> grpc_protobuf::ServerStatus {
-        Err(grpc_protobuf::ServerStatusError::new(grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
+    ) -> ::grpc_protobuf::ServerStatus {
+        ::std::result::Result::Err(::grpc_protobuf::ServerStatusError::new(::grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
     }
   )rs";
 
   static const std::string client_streaming_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
-        request: grpc_protobuf::server::GrpcStreamingRequest<$request$>,
+        &self,
+        request: ::grpc_protobuf::server::GrpcStreamingRequest<$request$>,
         response: $response$Mut<'_>,
-    ) -> grpc_protobuf::ServerStatus {
-        Err(grpc_protobuf::ServerStatusError::new(grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
+    ) -> ::grpc_protobuf::ServerStatus {
+        ::std::result::Result::Err(::grpc_protobuf::ServerStatusError::new(::grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
     }
     )rs";
 
   static const std::string server_streaming_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
+        &self,
         request: $request$View<'_>,
-        responses: grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
-    ) -> grpc_protobuf::ServerStatus {
-        Err(grpc_protobuf::ServerStatusError::new(grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
+        responses: ::grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
+    ) -> ::grpc_protobuf::ServerStatus {
+        ::std::result::Result::Err(::grpc_protobuf::ServerStatusError::new(::grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
     }
     )rs";
 
   static const std::string streaming_format = R"rs(
     $method_doc$
     async fn $name$(
-        &self, 
-        request: grpc_protobuf::server::GrpcStreamingRequest<$request$>,
-        responses: grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
-    ) -> grpc_protobuf::ServerStatus {
-        Err(grpc_protobuf::ServerStatusError::new(grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
+        &self,
+        request: ::grpc_protobuf::server::GrpcStreamingRequest<$request$>,
+        responses: ::grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
+    ) -> ::grpc_protobuf::ServerStatus {
+        ::std::result::Result::Err(::grpc_protobuf::ServerStatusError::new(::grpc_protobuf::StatusCodeError::Unimplemented, "Not yet implemented"))
     }
     )rs";
 
@@ -510,8 +514,8 @@ static void GenerateTrait(Printer &printer, const Service &service,
       },
       R"rs(
     $trait_doc$
-    #[grpc::async_trait]
-    pub trait $server_trait$ : std::marker::Send + std::marker::Sync + 'static {
+    #[::grpc::async_trait]
+    pub trait $server_trait$ : ::std::marker::Send + ::std::marker::Sync + 'static {
         $methods$
     }
     )rs");
@@ -520,58 +524,58 @@ static void GenerateTrait(Printer &printer, const Service &service,
 static void GenerateMethodWrappers(Printer &printer, const Service &service,
                                    const GrpcOpts &opts) {
   static const std::string unary_format = R"rs(
-    impl<T: super::$server_trait$> grpc_protobuf::server::UnaryMethod for $struct_ident$<T> {
+    impl<T: super::$server_trait$> ::grpc_protobuf::server::UnaryMethod for $struct_ident$<T> {
         type Request = $request$;
         type Response = $response$;
 
         async fn call(
             &self,
-            request: <Self::Request as protobuf::Proxied>::View<'_>,
-            response: <Self::Response as protobuf::MutProxied>::Mut<'_>,
-        ) -> grpc_protobuf::ServerStatus {
-            self.service.$method_ident$(request, response).await
+            request: <Self::Request as ::protobuf::Proxied>::View<'_>,
+            response: <Self::Response as ::protobuf::MutProxied>::Mut<'_>,
+        ) -> ::grpc_protobuf::ServerStatus {
+            <T as super::$server_trait$>::$method_ident$(&self.service, request, response).await
         }
     })rs";
 
   static const std::string client_streaming_format = R"rs(
-    impl<T: super::$server_trait$> grpc_protobuf::server::ClientStreamingMethod for $struct_ident$<T> {
+    impl<T: super::$server_trait$> ::grpc_protobuf::server::ClientStreamingMethod for $struct_ident$<T> {
         type Request = $request$;
         type Response = $response$;
 
         async fn call(
             &self,
-            requests: grpc_protobuf::server::GrpcStreamingRequest<$request$>,
-            response: <Self::Response as protobuf::MutProxied>::Mut<'_>,
-        ) -> grpc_protobuf::ServerStatus {
-            self.service.$method_ident$(requests, response).await
+            requests: ::grpc_protobuf::server::GrpcStreamingRequest<$request$>,
+            response: <Self::Response as ::protobuf::MutProxied>::Mut<'_>,
+        ) -> ::grpc_protobuf::ServerStatus {
+            <T as super::$server_trait$>::$method_ident$(&self.service, requests, response).await
         }
     })rs";
 
   static const std::string server_streaming_format = R"rs(
-    impl<T: super::$server_trait$> grpc_protobuf::server::ServerStreamingMethod for $struct_ident$<T> {
+    impl<T: super::$server_trait$> ::grpc_protobuf::server::ServerStreamingMethod for $struct_ident$<T> {
         type Request = $request$;
         type Response = $response$;
 
         async fn call(
             &self,
-            request: <Self::Request as protobuf::Proxied>::View<'_>,
-            responses: grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
-        ) -> grpc_protobuf::ServerStatus {
-            self.service.$method_ident$(request, responses).await
+            request: <Self::Request as ::protobuf::Proxied>::View<'_>,
+            responses: ::grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
+        ) -> ::grpc_protobuf::ServerStatus {
+            <T as super::$server_trait$>::$method_ident$(&self.service, request, responses).await
         }
     })rs";
 
   static const std::string streaming_format = R"rs(
-    impl<T: super::$server_trait$> grpc_protobuf::server::BidiStreamingMethod for $struct_ident$<T> {
+    impl<T: super::$server_trait$> ::grpc_protobuf::server::BidiStreamingMethod for $struct_ident$<T> {
         type Request = $request$;
         type Response = $response$;
 
         async fn call(
             &self,
-            requests: grpc_protobuf::server::GrpcStreamingRequest<$request$>,
-            responses: grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
-        ) -> grpc_protobuf::ServerStatus {
-            self.service.$method_ident$(requests, responses).await
+            requests: ::grpc_protobuf::server::GrpcStreamingRequest<$request$>,
+            responses: ::grpc_protobuf::server::GrpcStreamingResponse<'_, $response$>,
+        ) -> ::grpc_protobuf::ServerStatus {
+            <T as super::$server_trait$>::$method_ident$(&self.service, requests, responses).await
         }
     })rs";
 
@@ -579,12 +583,12 @@ static void GenerateMethodWrappers(Printer &printer, const Service &service,
   for (const Method &method : methods) {
     auto vars = printer.WithVars({
         {"method_ident", method.NameSnakeCase()},
-        {"struct_ident", method.NameCamelCase()},
+        {"struct_ident", method.WrapperStructName()},
         {"request", method.RequestName(opts, 2)},
         {"response", method.ResponseName(opts, 2)},
     });
     printer.Emit(
-        R"rs(pub(super) struct $struct_ident$<T> { pub(super) service: std::sync::Arc<T> }
+        R"rs(pub(super) struct $struct_ident$<T> { pub(super) service: ::std::sync::Arc<T> }
         )rs");
 
     if (!method.IsClientStreaming() && !method.IsServerStreaming()) {
@@ -606,11 +610,11 @@ static void GenerateMethodWrappers(Printer &printer, const Service &service,
 static void GenerateServiceImpl(Printer &printer, const Service &service,
                                 const GrpcOpts &opts) {
   printer.Emit({}, R"rs(
-    impl<T: $server_trait$> grpc::server::service::Service for $server_service$<T> {
-        fn descriptor(&self) -> grpc::server::descriptor::ServiceDescriptor {
-            grpc::server::descriptor::ServiceDescriptor::new(
+    impl<T: self::$server_trait$> ::grpc::server::service::Service for $server_service$<T> {
+        fn descriptor(&self) -> ::grpc::server::descriptor::ServiceDescriptor {
+            ::grpc::server::descriptor::ServiceDescriptor::new(
                 "$service_name$",
-                vec![
+                ::std::vec![
     )rs");
 
   const std::vector<Method> methods = service.Methods();
@@ -622,7 +626,7 @@ static void GenerateServiceImpl(Printer &printer, const Service &service,
             {"path", FormatMethodPath(service, method)},
         },
         R"rs(
-    grpc::server::descriptor::MethodDescriptor::new("$path$"),
+    ::grpc::server::descriptor::MethodDescriptor::new("$path$"),
     )rs");
   }
 
@@ -631,8 +635,8 @@ static void GenerateServiceImpl(Printer &printer, const Service &service,
             )
         }
 
-    fn register_methods(self) -> std::vec::Vec<(std::string::String, std::sync::Arc<dyn grpc::server::DynHandle>)> {
-        vec![
+    fn register_methods(self) -> ::std::vec::Vec<(::std::string::String, ::grpc::server::boxed::ArcHandler)> {
+        ::std::vec![
     )rs");
 
   for (const Method &method : methods) {
@@ -641,7 +645,7 @@ static void GenerateServiceImpl(Printer &printer, const Service &service,
     printer.Emit(
         {
             {"path", FormatMethodPath(service, method)},
-            {"struct_ident", method.NameCamelCase()},
+            {"struct_ident", method.WrapperStructName()},
             {"method_type",
              [&]() {
                if (!method.IsClientStreaming() && !method.IsServerStreaming()) {
@@ -659,9 +663,9 @@ static void GenerateServiceImpl(Printer &printer, const Service &service,
         },
         R"rs(
         (
-            "$path$".to_string(),
-            std::sync::Arc::new(grpc_protobuf::server::$method_type$Adapter::new($methods_mod$::$struct_ident$ {
-                service: self.inner.clone(),
+            ::std::string::String::from("$path$"),
+            ::grpc::server::boxed::ArcHandler::new(::grpc_protobuf::server::$method_type$Adapter::new($methods_mod$::$struct_ident$ {
+                service: ::std::sync::Arc::clone(&self.inner),
             })),
         ),
     )rs");
@@ -698,7 +702,6 @@ static void GenerateServer(const Service &service, Printer &printer,
             unused_variables,
             dead_code,
             missing_docs,
-            clippy::wildcard_imports,
         )]
 
         mod $methods_mod$ {
@@ -708,17 +711,17 @@ static void GenerateServer(const Service &service, Printer &printer,
         $generated_trait$
 
         $service_doc$
-        #[derive(Debug)]
+        #[derive(::std::fmt::Debug)]
         pub struct $server_service$<T> {
-            inner: std::sync::Arc<T>,
+            inner: ::std::sync::Arc<T>,
         }
 
         impl<T> $server_service$<T> {
             pub fn new(inner: T) -> Self {
-                Self::from_arc(std::sync::Arc::new(inner))
+                Self::from_arc(::std::sync::Arc::new(inner))
             }
 
-            pub fn from_arc(inner: std::sync::Arc<T>) -> Self {
+            pub fn from_arc(inner: ::std::sync::Arc<T>) -> Self {
                 Self {
                     inner,
                 }

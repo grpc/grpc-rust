@@ -58,8 +58,17 @@ x509-parser = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["metrics"], optional = true }
 xds-client-opentelemetry = { workspace = true, optional = true }
 
-[lints]
-workspace = true
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+uninlined_format_args = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
 
 [dev-dependencies]
 xds-client = { workspace = true, default-features = true, features = ["test-util"] }

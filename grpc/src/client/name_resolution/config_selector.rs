@@ -115,7 +115,7 @@ impl ResolverUpdate {
 
     /// Removes the [`ConfigSelector`] stored in the attributes of this update,
     /// if any, and returns it.
-    pub(crate) fn take_config_selector(&mut self) -> Option<Arc<dyn ConfigSelector>> {
+    pub fn take_config_selector(&mut self) -> Option<Arc<dyn ConfigSelector>> {
         let cs = self.attributes.get::<ConfigSelectorAttr>()?.0.clone();
         self.attributes = self.attributes.remove::<ConfigSelectorAttr>();
         Some(cs)
@@ -158,12 +158,12 @@ mod tests {
     use crate::client::boxed::BoxSendStream;
     use crate::client::interceptor::Intercept;
     use crate::client::name_resolution::Endpoint;
-    use crate::client::name_resolution::TCP_IP_NETWORK_TYPE;
+    use crate::client::name_resolution::EndpointAddress;
     use crate::client::name_resolution::test_utils::FakeResolverBuilder;
     use crate::client::name_resolution::test_utils::FakeResolverHandle;
     use crate::client::test_util::ByteRecvMsg;
     use crate::client::test_util::ByteSendMsg;
-    use crate::core::Address;
+    use crate::core::TcpAddress;
     use crate::credentials::ChannelCredentials;
     use crate::credentials::LocalChannelCredentials;
     use crate::credentials::ProtocolInfo;
@@ -377,11 +377,7 @@ mod tests {
     fn update_for(addr: SocketAddr) -> ResolverUpdate {
         ResolverUpdate {
             endpoints: Ok(vec![Endpoint {
-                addresses: vec![Address {
-                    network_type: TCP_IP_NETWORK_TYPE,
-                    address: addr.to_string().into(),
-                    ..Default::default()
-                }],
+                addresses: vec![EndpointAddress::new(TcpAddress::new(addr))],
                 ..Default::default()
             }]),
             ..Default::default()

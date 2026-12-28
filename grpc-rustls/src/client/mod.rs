@@ -69,15 +69,25 @@ pub struct ClientTlsConfig {
     pem_roots_provider: Option<Receiver<RootCertificates>>,
     identity_provider: Option<Receiver<Identity>>,
     key_log_path: Option<PathBuf>,
+    crypto_provider: Arc<CryptoProvider>,
 }
 
 impl ClientTlsConfig {
-    /// Creates a new, unconfigured rustls credentials configuration instance.
-    pub fn new() -> Self {
+    /// Creates a new rustls credentials configuration instance.  The instance
+    /// uses the system's root certificates, presents no client certificate,
+    /// and does not log session keys.
+    ///
+    /// `crypto_provider` supplies all cryptographic primitives used by the
+    /// resulting credentials, including the TLS handshake and certificate
+    /// verification (e.g. `rustls::crypto::aws_lc_rs::default_provider()`).
+    /// Cipher suites that do not meet gRPC's security policy (TLS 1.3, or
+    /// TLS 1.2 with ECDHE and AEAD) are removed before use.
+    pub fn new(crypto_provider: Arc<CryptoProvider>) -> Self {
         ClientTlsConfig {
             pem_roots_provider: None,
             identity_provider: None,
             key_log_path: None,
+            crypto_provider,
         }
     }
 
@@ -119,12 +129,6 @@ impl ClientTlsConfig {
     }
 }
 
-impl Default for ClientTlsConfig {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// gRPC TLS [`ChannelCredentials`] based on [`rustls`].
 #[derive(Clone)]
 pub struct RustlsChannelCredentials {
@@ -134,25 +138,9 @@ pub struct RustlsChannelCredentials {
 impl RustlsChannelCredentials {
     /// Constructs a new [RustlsChannelCredentials] instance from the provided
     /// configuration.
-    pub fn new(config: ClientTlsConfig) -> Result<RustlsChannelCredentials, String> {
-        let provider = if let Some(p) = CryptoProvider::get_default() {
-            p.as_ref().clone()
-        } else {
-            return Err(
-                "No crypto provider installed. Enable `tls-aws-lc` feature in rustls or install one manually."
-                .to_string()
-            );
-        };
-
-        Self::new_impl(config, provider)
-    }
-
-    fn new_impl(
-        mut config: ClientTlsConfig,
-        provider: CryptoProvider,
-    ) -> Result<RustlsChannelCredentials, String> {
-        let provider = sanitize_crypto_provider(provider)?;
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    pub fn new(mut config: ClientTlsConfig) -> Result<RustlsChannelCredentials, String> {
+        let provider = sanitize_crypto_provider(config.crypto_provider)?;
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| e.to_string())?;
 

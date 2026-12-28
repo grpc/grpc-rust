@@ -29,7 +29,7 @@ use serde::Deserialize;
 // Wraps std::time::Duration to provide custom serialization and deserialization
 // for gRPC service config, according to the protobuf Duration format.
 #[derive(PartialEq, Debug, Clone)]
-pub(crate) struct GrpcDuration(pub(crate) Duration);
+pub struct GrpcDuration(Duration);
 
 impl From<GrpcDuration> for Duration {
     fn from(d: GrpcDuration) -> Self {

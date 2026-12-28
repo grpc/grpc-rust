@@ -29,15 +29,12 @@
 //! for the server. When the last one is dropped, it reports the remaining
 //! loads, or gives up on them after a timeout, and stops.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::future::pending;
 use std::mem;
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -48,8 +45,8 @@ use crate::client::retry::RetryPolicy;
 use crate::error::Result;
 use crate::lrs::LrsCodec;
 use crate::lrs::load_store::ClusterSelection;
+use crate::lrs::load_store::EntryGuard;
 use crate::lrs::load_store::LoadReporter;
-use crate::lrs::load_store::ServerEntry;
 use crate::lrs::message::LoadStatsRequest;
 use crate::lrs::message::LoadStatsResponse;
 use crate::message::Node;
@@ -78,68 +75,31 @@ const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// reported without a config, which says which clusters to report.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The servers with a running worker, by URI.
-pub(super) type ServerMap = Mutex<HashMap<String, ServerEntry>>;
-
-/// Held by a worker to remove its server's [`ServerEntry`] from the
-/// [`ServerMap`] when it stops. Dropping it also removes the entry, so that a
-/// new worker can be started even if this one panicked.
-pub(super) struct EntryGuard {
-    pub(super) servers: Arc<ServerMap>,
-    pub(super) uri: String,
-    pub(super) reporter: Arc<LoadReporter>,
-}
-
-impl EntryGuard {
-    /// Removes the entry if there are no `LoadStore`s, and no loads left to
-    /// report unless `discard_loads` is set. Returns whether it was removed, in
-    /// which case the worker must stop.
-    #[must_use = "the worker must stop if the entry was removed"]
-    fn try_remove(&self, discard_loads: bool) -> bool {
-        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
-        // If there are no `LoadStore`s, one can only be created with `servers`
-        // locked, and loads are only recorded through one, so neither can
-        // appear after these checks.
-        if self.reporter.has_stores() || (!discard_loads && self.reporter.has_loads()) {
-            return false;
+/// Waits until there are no `LoadStore`s, and either no loads left to report or
+/// [`FLUSH_TIMEOUT`] has passed, then removes the server's entry. The worker
+/// must stop when this completes.
+async fn wait_for_expiry<R: Runtime>(entry_guard: &EntryGuard, runtime: R) {
+    let reporter = entry_guard.reporter();
+    // `LoadStore`s can be created again until the entry is removed, so start
+    // over whenever that happens.
+    loop {
+        // Start listening before checking, so as not to miss a change.
+        let stores_changed = reporter.stores_changed();
+        if reporter.has_stores() {
+            stores_changed.await;
+            continue;
         }
-        servers.remove(&self.uri);
-        true
-    }
-
-    /// Waits until there are no `LoadStore`s, and either no loads left to
-    /// report or [`FLUSH_TIMEOUT`] has passed, then removes the entry. The
-    /// worker must stop when this completes.
-    async fn expired<R: Runtime>(&self, runtime: R) {
-        // `LoadStore`s can be created again until the entry is removed, so
-        // start over whenever that happens.
-        loop {
-            self.reporter.stores_dropped().await;
-            let store_created = self.reporter.store_created();
-            if self.try_remove(false) {
-                return;
-            }
-            tokio::select! {
-                biased;
-                () = store_created => {}
-                () = runtime.sleep(FLUSH_TIMEOUT) => {
-                    if self.try_remove(true) {
-                        return;
-                    }
+        if entry_guard.try_remove(false) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = stores_changed => {}
+            () = runtime.sleep(FLUSH_TIMEOUT) => {
+                if entry_guard.try_remove(true) {
+                    return;
                 }
             }
-        }
-    }
-}
-
-impl Drop for EntryGuard {
-    fn drop(&mut self) {
-        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
-        // After `try_remove`, the entry may already be that of a new worker.
-        if let Some(entry) = servers.get(&self.uri)
-            && Arc::ptr_eq(&entry.0, &self.reporter)
-        {
-            servers.remove(&self.uri);
         }
     }
 }
@@ -169,7 +129,7 @@ where
         codec: config.codec,
         runtime: config.runtime.clone(),
         backoff: Backoff::new(config.retry_policy),
-        reporter: config.entry_guard.reporter.clone(),
+        reporter: config.entry_guard.reporter().clone(),
     };
     config.runtime.spawn(worker.run(config.entry_guard));
 }
@@ -179,7 +139,7 @@ type ReportTimer = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Why a `StreamLoadStats` stream ended.
 enum StreamEnd {
-    /// [`EntryGuard::expired`] completed; stop the worker.
+    /// [`wait_for_expiry`] completed; stop the worker.
     Expired,
     /// The last `LoadStore` was dropped, and the remaining loads were reported.
     Flushed,
@@ -254,7 +214,7 @@ where
     /// `LoadStore`s, and the remaining loads were reported or
     /// [`FLUSH_TIMEOUT`] has passed.
     async fn run(mut self, entry_guard: EntryGuard) {
-        let mut expired = pin!(entry_guard.expired(self.runtime.clone()));
+        let mut expired = pin!(wait_for_expiry(&entry_guard, self.runtime.clone()));
         loop {
             let opened = tokio::select! {
                 // Check `expired` first, so that a worker with nothing to do
@@ -272,11 +232,11 @@ where
                 {
                     StreamEnd::Expired => return,
                     StreamEnd::Flushed => {
-                        if entry_guard.try_remove(false) {
-                            return;
-                        }
-                        // A `LoadStore` was created in the meantime. It needs a
-                        // new stream, as this one is half-closed.
+                        // Check again for `LoadStore`s and loads, with a new
+                        // timeout: `expired` stops the worker above, unless a
+                        // `LoadStore` was created in the meantime. In that
+                        // case, it needs a new stream.
+                        expired.set(wait_for_expiry(&entry_guard, self.runtime.clone()));
                         self.backoff.reset();
                         continue;
                     }

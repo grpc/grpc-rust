@@ -25,11 +25,8 @@
 //! [Load Reporting Service](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/load_stats/v3/lrs.proto)
 //! client.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 
 use bytes::Bytes;
 
@@ -37,12 +34,10 @@ use crate::client::config::ServerConfig;
 use crate::client::retry::RetryPolicy;
 use crate::error::Result;
 use crate::lrs::load_store::Clock;
-use crate::lrs::load_store::LoadReporter;
-use crate::lrs::load_store::ServerEntry;
+use crate::lrs::load_store::EntryGuard;
+use crate::lrs::load_store::ServerMap;
 use crate::lrs::message::LoadStatsRequest;
 use crate::lrs::message::LoadStatsResponse;
-use crate::lrs::worker::EntryGuard;
-use crate::lrs::worker::ServerMap;
 use crate::lrs::worker::WorkerConfig;
 use crate::lrs::worker::spawn_worker;
 use crate::message::Node;
@@ -119,7 +114,7 @@ where
         let runtime = self.runtime.clone();
         LrsClient {
             inner: Arc::new(LrsClientInner {
-                servers: Arc::new(Mutex::new(HashMap::new())),
+                servers: Arc::default(),
                 clock: Arc::new(move || runtime.now()),
                 spawner: Box::new(self),
             }),
@@ -207,31 +202,15 @@ impl LrsClient {
     /// remaining loads and stops. It gives up on them after a few seconds if
     /// the server doesn't respond.
     pub fn load_store(&self, server: &ServerConfig) -> LoadStore {
-        let (load_store, entry_guard) = {
-            let mut servers = self
-                .inner
-                .servers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = servers.get_mut(server.uri()) {
-                return entry.load_store();
-            }
-            let reporter = Arc::new(LoadReporter::new(self.inner.clock.clone()));
-            let load_store = servers
-                .entry(server.uri().to_owned())
-                .or_insert(ServerEntry(reporter.clone()))
-                .load_store();
-            let entry_guard = EntryGuard {
-                servers: self.inner.servers.clone(),
-                uri: server.uri().to_owned(),
-                reporter,
-            };
-            (load_store, entry_guard)
-        };
-        // Spawn without holding the lock: a runtime that is shutting down may
-        // drop the worker right away, and dropping `entry_guard` locks
-        // `servers`.
-        self.inner.spawner.spawn(server, entry_guard);
+        let (load_store, entry_guard) = self
+            .inner
+            .servers
+            .load_store(server.uri(), &self.inner.clock);
+        // Spawn without `servers` locked: a runtime that is shutting down may
+        // drop the worker right away, and dropping `entry_guard` locks it.
+        if let Some(entry_guard) = entry_guard {
+            self.inner.spawner.spawn(server, entry_guard);
+        }
         load_store
     }
 }

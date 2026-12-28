@@ -339,7 +339,7 @@ pub enum CallOutcome {
 #[derive(Default)]
 struct ClusterLevelCounters {
     uncategorized_drops: AtomicU64,
-    /// Locked only by `record_drop`, `has_drops`, and snapshots.
+    /// Locked only by `record_drop` and snapshots.
     categorized_drops: Mutex<HashMap<String, u64>>,
 }
 
@@ -356,11 +356,6 @@ impl fmt::Debug for ClusterLevelCounters {
 }
 
 impl ClusterLevelCounters {
-    /// Returns whether [`take_drops`](Self::take_drops) has drops to return.
-    fn has_drops(&self) -> bool {
-        self.uncategorized_drops.load(Relaxed) != 0 || !lock(&self.categorized_drops).is_empty()
-    }
-
     /// Returns the total number of drops and the drops per category since the
     /// previous snapshot, and resets them.
     fn take_drops(&self) -> (u64, Vec<DroppedRequests>) {
@@ -389,8 +384,7 @@ struct LocalityCounters {
     in_progress: AtomicU64,
     succeeded: AtomicU64,
     failed: AtomicU64,
-    /// Locked only by calls finished with metrics to propagate, `has_stats`,
-    /// and snapshots.
+    /// Locked only by calls finished with metrics to propagate, and snapshots.
     backend_metrics: Mutex<BackendMetricSums>,
 }
 
@@ -416,19 +410,6 @@ impl LocalityCounters {
             CallOutcome::Failed => self.failed.fetch_add(1, Relaxed),
         };
         self.in_progress.fetch_sub(1, Relaxed);
-    }
-
-    /// Returns whether [`take_stats`](Self::take_stats) has stats to return.
-    fn has_stats(&self) -> bool {
-        [
-            &self.issued,
-            &self.in_progress,
-            &self.succeeded,
-            &self.failed,
-        ]
-        .into_iter()
-        .any(|counter| counter.load(Relaxed) != 0)
-            || !lock(&self.backend_metrics).is_empty()
     }
 
     /// Returns the stats since the previous snapshot, and resets them, except
@@ -473,17 +454,6 @@ struct BackendMetricSums {
 }
 
 impl BackendMetricSums {
-    fn is_empty(&self) -> bool {
-        [
-            &self.cpu_utilization,
-            &self.mem_utilization,
-            &self.application_utilization,
-        ]
-        .into_iter()
-        .chain(self.named_metrics.values())
-        .all(|sum| sum.count == 0)
-    }
-
     /// Returns the utilizations and named metrics recorded since the previous
     /// snapshot, and resets them. Removes the keys of named metrics that
     /// weren't recorded since then.
@@ -673,17 +643,15 @@ impl ClusterEntry {
 /// Builds load reports for one LRS server, and tracks whether more loads can
 /// be recorded.
 ///
-/// Shared by the server's LRS worker, its [`ServerEntry`], and all its
-/// [`LoadStore`]s.
+/// Shared by the server's LRS worker, its entry in the [`ServerMap`], and all
+/// its [`LoadStore`]s.
 pub(super) struct LoadReporter {
     registry: Mutex<Registry>,
     /// Number of [`LoadStore`]s, including those held by recorders. No loads
     /// can be recorded while it's zero.
     stores: AtomicUsize,
-    /// Notified when `stores` changes from zero.
-    store_created: Notify,
-    /// Notified when `stores` changes to zero.
-    stores_dropped: Notify,
+    /// Notified when `stores` changes to or from zero.
+    stores_changed: Notify,
 }
 
 /// Which clusters a report covers, from the LRS server's response.
@@ -703,18 +671,17 @@ impl LoadReporter {
                 clock,
             }),
             stores: AtomicUsize::new(0),
-            store_created: Notify::new(),
-            stores_dropped: Notify::new(),
+            stores_changed: Notify::new(),
         }
     }
 
     /// Returns a new `LoadStore`, and counts it.
     ///
-    /// Private, as the client's map of servers must be locked if there are no
-    /// other `LoadStore`s: see [`ServerEntry::load_store`].
+    /// Private, as the [`ServerMap`] must be locked if there are no other
+    /// `LoadStore`s: see [`ServerMap::load_store`].
     fn new_store(self: &Arc<Self>) -> LoadStore {
         if self.stores.fetch_add(1, Relaxed) == 0 {
-            self.store_created.notify_waiters();
+            self.stores_changed.notify_waiters();
         }
         LoadStore {
             reporter: self.clone(),
@@ -726,7 +693,7 @@ impl LoadReporter {
         // `Release` pairs with the `Acquire` in `has_stores`, so that a worker
         // that sees no stores also sees all the loads recorded through them.
         if self.stores.fetch_sub(1, Release) == 1 {
-            self.stores_dropped.notify_waiters();
+            self.stores_changed.notify_waiters();
         }
     }
 
@@ -739,26 +706,31 @@ impl LoadReporter {
     pub(super) async fn stores_dropped(&self) {
         loop {
             // Start listening before checking, so as not to miss the drop.
-            let dropped = self.stores_dropped.notified();
+            let changed = self.stores_changed();
             if !self.has_stores() {
                 return;
             }
-            dropped.await;
+            changed.await;
         }
     }
 
-    /// Completes when a `LoadStore` is created after this is called, if there
-    /// were none, even if it isn't polled until later.
-    pub(super) fn store_created(&self) -> Notified<'_> {
-        self.store_created.notified()
+    /// Completes when the first `LoadStore` is created, or the last one is
+    /// dropped, after this is called, even if it isn't polled until later. May
+    /// also complete for a change just before the call, so check
+    /// [`has_stores`](Self::has_stores) again after it.
+    pub(super) fn stores_changed(&self) -> Notified<'_> {
+        self.stores_changed.notified()
     }
 
-    /// Returns whether there are loads to report for any cluster.
+    /// Returns whether there may be loads to report. Only meaningful if there
+    /// are no `LoadStore`s: [`take_reports`](Self::take_reports) then removes
+    /// every entry, so any that exist were added since, though their recorders
+    /// may not have recorded anything.
+    ///
+    /// Relies on recorders dropping their counters before their `LoadStore`, so
+    /// that `take_reports` doesn't see references to them after that.
     pub(super) fn has_loads(&self) -> bool {
-        lock(&self.registry).clusters.values().any(|entry| {
-            entry.cluster_level.as_ref().is_some_and(|c| c.has_drops())
-                || entry.localities.values().any(|c| c.has_stats())
-        })
+        !lock(&self.registry).clusters.is_empty()
     }
 
     /// Takes the stats of every entry, and prunes them. Returns the stats of
@@ -775,18 +747,82 @@ impl LoadReporter {
     }
 }
 
-/// A server's entry in the client's [`ServerMap`](crate::lrs::worker::ServerMap).
+/// The LRS servers with a running worker, by URI.
 ///
-/// The map owns the only one, so it can only be used with the map locked. That
-/// means the worker can't stop while a `LoadStore` is being created if there
-/// are no others. Cloning a `LoadStore` doesn't need the lock, as the original
-/// keeps the worker running.
-pub(super) struct ServerEntry(pub(super) Arc<LoadReporter>);
+/// A server's first `LoadStore` is only created, and its entry is only removed
+/// by a stopping worker, with the map locked. So a worker can't stop while a
+/// `LoadStore` that relies on it is being created. Cloning a `LoadStore`
+/// doesn't need the lock, as the original keeps the worker running.
+#[derive(Default)]
+pub(super) struct ServerMap(Mutex<HashMap<String, Arc<LoadReporter>>>);
 
-impl ServerEntry {
-    /// Returns a new `LoadStore`.
-    pub(super) fn load_store(&mut self) -> LoadStore {
-        self.0.new_store()
+impl ServerMap {
+    /// Returns a new `LoadStore` for the server at `uri`.
+    ///
+    /// If the server had no entry, adds one that measures time with `clock`,
+    /// and also returns its guard, with which the caller must start a worker.
+    pub(super) fn load_store(
+        self: &Arc<Self>,
+        uri: &str,
+        clock: &Clock,
+    ) -> (LoadStore, Option<EntryGuard>) {
+        let mut servers = lock(&self.0);
+        if let Some(reporter) = servers.get(uri) {
+            return (reporter.new_store(), None);
+        }
+        let reporter = Arc::new(LoadReporter::new(clock.clone()));
+        let load_store = reporter.new_store();
+        servers.insert(uri.to_owned(), reporter.clone());
+        let entry_guard = EntryGuard {
+            servers: self.clone(),
+            uri: uri.to_owned(),
+            reporter,
+        };
+        (load_store, Some(entry_guard))
+    }
+}
+
+/// Held by a worker to remove its server's entry from the [`ServerMap`] when it
+/// stops. Dropping it also removes the entry, so that a new worker can be
+/// started even if this one panicked.
+pub(super) struct EntryGuard {
+    servers: Arc<ServerMap>,
+    uri: String,
+    reporter: Arc<LoadReporter>,
+}
+
+impl EntryGuard {
+    /// Returns the server's reporter.
+    pub(super) fn reporter(&self) -> &Arc<LoadReporter> {
+        &self.reporter
+    }
+
+    /// Removes the entry if there are no `LoadStore`s, and no loads left to
+    /// report unless `discard_loads` is set. Returns whether it was removed, in
+    /// which case the worker must stop.
+    #[must_use = "the worker must stop if the entry was removed"]
+    pub(super) fn try_remove(&self, discard_loads: bool) -> bool {
+        let mut servers = lock(&self.servers.0);
+        // If there are no `LoadStore`s, one can only be created with `servers`
+        // locked, and loads are only recorded through one, so neither can
+        // appear after these checks.
+        if self.reporter.has_stores() || (!discard_loads && self.reporter.has_loads()) {
+            return false;
+        }
+        servers.remove(&self.uri);
+        true
+    }
+}
+
+impl Drop for EntryGuard {
+    fn drop(&mut self) {
+        let mut servers = lock(&self.servers.0);
+        // After `try_remove`, the entry may already be that of a new worker.
+        if let Some(reporter) = servers.get(&self.uri)
+            && Arc::ptr_eq(reporter, &self.reporter)
+        {
+            servers.remove(&self.uri);
+        }
     }
 }
 
@@ -818,7 +854,7 @@ mod tests {
     fn new_reporter() -> (Arc<LoadReporter>, LoadStore, FakeClock) {
         let clock = FakeClock::new();
         let reporter = Arc::new(LoadReporter::new(clock.clock()));
-        let store = ServerEntry(reporter.clone()).load_store();
+        let store = reporter.new_store();
         (reporter, store, clock)
     }
 

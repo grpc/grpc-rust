@@ -56,6 +56,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -68,6 +69,7 @@ use crate::lrs::message::DroppedRequests;
 use crate::lrs::message::EndpointLoadMetricStats;
 use crate::lrs::message::UnnamedEndpointLoadMetricStats;
 use crate::lrs::message::UpstreamLocalityStats;
+use crate::lrs::worker::WorkerHandle;
 use crate::message::Locality;
 
 /// Locks `mutex`, ignoring poisoning: the data protected by the mutexes in
@@ -78,6 +80,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Creates recorders for loads reported to one LRS server. Cheap to clone.
+///
+/// Reporting to the server continues while any `LoadStore` for it, or any
+/// recorder or [`CallTracker`] created from one, exists, so that calls in
+/// progress when the last `LoadStore` is dropped can still be reported.
+///
+/// Reporting is best-effort. When the last of these is dropped, any unreported
+/// loads are lost if the server hasn't responded on the current stream yet.
+/// This can affect short-lived `LoadStore`s, especially those created while a
+/// previous worker for the same server is still sending its final report.
+///
+/// Recorders still work if reporting stops abnormally (for example, if the
+/// worker task panics), but their loads are never reported.
 #[derive(Debug, Clone)]
 pub struct LoadStore {
     inner: Arc<LoadStoreInner>,
@@ -87,10 +101,13 @@ pub struct LoadStore {
 pub(super) struct LoadStoreInner {
     /// Shared with the worker's `LoadReporter`, hence its own `Arc`: the
     /// reporter can't hold the `LoadStoreInner` instead. Dropping the last
-    /// `LoadStoreInner` is what will stop the worker (see the TODO below),
-    /// which still needs the registry after that, to send a final report.
+    /// `LoadStoreInner` stops the worker (via `_worker`), which still needs the
+    /// registry after that, to send a final report.
     registry: Arc<Mutex<Registry>>,
-    // TODO: Add a worker handle that stops the worker when dropped.
+    /// Keeps the LRS worker for the server running: dropping the last reference
+    /// to this `LoadStoreInner` closes the shutdown channel and stops the
+    /// worker.
+    _worker: WorkerHandle,
 }
 
 /// Prints only the address of the registry, which identifies the LRS server's
@@ -105,6 +122,17 @@ impl fmt::Debug for LoadStoreInner {
 }
 
 impl LoadStore {
+    /// Returns a reference to this store that doesn't keep it, or the
+    /// worker, alive.
+    pub(super) fn downgrade(&self) -> Weak<LoadStoreInner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    /// Returns the store referenced by `weak`, if it's still alive.
+    pub(super) fn upgrade(weak: &Weak<LoadStoreInner>) -> Option<Self> {
+        weak.upgrade().map(|inner| Self { inner })
+    }
+
     /// Returns a recorder for cluster-level stats, such as dropped calls.
     ///
     /// Briefly locks a registry shared with the LRS worker.
@@ -118,7 +146,10 @@ impl LoadStore {
             .cluster_level
             .get_or_insert_default()
             .clone();
-        ClusterLevelStats { counters }
+        ClusterLevelStats {
+            counters,
+            _store: self.inner.clone(),
+        }
     }
 
     /// Returns a recorder for calls sent to endpoints in `locality`.
@@ -150,16 +181,20 @@ impl LoadStore {
             recorder: Arc::new(LocalityRecorder {
                 counters,
                 propagation,
+                _store: self.inner.clone(),
             }),
         }
     }
 }
 
 /// Records stats for one (cluster, EDS service) that aren't specific to a
-/// locality. Cheap to clone.
+/// locality. Cheap to clone. Keeps reporting to its server running.
 #[derive(Debug, Clone)]
 pub struct ClusterLevelStats {
     counters: Arc<ClusterLevelCounters>,
+    /// Keeps reporting running, so that drops recorded after the last
+    /// `LoadStore` was dropped are still reported.
+    _store: Arc<LoadStoreInner>,
 }
 
 impl ClusterLevelStats {
@@ -185,6 +220,7 @@ impl ClusterLevelStats {
 }
 
 /// Records calls for one (cluster, EDS service, locality). Cheap to clone.
+/// It and its call trackers keep reporting to its server running.
 #[derive(Debug, Clone)]
 pub struct ClusterLocalityStats {
     recorder: Arc<LocalityRecorder>,
@@ -206,12 +242,13 @@ impl ClusterLocalityStats {
 
 /// A locality's counters, and the propagation config of the `locality_stats`
 /// call that returned them. Shared by a recorder's clones and call trackers.
-// TODO: a follow-up adds a reference keeping the LRS worker running to this
-// struct.
 #[derive(Debug)]
 struct LocalityRecorder {
     counters: Arc<LocalityCounters>,
     propagation: Arc<BackendMetricPropagation>,
+    /// Keeps reporting running, so that calls finishing after the last
+    /// `LoadStore` was dropped are still reported.
+    _store: Arc<LoadStoreInner>,
 }
 
 /// Tracks one call started on a [`ClusterLocalityStats`].
@@ -642,11 +679,12 @@ pub(super) enum ClusterSelection {
 
 impl LoadReporter {
     /// Creates a reporter measuring time with `clock`, and the `LoadStore` for
-    /// its registry.
+    /// its registry, which keeps `worker` running.
     ///
     /// This is the only `LoadStore` created for the registry; the others are
-    /// its clones.
-    pub(super) fn new(clock: Clock) -> (Self, LoadStore) {
+    /// its clones. So there is a single `LoadStoreInner`, holding the only
+    /// `WorkerHandle`, whose lifetime is the worker's.
+    pub(super) fn new(clock: Clock, worker: WorkerHandle) -> (Self, LoadStore) {
         let registry = Arc::new(Mutex::new(Registry {
             clusters: HashMap::new(),
             clock,
@@ -654,6 +692,7 @@ impl LoadReporter {
         let load_store = LoadStore {
             inner: Arc::new(LoadStoreInner {
                 registry: registry.clone(),
+                _worker: worker,
             }),
         };
         (Self { registry }, load_store)
@@ -697,7 +736,7 @@ mod tests {
 
     fn new_reporter() -> (LoadReporter, LoadStore, FakeClock) {
         let clock = FakeClock::new();
-        let (reporter, store) = LoadReporter::new(clock.clock());
+        let (reporter, store) = LoadReporter::new(clock.clock(), WorkerHandle::detached());
         (reporter, store, clock)
     }
 

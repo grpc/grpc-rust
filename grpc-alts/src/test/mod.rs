@@ -181,3 +181,25 @@ async fn handshake_fails_on_peer_eof() {
         .unwrap_err();
     assert!(err.contains("ALTS handshake"), "{err}");
 }
+
+#[tokio::test]
+async fn handshake_forwards_alert_on_error() {
+    let fake = start_fake_handshaker().await;
+    let rt = runtime();
+    let channel = handshaker_channel(&format!("dns:///{}", fake.addr), &rt);
+
+    let (mut client_io, mut server_io) = duplex(1024);
+    client_io
+        .write_all(&vec![b'X'; CLIENT_INIT.len()])
+        .await
+        .unwrap();
+    let err = handshaker::handshake(&mut server_io, &channel, &Side::Server, &rt)
+        .await
+        .unwrap_err();
+    assert!(err.contains("unexpected handshake message"), "{err}");
+    drop(server_io);
+
+    let mut alert = Vec::new();
+    client_io.read_to_end(&mut alert).await.unwrap();
+    assert_eq!(alert, HANDSHAKE_ALERT);
+}

@@ -57,6 +57,7 @@ const RECORD_PROTOCOL: &str = "ALTSRP_GCM_AES128_REKEY";
 pub const CLIENT_INIT: &[u8] = b"CLIENT_INIT";
 pub const SERVER_INIT: &[u8] = b"SERVER_INIT";
 pub const CLIENT_FINISHED: &[u8] = b"CLIENT_FINISHED";
+pub const HANDSHAKE_ALERT: &[u8] = b"HANDSHAKE_ALERT";
 pub const CLIENT_SERVICE_ACCOUNT: &str = "client@fake.iam.gserviceaccount.com";
 pub const SERVER_SERVICE_ACCOUNT: &str = "server@fake.iam.gserviceaccount.com";
 /// Longer than the ALTS key length so truncation is exercised.
@@ -130,7 +131,10 @@ impl State {
             return resp;
         }
         if received != expected {
-            return resp_with_status(3, &format!("unexpected handshake message {received:?}"));
+            let mut resp =
+                resp_with_status(3, &format!("unexpected handshake message {received:?}"));
+            resp.set_out_frames(HANDSHAKE_ALERT);
+            return resp;
         }
         let (is_client, max_frame_size) = (*is_client, *max_frame_size);
         if is_client {

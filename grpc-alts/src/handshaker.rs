@@ -319,12 +319,16 @@ where
 
         let status = resp.status();
         if status.code() != 0 {
+            // Forward any alert frames to the peer before returning the error.
+            let _ = io.write_all(resp.out_frames()).await;
+            let _ = io.flush().await;
             break Err(format!(
                 "ALTS handshaker service error (code {}): {}",
                 status.code(),
                 status.details()
             ));
         }
+
         let consumed = resp.bytes_consumed() as usize;
         if consumed > buf.len() {
             break Err("ALTS handshaker service consumed more bytes than were sent".to_string());

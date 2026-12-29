@@ -57,8 +57,6 @@ const MAX_CONCURRENT_HANDSHAKES_ENV_VAR: &str = "GRPC_ALTS_MAX_CONCURRENT_HANDSH
 const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 100;
 /// The size of the buffer used to read handshake messages from the peer.
 const READ_CHUNK_SIZE: usize = 1024;
-/// The maximum amount of unconsumed handshake data from the peer to buffer.
-const MAX_BUFFERED_HANDSHAKE_BYTES: usize = 1024 * 1024;
 /// The smallest frame size that may be negotiated, and the frame size used
 /// when the peer does not advertise one.
 const MIN_FRAME_SIZE: usize = 16 * 1024;
@@ -89,9 +87,9 @@ fn max_concurrent_handshakes() -> usize {
 /// overloading the handshaker service.
 fn handshake_semaphore(is_client: bool) -> &'static Semaphore {
     static CLIENT_SEMAPHORE: LazyLock<Semaphore> =
-        LazyLock::new(|| Semaphore::new(max_concurrent_handshakes()));
+        LazyLock::new(|| Semaphore::new(max_concurrent_handshakes().min(Semaphore::MAX_PERMITS)));
     static SERVER_SEMAPHORE: LazyLock<Semaphore> =
-        LazyLock::new(|| Semaphore::new(max_concurrent_handshakes()));
+        LazyLock::new(|| Semaphore::new(max_concurrent_handshakes().min(Semaphore::MAX_PERMITS)));
     if is_client {
         &CLIENT_SEMAPHORE
     } else {
@@ -100,7 +98,7 @@ fn handshake_semaphore(is_client: bool) -> &'static Semaphore {
 }
 
 /// Parameters for the side of the handshake being performed.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Side {
     Client {
         target_name: String,
@@ -170,9 +168,6 @@ fn start_server_req(in_bytes: &[u8]) -> grpc_gcp::HandshakerReq {
 
 /// Reads at least one byte from `io` and appends it to `buf`.
 async fn read_some<S: AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8>) -> Result<(), String> {
-    if buf.len() >= MAX_BUFFERED_HANDSHAKE_BYTES {
-        return Err("ALTS handshake message from peer too large".to_string());
-    }
     let mut chunk = [0u8; READ_CHUNK_SIZE];
     let n = io
         .read(&mut chunk)
@@ -201,12 +196,10 @@ fn process_result(
     result: grpc_gcp::HandshakerResultView<'_>,
     leftover: Vec<u8>,
 ) -> Result<HandshakeOutcome, String> {
-    let key_data = result.key_data();
-    if key_data.len() < KEY_LEN {
+    let Some(&key) = result.key_data().first_chunk::<KEY_LEN>() else {
         return Err("ALTS handshaker service returned insufficient key data".to_string());
-    }
-    let key: [u8; KEY_LEN] = key_data[..KEY_LEN].try_into().unwrap();
-    let record_protocol = result.record_protocol().to_string();
+    };
+    let record_protocol = result.record_protocol();
     if record_protocol != RECORD_PROTOCOL {
         return Err(format!(
             "ALTS handshaker service negotiated unsupported record protocol {record_protocol:?}"
@@ -270,7 +263,7 @@ where
     let deadline = runtime.now() + timeout;
     let sleep = runtime.sleep(timeout);
     tokio::select! {
-        res = handshake_inner(io, handshaker, side, runtime, semaphore, deadline) => res,
+        res = handshake_inner(io, handshaker, side, semaphore, deadline) => res,
         _ = sleep => Err("ALTS handshake timed out".to_string()),
     }
 }
@@ -279,27 +272,26 @@ async fn handshake_inner<S>(
     io: &mut S,
     handshaker: &Channel,
     side: &Side,
-    runtime: &GrpcRuntime,
     semaphore: &Semaphore,
     deadline: Instant,
 ) -> Result<HandshakeOutcome, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // Unconsumed bytes received from the peer.
+    // Unconsumed bytes received from the peer. Every request sent to the
+    // handshaker service carries the full contents of `buf`.
     let mut buf = Vec::new();
-    // The request to send and the number of bytes from `buf` it contains.
     // For the server, wait for the client's first bytes before acquiring a
     // concurrency permit or opening a handshaker stream, so TCP health checks
     // or peers that haven't spoken yet do not consume handshaker concurrency.
-    let (mut req, mut sent_len) = match side {
+    let mut req = match side {
         Side::Client {
             target_name,
             target_service_accounts,
-        } => (start_client_req(target_name, target_service_accounts), 0),
+        } => start_client_req(target_name, target_service_accounts),
         Side::Server => {
             read_some(io, &mut buf).await?;
-            (start_server_req(&buf), buf.len())
+            start_server_req(&buf)
         }
     };
 
@@ -308,12 +300,8 @@ where
         .await
         .expect("semaphore is never closed");
 
-    let remaining = deadline.saturating_duration_since(runtime.now());
-    if remaining.is_zero() {
-        return Err("ALTS handshake timed out".to_string());
-    }
     let client = HandshakerServiceClient::new(handshaker.clone());
-    let (mut tx, mut rx) = client.do_handshake().with_timeout(remaining).await;
+    let (mut tx, mut rx) = client.do_handshake().with_deadline(deadline).await;
 
     let outcome = loop {
         let resp = match tx.send(&req).await {
@@ -338,7 +326,7 @@ where
             ));
         }
         let consumed = resp.bytes_consumed() as usize;
-        if consumed > sent_len {
+        if consumed > buf.len() {
             break Err("ALTS handshaker service consumed more bytes than were sent".to_string());
         }
         buf.drain(..consumed);
@@ -354,7 +342,7 @@ where
         }
 
         if resp.has_result() {
-            break process_result(resp.result(), std::mem::take(&mut buf));
+            break process_result(resp.result(), buf);
         }
 
         if !out_frames.is_empty() || buf.is_empty() {
@@ -367,7 +355,6 @@ where
         }
         req = grpc_gcp::HandshakerReq::new();
         req.next_mut().set_in_bytes(&buf);
-        sent_len = buf.len();
     };
 
     // Half-close the stream and wait for the service to finish it cleanly

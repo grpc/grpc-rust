@@ -120,7 +120,8 @@ pub struct AltsContext {
 
 impl AltsContext {
     /// Creates an `AltsContext` for testing purposes.
-    pub fn new_for_testing(
+    #[cfg(test)]
+    fn new_for_testing(
         peer_service_account: impl Into<String>,
         local_service_account: impl Into<String>,
     ) -> Self {

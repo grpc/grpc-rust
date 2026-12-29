@@ -57,10 +57,15 @@ use crate::config::ChildPolicyConfig;
 /// This doesn't give access to the child policy, which [`ChildPolicyMap`]
 /// owns, but the map keeps the child for as long as a reference exists.
 ///
+/// Intentionally not `Clone`: only [`ChildPolicyMap::get_or_create`] hands out
+/// new references. A picker borrows the reference from the cache and copies
+/// the [`LbState`] via [`Self::state`]. Keeping a counted reference past the
+/// cache lock could prevent the work loop from removing an unused child.
+///
 /// Dropping a reference never drops the child policy, so it is safe while
 /// holding the LB policy's lock. Call [`ChildPolicyMap::remove_unreferenced`]
 /// afterwards.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ChildStateRef(Arc<ChildState>);
 
 impl ChildStateRef {
@@ -654,7 +659,7 @@ mod tests {
     fn child_is_removed_after_its_last_reference() {
         let mut env = new_env();
         let (first, old_subchannel) = create_child(&mut env, "a");
-        let second = first.clone();
+        let second = get_or_create(&mut env, "a");
         let (_b, _) = create_child(&mut env, "b");
         assert!(env.policy.take_updated());
 

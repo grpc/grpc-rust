@@ -40,10 +40,14 @@ use percent_encoding::percent_decode_str;
 use percent_encoding::utf8_percent_encode;
 use url::Url;
 
+use crate::StatusCodeError;
+use crate::StatusError;
 use crate::attributes::AnyAttribute;
 use crate::attributes::Attributes;
 use crate::attributes::RawAttributes;
-use crate::client::name_resolution::config_selector::FailingConfigSelector;
+use crate::client::name_resolution::config_selector::ConfigSelector;
+use crate::client::name_resolution::config_selector::RpcConfig;
+use crate::client::name_resolution::config_selector::SelectConfigOptions;
 use crate::client::service_config::ParseResult;
 use crate::client::service_config::ServiceConfig;
 use crate::core::ArcAddress;
@@ -466,7 +470,7 @@ impl NopResolver {
             endpoints: Err(err.clone()),
             ..Default::default()
         }
-        .with_config_selector(Arc::new(FailingConfigSelector::new(err)));
+        .with_config_selector(Arc::new(FailingConfigSelector { error: err }));
         Box::new(NopResolver {
             update: Some(update),
         })
@@ -483,6 +487,22 @@ impl NopResolver {
                 ..Default::default()
             }),
         })
+    }
+}
+
+/// Fails RPCs before the LB pick so even wait-for-ready calls fail when
+/// `NopResolver` reports a permanent error.
+#[derive(Debug)]
+struct FailingConfigSelector {
+    error: String,
+}
+
+impl ConfigSelector for FailingConfigSelector {
+    fn select_config(&self, _options: SelectConfigOptions<'_>) -> Result<RpcConfig, StatusError> {
+        Err(StatusError::new(
+            StatusCodeError::Unavailable,
+            self.error.clone(),
+        ))
     }
 }
 

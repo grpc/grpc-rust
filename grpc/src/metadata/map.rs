@@ -178,8 +178,8 @@ impl MetadataMap {
                 let b = Binary::decode(value.as_bytes(), private::SealedToken).map_err(|e| {
                     format!("failed to decode base64 value for key '{key_str}': {e}")
                 })?;
-                let mv = unsafe { MetadataValue::<Binary>::from_shared_unchecked(b) };
-                ret.push((key.clone(), mv.into_inner()));
+                // Binary metadata may hold any bytes, there is nothing to validate.
+                ret.push((key.clone(), UnencodedHeaderValue::from_bytes(b)));
             }
         }
 
@@ -199,10 +199,13 @@ impl MetadataMap {
             } else {
                 MetadataValue::<Ascii>::encode(value.into_bytes())
             };
-            // gRPC's validation is stricter than HTTP/2.
-            unsafe {
-                ret.append(key, HeaderValue::from_maybe_shared_unchecked(bytes));
-            }
+            // SAFETY: `bytes` only contains visible ASCII characters and spaces,
+            // which are always valid in an HTTP header value. Binary values were
+            // just base64 encoded. ASCII values were validated when the
+            // `MetadataValue` was created, or the caller of the unsafe
+            // `MetadataValue::from_shared_unchecked` guaranteed their validity.
+            let value = unsafe { HeaderValue::from_maybe_shared_unchecked(bytes) };
+            ret.append(key, value);
         }
         ret
     }
@@ -1453,6 +1456,19 @@ mod tests {
 
         let result = MetadataMap::from_headers(&http_map);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_headers_round_trip_all_valid_bytes() {
+        let ascii: Vec<u8> = (0x21..=0x7e).collect();
+        let binary: Vec<u8> = (0..=255).collect();
+        let mut map = MetadataMap::new();
+        map.insert("x-ascii", MetadataValue::try_from(&ascii[..]).unwrap());
+        map.insert_bin("x-binary-bin", MetadataValue::from_bytes(&binary));
+
+        let map = MetadataMap::from_headers(&map.into_headers()).unwrap();
+        assert_eq!(map.get("x-ascii").unwrap().as_bytes(), &ascii[..]);
+        assert_eq!(map.get_bin("x-binary-bin").unwrap().as_bytes(), &binary[..]);
     }
 
     #[test]

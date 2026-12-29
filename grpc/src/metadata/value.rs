@@ -98,23 +98,15 @@ impl Debug for UnencodedHeaderValue {
             f.write_str("Sensitive")
         } else {
             f.write_str("\"")?;
-            let mut from = 0;
-            let bytes = self.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                if !is_visible_ascii(b) || b == b'"' {
-                    if from != i {
-                        f.write_str(unsafe { str::from_utf8_unchecked(&bytes[from..i]) })?;
-                    }
-                    if b == b'"' {
-                        f.write_str("\\\"")?;
-                    } else {
-                        write!(f, "\\x{:x}", b)?;
-                    }
-                    from = i + 1;
+            for &b in self.as_bytes() {
+                if b == b'"' {
+                    f.write_str("\\\"")?;
+                } else if is_visible_ascii(b) {
+                    f.write_char(char::from(b))?;
+                } else {
+                    write!(f, "\\x{:x}", b)?;
                 }
             }
-
-            f.write_str(unsafe { str::from_utf8_unchecked(&bytes[from..]) })?;
             f.write_str("\"")
         }
     }
@@ -754,6 +746,16 @@ mod test {
             let actual = format!("{val:?}");
             assert_eq!(expected, actual);
         }
+    }
+
+    #[test]
+    fn test_debug_escapes_non_printable_bytes() {
+        let mut val = BinaryMetadataValue::from_bytes(b"\x00a\tb\"\x7f\xf0\x9f\xa6\x80c");
+        val.set_sensitive(false);
+        assert_eq!(
+            format!("{val:?}"),
+            "\"\\x0a\tb\\\"\\x7f\\xf0\\x9f\\xa6\\x80c\""
+        );
     }
 
     #[test]

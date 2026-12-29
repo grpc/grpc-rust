@@ -27,6 +27,9 @@ use std::hint::black_box;
 use criterion::Criterion;
 use criterion::criterion_group;
 use criterion::criterion_main;
+use grpc::__unstable::metadata::metadata_map_from_headers;
+use grpc::__unstable::metadata::metadata_map_into_headers;
+use grpc::metadata::BinaryMetadataValue;
 use grpc::metadata::MetadataKey;
 use grpc::metadata::MetadataMap;
 use grpc::metadata::MetadataValue;
@@ -188,11 +191,51 @@ fn bench_metadata_map_iter(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_metadata_map_from_headers(c: &mut Criterion) {
+    let mut group = c.benchmark_group("metadata_map_from_headers");
+
+    for size in [5, 10, 20].iter() {
+        let mut map = MetadataMap::with_capacity(*size);
+        for i in 0..*size {
+            let key_str = format!("x-header-{}-bin", i);
+            let key = MetadataKey::from_bytes(key_str.as_bytes()).unwrap();
+            map.insert_bin(key, BinaryMetadataValue::from_bytes(b"value"));
+        }
+        let headers = metadata_map_into_headers(map);
+
+        group.bench_with_input(format!("grpc_metadata_map_{}", size), size, |b, _| {
+            b.iter(|| metadata_map_from_headers(black_box(&headers)).unwrap());
+        });
+    }
+    group.finish();
+}
+
+fn bench_metadata_value_debug(c: &mut Criterion) {
+    let mut group = c.benchmark_group("metadata_value_debug");
+
+    for size in [16, 256].iter() {
+        let mut printable = BinaryMetadataValue::from_bytes(&vec![b'a'; *size]);
+        printable.set_sensitive(false);
+        group.bench_with_input(format!("printable_{}", size), size, |b, _| {
+            b.iter(|| format!("{:?}", black_box(&printable)));
+        });
+
+        let mut escaped = BinaryMetadataValue::from_bytes(&vec![0xff; *size]);
+        escaped.set_sensitive(false);
+        group.bench_with_input(format!("escaped_{}", size), size, |b, _| {
+            b.iter(|| format!("{:?}", black_box(&escaped)));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_metadata_map_insert,
     bench_metadata_map_append,
     bench_metadata_map_get,
     bench_metadata_map_iter,
+    bench_metadata_map_from_headers,
+    bench_metadata_value_debug,
 );
 criterion_main!(benches);

@@ -36,6 +36,7 @@
 //! * `subscriptions` tracks reference-counted dynamic cluster subscriptions.
 //! * `cluster_graph` walks from the root clusters through aggregate clusters,
 //!   and decides what to publish and what to watch.
+//! * `dns` bridges LogicalDNS watches to `grpc`'s DNS name resolver.
 //! * `watches` owns the watches below the route configuration, and starts and
 //!   drops them as the walk requires.
 //! * `actor` runs the loop: it applies events in batches, selects the route
@@ -46,6 +47,7 @@
 
 mod actor;
 mod cluster_graph;
+mod dns;
 mod state;
 mod subscriptions;
 mod watches;
@@ -53,6 +55,11 @@ mod watches;
 use std::fmt;
 use std::sync::Arc;
 
+use dns::DnsWatches;
+#[cfg(test)]
+pub(crate) use dns::test_dns::FakeDns;
+use grpc::__unstable::client::name_resolution::ResolverBuilder;
+use grpc::__unstable::client::name_resolution::registry::global_registry;
 use grpc::rt::BoxedTaskHandle;
 use grpc::rt::GrpcRuntime;
 pub(crate) use subscriptions::ClusterSubscriber;
@@ -106,16 +113,35 @@ impl fmt::Debug for DependencyManagerOptions {
 /// and with it every watch.
 pub(crate) struct XdsDependencyManager {
     subscriber: ClusterSubscriber,
+    resolution: dns::Notifier,
     task: BoxedTaskHandle,
 }
 
 impl XdsDependencyManager {
     /// Starts watching the Listener, on a new task on `options.runtime`.
     pub(crate) fn start(options: DependencyManagerOptions) -> Self {
+        Self::start_with_dns(options, global_registry().get("dns"))
+    }
+
+    /// Like [`Self::start`], using the supplied DNS builder instead of the registry.
+    pub(crate) fn start_with_dns(
+        options: DependencyManagerOptions,
+        builder: Option<Arc<dyn ResolverBuilder>>,
+    ) -> Self {
         let runtime = options.runtime.clone();
         let (subscriber, subscriptions) = subscriptions::new();
-        let task = runtime.spawn(Box::pin(actor::run(options, subscriptions)));
-        Self { subscriber, task }
+        let dns = DnsWatches::new(
+            runtime.clone(),
+            options.data_plane_authority.clone(),
+            builder,
+        );
+        let resolution = dns.resolution_requester();
+        let task = runtime.spawn(Box::pin(actor::run(options, subscriptions, dns)));
+        Self {
+            subscriber,
+            resolution,
+            task,
+        }
     }
 
     /// Returns a clonable handle for creating dynamic [`ClusterSubscription`]s
@@ -123,6 +149,11 @@ impl XdsDependencyManager {
     /// [`grpc::attributes::Attributes`].
     pub(crate) fn subscriber(&self) -> ClusterSubscriber {
         self.subscriber.clone()
+    }
+
+    /// Requests re-resolution of all active LogicalDNS watches (gRFC A74).
+    pub(crate) fn request_resolution(&self) {
+        self.resolution.notify();
     }
 
     /// Returns a dependency manager without a task: it watches nothing and
@@ -143,6 +174,7 @@ impl XdsDependencyManager {
         let (subscriber, _) = subscriptions::new();
         Self {
             subscriber,
+            resolution: dns::Notifier::default(),
             task: Box::new(NoTask),
         }
     }
@@ -224,6 +256,7 @@ mod tests {
     use xds_test_util::config::AdsTypeUrl;
 
     use super::*;
+    use crate::resource::ClusterDiscovery;
     use crate::resource::ClusterResource;
     use crate::resource::EndpointsResource;
     use crate::resource::ListenerResource;
@@ -231,6 +264,8 @@ mod tests {
     use crate::test_utils::TestControlPlane;
     use crate::test_utils::eventually;
     use crate::test_utils::with_timeout;
+    use crate::xds_config::ClusterChildren;
+    use crate::xds_config::LeafEndpointSource;
 
     const LISTENER: &str = "listener";
     const ROUTES: &str = "routes";
@@ -251,22 +286,32 @@ mod tests {
         }
     }
 
-    fn start(
+    fn options(
         xds_client: SharedXdsClient,
     ) -> (
-        XdsDependencyManager,
+        DependencyManagerOptions,
         mpsc::UnboundedReceiver<XdsConfigUpdate>,
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let dependency_manager = XdsDependencyManager::start(DependencyManagerOptions {
+        let options = DependencyManagerOptions {
             xds_client,
             listener_name: LISTENER.to_owned(),
             data_plane_authority: "example.com".to_owned(),
             node_id: None,
             runtime: grpc_tokio::runtime(),
             watcher: Box::new(Sender(tx)),
-        });
-        (dependency_manager, rx)
+        };
+        (options, rx)
+    }
+
+    fn start(
+        xds_client: SharedXdsClient,
+    ) -> (
+        XdsDependencyManager,
+        mpsc::UnboundedReceiver<XdsConfigUpdate>,
+    ) {
+        let (options, rx) = options(xds_client);
+        (XdsDependencyManager::start(options), rx)
     }
 
     /// Waits for the next snapshot, skipping any that don't have exactly
@@ -415,5 +460,96 @@ mod tests {
             .all(|(type_url, name)| !control_plane.service().has_subscriber_for(type_url, name))
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn logical_dns_leaves_follow_their_cds_targets_during_a_swap() {
+        // For IP literals the resolver returns the target itself.
+        fn checked_targets(config: &XdsConfig) -> [(&str, u16); 2] {
+            ["a", "b"].map(|name| {
+                let cluster = config.clusters[name].as_ref().expect("resolved cluster");
+                let ClusterDiscovery::LogicalDns { hostname, port } = &cluster.cluster.discovery
+                else {
+                    panic!("expected a LogicalDNS cluster for {name}");
+                };
+                let ClusterChildren::Leaf(leaf) = &cluster.children else {
+                    panic!("expected leaf cluster for {name}");
+                };
+                let Some(LeafEndpointSource::LogicalDns(addrs)) = &leaf.source else {
+                    panic!("expected logical DNS endpoints for {name}");
+                };
+                let [addr] = addrs.as_ref() else {
+                    panic!("expected one address for {name}, got {addrs:?}");
+                };
+                let target = (hostname.as_str(), *port);
+                assert_eq!((addr.host.as_str(), addr.port), target, "cluster {name}");
+                assert_eq!(leaf.resolution_note, None);
+                target
+            })
+        }
+
+        let control_plane = TestControlPlane::start(LISTENER, ROUTES, &[]).await;
+        control_plane.set_dns_clusters(&[("a", "127.0.0.1", 8080), ("b", "::1", 9090)]);
+        control_plane.set_route_clusters(&["a", "b"]);
+        let (_manager, mut rx) = start(control_plane.xds_client());
+        let config = snapshot(&mut rx, &["a", "b"]).await;
+        let [a, b] = checked_targets(&config);
+        assert_eq!([a, b], [("127.0.0.1", 8080), ("::1", 9090)]);
+
+        // The two CDS updates may arrive in different batches. Check every
+        // snapshot against its own CDS resources until both have switched.
+        control_plane.set_dns_clusters(&[("a", "::1", 9090), ("b", "127.0.0.1", 8080)]);
+        with_timeout(async {
+            loop {
+                let config = rx
+                    .recv()
+                    .await
+                    .expect("dependency manager stopped")
+                    .expect("snapshot");
+                if checked_targets(&config) == [b, a] {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn request_resolution_wakes_idle_actor_and_reaches_only_active_watches() {
+        let control_plane = TestControlPlane::start(LISTENER, ROUTES, &[]).await;
+        control_plane
+            .set_dns_clusters(&[("a", "a.example.com", 443), ("b", "b.example.com", 8443)]);
+        control_plane.set_route_clusters(&["a", "b"]);
+        let dns = FakeDns::new();
+        dns.schedule_on_build(
+            "a.example.com:443",
+            FakeDns::update_with_addrs(&["10.0.0.1:443"], None),
+        );
+        dns.schedule_on_build(
+            "b.example.com:8443",
+            FakeDns::update_with_addrs(&["10.0.0.2:8443"], None),
+        );
+        let (options, mut rx) = options(control_plane.xds_client());
+        let manager = XdsDependencyManager::start_with_dns(options, Some(dns.clone()));
+        snapshot(&mut rx, &["a", "b"]).await;
+        assert_eq!(dns.resolve_now_count("a.example.com:443"), 0);
+        assert_eq!(dns.resolve_now_count("b.example.com:8443"), 0);
+
+        // No xDS or DNS update to wake the actor. On this single-thread
+        // runtime the two requests arrive before it can run again.
+        manager.request_resolution();
+        manager.request_resolution();
+        eventually(|| dns.resolve_now_count("a.example.com:443") > 0).await;
+        assert_eq!(dns.resolve_now_count("a.example.com:443"), 1);
+        assert_eq!(dns.resolve_now_count("b.example.com:8443"), 1);
+        assert!(rx.is_empty(), "a request alone should not republish");
+
+        control_plane.set_route_clusters(&["a"]);
+        snapshot(&mut rx, &["a"]).await;
+        assert!(dns.is_dropped("b.example.com:8443"));
+        manager.request_resolution();
+        eventually(|| dns.resolve_now_count("a.example.com:443") > 1).await;
+        assert_eq!(dns.resolve_now_count("a.example.com:443"), 2);
+        assert_eq!(dns.resolve_now_count("b.example.com:8443"), 1);
     }
 }

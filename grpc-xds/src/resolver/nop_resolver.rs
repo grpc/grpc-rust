@@ -27,12 +27,9 @@ use grpc::__unstable::client::name_resolution::Resolver;
 use grpc::__unstable::client::name_resolution::ResolverOptions;
 use grpc::__unstable::client::name_resolution::ResolverUpdate;
 
-/// A resolver that returns the same result every time its work method is
-/// called. It is used to return an error to the channel when a resolver fails
-/// to build.
-///
+/// Reports a resolver construction error once, on the first call to `work`.
 // Copied from grpc's private `NopResolver`.
-pub(super) struct NopResolver {
+pub(crate) struct NopResolver {
     update: Option<ResolverUpdate>,
 }
 
@@ -48,7 +45,7 @@ impl Resolver for NopResolver {
 
 impl NopResolver {
     /// Returns a resolver that reports `err` to the channel once.
-    pub(super) fn new_with_err(err: String, options: ResolverOptions) -> Box<dyn Resolver> {
+    pub(crate) fn new_with_err(err: String, options: ResolverOptions) -> Box<dyn Resolver> {
         options.work_scheduler.schedule_work();
         Box::new(Self::with_err(err))
     }

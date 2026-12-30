@@ -51,7 +51,7 @@ use crate::dependency_manager::XdsDependencyManager;
 use crate::resolver::config_selector::ClusterInterceptor;
 use crate::resolver::config_selector::SelectorRoute;
 use crate::resolver::config_selector::XdsConfigSelector;
-use crate::resolver::nop_resolver::NopResolver;
+pub(crate) use crate::resolver::nop_resolver::NopResolver;
 use crate::resolver::service_config::cds_cluster_manager_service_config;
 use crate::resolver::service_config::cluster_child_name;
 use crate::resource::RouteAction;
@@ -330,8 +330,7 @@ impl XdsConfigWatcher for DependencyManagerWatcher {
 
 impl Resolver for XdsResolver {
     fn resolve_now(&mut self) {
-        // TODO: ask the dependency manager to re-resolve its LogicalDNS
-        // clusters, once it resolves them.
+        self.dependency_manager.request_resolution();
     }
 
     fn work(&mut self, channel_controller: &mut dyn ChannelController) {
@@ -441,6 +440,7 @@ mod tests {
     use xds_test_util::config::AdsTypeUrl;
 
     use super::*;
+    use crate::dependency_manager::FakeDns;
     use crate::resolver::config_selector::test_utils::route_rpc;
     use crate::resource::DomainMatcher;
     use crate::resource::ListenerResource;
@@ -627,11 +627,18 @@ mod tests {
         /// Returns a resolver for a channel to [`AUTHORITY`], whose dependency
         /// manager watches `control_plane`'s Listener.
         fn with_control_plane(control_plane: &TestControlPlane) -> Self {
+            Self::with_manager(control_plane, XdsDependencyManager::start)
+        }
+
+        fn with_manager(
+            control_plane: &TestControlPlane,
+            start: impl FnOnce(DependencyManagerOptions) -> XdsDependencyManager,
+        ) -> Self {
             let (work_tx, work_rx) = mpsc::unbounded_channel();
             let xds_client = control_plane.xds_client();
             let resolver =
                 XdsResolver::new(Arc::new(TestWorkScheduler { tx: work_tx }), |watcher| {
-                    XdsDependencyManager::start(DependencyManagerOptions {
+                    start(DependencyManagerOptions {
                         xds_client,
                         listener_name: LISTENER.to_owned(),
                         data_plane_authority: AUTHORITY.to_owned(),
@@ -938,6 +945,31 @@ mod tests {
 
         assert_eq!(harness.channel.children(), children(&["a"]));
         assert_eq!(harness.route("/a/Method").await, child("a"));
+    }
+
+    #[tokio::test]
+    async fn resolve_now_reaches_a_shared_logical_dns_target_once() {
+        let control_plane = TestControlPlane::start(LISTENER, ROUTES, &[]).await;
+        control_plane.set_dns_clusters(&[
+            ("a", "shared.example.com", 443),
+            ("b", "shared.example.com", 443),
+        ]);
+        control_plane.set_route_clusters(&["a", "b"]);
+        let dns = FakeDns::new();
+        let target = "shared.example.com:443";
+        dns.schedule_on_build(target, FakeDns::update_with_addrs(&["10.0.0.1:443"], None));
+        let mut harness = Harness::with_manager(&control_plane, |options| {
+            XdsDependencyManager::start_with_dns(options, Some(dns.clone()))
+        });
+        harness
+            .work_until("the first config", FakeChannel::has_config_selector)
+            .await;
+        assert_eq!(harness.channel.children(), children(&["a", "b"]));
+        assert_eq!(dns.resolve_now_count(target), 0);
+
+        harness.resolver.resolve_now();
+        eventually(|| dns.resolve_now_count(target) > 0).await;
+        assert_eq!(dns.resolve_now_count(target), 1);
     }
 
     #[tokio::test]

@@ -430,6 +430,7 @@ impl CascadeState {
         let effective_rc = self.effective_route_config(&raw_rc, listener.max_stream_duration);
         cache.publish(Arc::new(XdsConfig {
             route_config: effective_rc,
+            listener_metadata: Arc::clone(&listener.metadata),
             virtual_host_index,
             clusters,
         }));
@@ -601,6 +602,7 @@ mod tests {
                 metadata: Default::default(),
             })),
             max_stream_duration: None,
+            metadata: Default::default(),
         })
     }
 
@@ -616,6 +618,7 @@ mod tests {
             name: "listener".into(),
             route_source: RouteSource::Rds(rds_name.into()),
             max_stream_duration,
+            metadata: Default::default(),
         })
     }
 
@@ -1541,5 +1544,58 @@ mod tests {
         .await
         .expect("poll_batch should not hang when a child watcher closes");
         assert!(!keep_running);
+    }
+
+    #[tokio::test]
+    async fn listener_metadata_propagates_and_survives_non_lds_updates() {
+        use crate::xds::resource::route_config::ListenerMetadata;
+        use bytes::Bytes;
+
+        let (client, cache) = (test_client(), test_cache());
+        let mut watch = cache.watch();
+        let mut state = new_state(&client);
+
+        let rds_with = |val: &'static [u8]| {
+            Arc::new(ListenerResource {
+                name: "listener".into(),
+                route_source: RouteSource::Rds("rc".into()),
+                max_stream_duration: None,
+                metadata: Arc::new(ListenerMetadata::from_encoded(
+                    HashMap::from([("ns".into(), Bytes::from_static(val))]),
+                    HashMap::new(),
+                )),
+            })
+        };
+
+        state.handle_lds(ok_event(rds_with(b"v1")), &client, &cache);
+        state.handle_rds(ok_event(make_route_config("rc", &["c1"])), &client, &cache);
+        resolve_cluster(&mut state, "c1", &client, &cache);
+        let snap1 = watch.next().await.unwrap().unwrap();
+        assert_eq!(
+            snap1.listener_metadata().filter_metadata("ns").as_deref(),
+            Some(&b"v1"[..])
+        );
+
+        // Non-LDS update preserves the exact Arc<ListenerMetadata>.
+        state.handle_eds(
+            "c1",
+            ok_event(make_endpoints_resource("c1")),
+            &client,
+            &cache,
+        );
+        let snap2 = watch.next().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &snap1.listener_metadata,
+            &snap2.listener_metadata
+        ));
+
+        // Metadata-only LDS update republishes without re-subscribing RDS/CDS/EDS.
+        state.handle_lds(ok_event(rds_with(b"v2")), &client, &cache);
+        let snap3 = watch.next().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&snap2.route_config, &snap3.route_config));
+        assert_eq!(
+            snap3.listener_metadata().filter_metadata("ns").as_deref(),
+            Some(&b"v2"[..])
+        );
     }
 }

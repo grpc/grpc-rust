@@ -1744,6 +1744,251 @@ mod test {
         }
         env.finish();
     }
+
+    #[tokio::test]
+    async fn pre_route_context_and_xds_config_routing_helpers() {
+        use std::sync::Mutex;
+
+        use envoy_types::pb::envoy::config::core::v3::Metadata;
+        use envoy_types::pb::envoy::config::route::v3::{
+            HeaderMatcher, Route, RouteAction, RouteMatch, header_matcher, route, route_action,
+            route_match,
+        };
+        use envoy_types::pb::envoy::r#type::matcher::v3::{StringMatcher, string_matcher};
+        use envoy_types::pb::google::protobuf::{Struct, Value, value::Kind};
+        use prost::Message as _;
+
+        use crate::{PreRouteContext, PreRouteInterceptor};
+
+        #[derive(Clone)]
+        struct PartitionExt(&'static str);
+
+        let make_meta = |ns: &str, k: &str, v: &str| Metadata {
+            filter_metadata: HashMap::from([(
+                ns.into(),
+                Struct {
+                    fields: HashMap::from([(
+                        k.into(),
+                        Value {
+                            kind: Some(Kind::StringValue(v.into())),
+                        },
+                    )]),
+                },
+            )]),
+            ..Default::default()
+        };
+        let decode_str = |bytes: bytes::Bytes, k: &str| match Struct::decode(bytes)
+            .unwrap()
+            .fields
+            .remove(k)
+            .and_then(|v| v.kind)
+        {
+            Some(Kind::StringValue(v)) => v,
+            other => panic!("unexpected {k}: {other:?}"),
+        };
+
+        let server_a = spawn_greeter_server("backend-a", None, None).await.unwrap();
+        let server_b = spawn_greeter_server("backend-b", None, None).await.unwrap();
+        let (control_plane, cp_addr) = start_control_plane().await;
+        let cp = control_plane.get_service();
+
+        let (service, rds_name) = ("routing-helpers-service", "routing-helpers-route");
+        let set_lds = |mode: &str| {
+            let mut l = config::build_rds_listener(service, rds_name);
+            l.metadata = Some(make_meta("ext.listener", "mode", mode));
+            cp.set_xds_config(
+                &config::AdsTypeUrl::Lds,
+                HashMap::from([(service.into(), l)]),
+            );
+        };
+        set_lds("v1");
+
+        let mut rc = config::build_route_config(rds_name, "cluster-a");
+        rc.metadata = Some(make_meta("ext.route", "tier", "canary"));
+        rc.virtual_hosts[0].routes.insert(
+            0,
+            Route {
+                r#match: Some(RouteMatch {
+                    path_specifier: Some(route_match::PathSpecifier::Prefix("/".into())),
+                    headers: vec![HeaderMatcher {
+                        name: "x-partition".into(),
+                        header_match_specifier: Some(
+                            header_matcher::HeaderMatchSpecifier::StringMatch(StringMatcher {
+                                match_pattern: Some(string_matcher::MatchPattern::Exact(
+                                    "b".into(),
+                                )),
+                                ignore_case: false,
+                            }),
+                        ),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                action: Some(route::Action::Route(RouteAction {
+                    cluster_specifier: Some(route_action::ClusterSpecifier::Cluster(
+                        "cluster-b".into(),
+                    )),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        );
+        cp.set_xds_config(
+            &config::AdsTypeUrl::Rds,
+            HashMap::from([(rds_name.into(), rc)]),
+        );
+        cp.set_xds_config(
+            &config::AdsTypeUrl::Cds,
+            HashMap::from([
+                ("cluster-a".into(), config::build_cluster("cluster-a")),
+                ("cluster-b".into(), config::build_cluster("cluster-b")),
+            ]),
+        );
+        cp.set_xds_config(
+            &config::AdsTypeUrl::Eds,
+            HashMap::from([
+                (
+                    "cluster-a".into(),
+                    config::build_cla(
+                        "cluster-a",
+                        &[(server_a.addr.ip().to_string(), server_a.addr.port())],
+                    ),
+                ),
+                (
+                    "cluster-b".into(),
+                    config::build_cla(
+                        "cluster-b",
+                        &[(server_b.addr.ip().to_string(), server_b.addr.port())],
+                    ),
+                ),
+            ]),
+        );
+
+        let recorded: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        struct RouteByExt {
+            seen: Arc<Mutex<Vec<(String, String, usize)>>>,
+        }
+        impl PreRouteInterceptor for RouteByExt {
+            fn on_request(&self, headers: &mut http::HeaderMap, ctx: &PreRouteContext<'_>) {
+                let l = ctx
+                    .listener_metadata()
+                    .filter_metadata("ext.listener")
+                    .unwrap();
+                let ptr = l.as_ptr() as usize;
+                let r = ctx.route_metadata().filter_metadata("ext.route").unwrap();
+                let get = |b, k| match Struct::decode(b)
+                    .unwrap()
+                    .fields
+                    .remove(k)
+                    .and_then(|v| v.kind)
+                {
+                    Some(Kind::StringValue(v)) => v,
+                    other => panic!("unexpected {k}: {other:?}"),
+                };
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((get(l, "mode"), get(r, "tier"), ptr));
+                if let Some(ext) = ctx.extensions().get::<PartitionExt>() {
+                    headers.insert("x-partition", ext.0.parse().unwrap());
+                }
+            }
+        }
+
+        let channel = builder_for(cp_addr, service)
+            .with_pre_route_interceptor(Arc::new(RouteByExt {
+                seen: Arc::clone(&recorded),
+            }))
+            .build_grpc_channel()
+            .unwrap();
+
+        let mut watch = channel.xds_config();
+        let cfg1 = tokio::time::timeout(Duration::from_secs(10), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&watch.current().unwrap().unwrap(), &cfg1));
+
+        let l1 = cfg1
+            .listener_metadata()
+            .filter_metadata("ext.listener")
+            .unwrap();
+        let ptr1 = l1.as_ptr() as usize;
+        assert_eq!(decode_str(l1, "mode"), "v1");
+        assert_eq!(
+            decode_str(
+                cfg1.route_metadata().filter_metadata("ext.route").unwrap(),
+                "tier"
+            ),
+            "canary"
+        );
+
+        let mut to_b = http::HeaderMap::new();
+        to_b.insert("x-partition", "b".parse().unwrap());
+        assert_eq!(
+            cfg1.resolve_route("/helloworld.Greeter/SayHello", &http::HeaderMap::new()),
+            Some(crate::RouteTarget::Cluster("cluster-a"))
+        );
+        assert_eq!(
+            cfg1.resolve_route("/helloworld.Greeter/SayHello", &to_b),
+            Some(crate::RouteTarget::Cluster("cluster-b"))
+        );
+
+        // Live RPCs route using extensions read by PreRouteInterceptor.
+        let mut client = GreeterClient::new(channel);
+        let mut req_b = tonic::Request::new(HelloRequest { name: "b".into() });
+        req_b.extensions_mut().insert(PartitionExt("b"));
+        assert_eq!(
+            client.say_hello(req_b).await.unwrap().into_inner().message,
+            "backend-b: b"
+        );
+        assert_eq!(
+            client
+                .say_hello(HelloRequest { name: "a".into() })
+                .await
+                .unwrap()
+                .into_inner()
+                .message,
+            "backend-a: a"
+        );
+        assert_eq!(
+            recorded.lock().unwrap()[0],
+            ("v1".into(), "canary".into(), ptr1)
+        );
+
+        // Metadata-only LDS update propagates to XdsConfig and PreRouteInterceptor.
+        set_lds("v2");
+        let cfg2 = tokio::time::timeout(Duration::from_secs(10), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let l2 = cfg2
+            .listener_metadata()
+            .filter_metadata("ext.listener")
+            .unwrap();
+        let ptr2 = l2.as_ptr() as usize;
+        assert_eq!(decode_str(l2, "mode"), "v2");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                client
+                    .say_hello(HelloRequest { name: "two".into() })
+                    .await
+                    .unwrap();
+                if recorded.lock().unwrap().last() == Some(&("v2".into(), "canary".into(), ptr2)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("PreRouteInterceptor should observe updated listener metadata");
+
+        let _ = server_a.shutdown.send(());
+        let _ = server_b.shutdown.send(());
+    }
 }
 
 /// gRFC A65 end-to-end test

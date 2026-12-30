@@ -637,6 +637,7 @@ mod tests {
             name: name.to_owned(),
             discovery,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            lb_policy_config: crate::resource::default_lb_policy_config(),
         };
         WatchEvent::ClusterGraph(ClusterGraphEvent::Cluster(
             name.to_owned(),

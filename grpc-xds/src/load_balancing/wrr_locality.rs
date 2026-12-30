@@ -62,7 +62,7 @@ use serde_json::json;
 
 use crate::resource::Locality;
 
-static POLICY_NAME: &str = "xds_wrr_locality_experimental";
+pub(crate) static POLICY_NAME: &str = "xds_wrr_locality_experimental";
 static CHILD_POLICY_NAME: &str = "weighted_target_experimental";
 
 #[derive(Debug, PartialEq, Eq)]

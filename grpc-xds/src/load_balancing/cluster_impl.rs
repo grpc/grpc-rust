@@ -713,6 +713,7 @@ mod tests {
                         children: vec!["leaf_1".to_string()],
                     },
                     max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+                    lb_policy_config: crate::resource::default_lb_policy_config(),
                 }),
                 children: ClusterChildren::Aggregate(AggregateClusters {
                     leaf_clusters: vec!["leaf_1".to_string()],
@@ -1648,6 +1649,7 @@ mod tests {
                     name: cluster_name.to_string(),
                     discovery,
                     max_concurrent_requests,
+                    lb_policy_config: crate::resource::default_lb_policy_config(),
                 }),
                 children: ClusterChildren::Leaf(LeafEndpoints {
                     source,

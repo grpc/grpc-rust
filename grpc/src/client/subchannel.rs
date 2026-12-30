@@ -543,12 +543,11 @@ impl Drop for InternalSubchannel {
 
 fn create_call_details(authority: &Authority, full_method: &str) -> CallDetails {
     let (service, method) = full_method.rsplit_once('/').unwrap_or((full_method, ""));
-    let host_str = authority.host();
-
-    let host = if let Some(443) = authority.port() {
-        host_str.to_string()
+    let host_port = authority.host_port_string();
+    let host = if authority.port() == Some(443) {
+        host_port.strip_suffix(":443").unwrap_or(&host_port)
     } else {
-        authority.host_port_string()
+        &host_port
     };
 
     CallDetails::new(format!("https://{}{}", host, service), method.to_string())
@@ -751,9 +750,14 @@ mod tests {
         assert_eq!(details.service_url(), "https://[::1]:50051/service");
         assert_eq!(details.method_name(), "method");
 
+        let authority = Authority::new("::1", Some(443));
+        let details = create_call_details(&authority, "/service/method");
+        assert_eq!(details.service_url(), "https://[::1]/service");
+        assert_eq!(details.method_name(), "method");
+
         let authority = Authority::new("::1", None);
         let details = create_call_details(&authority, "/service/method");
-        assert_eq!(details.service_url(), "https://::1/service");
+        assert_eq!(details.service_url(), "https://[::1]/service");
         assert_eq!(details.method_name(), "method");
     }
 }

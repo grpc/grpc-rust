@@ -201,6 +201,8 @@ impl SecurityInfo {
 pub(crate) mod common {
     /// Represents the value passed as the `:authority` pseudo-header, typically
     /// in the form `host:port`.
+    ///
+    /// IPv6 literals in `host` are stored without enclosing `[]` (e.g. `"::1"`).
     #[derive(Clone, PartialEq, Debug)]
     pub struct Authority {
         host: String,
@@ -215,25 +217,50 @@ pub(crate) mod common {
             }
         }
 
-        /// Parses the host and port from a string. When the input can not be parsed
-        /// as (host, port) pair, it returns the entire input as the host.
+        /// Parses an authority string into a host and optional port.
+        ///
+        /// Handles bracketed IP literals with or without a port (e.g., `"[::1]"`
+        /// and `"[::1]:80"`), stripping the surrounding `[]` from `host`, as
+        /// well as unbracketed `host:port` pairs (e.g., `"localhost:8080"`). An
+        /// empty port after a trailing colon (e.g., `"grpc.io:"` or `"[::1]:"`)
+        /// will have `None` port, per RFC 3986.
+        ///
+        /// When the input cannot be parsed, the entire input is returned as
+        /// the host with `port` set to `None`. Such inputs have no semantics, so
+        /// calling [`Self::host_port_string()`] will have an arbitrary result.
         pub(crate) fn from_host_port_str(host_and_port: &str) -> Self {
-            // Handle bracketed IPv6 addresses (e.g., "[::1]:80").
-            if let Some(stripped) = host_and_port.strip_prefix('[')
-                && let Some((host, port_str)) = stripped.split_once("]:")
-                && let Ok(port) = port_str.parse::<u16>()
-            {
-                return Self::new(host, Some(port));
+            if let Some(rest) = host_and_port.strip_prefix('[') {
+                // Bracketed IP-literal (e.g., "[::1]" or "[::1]:80").
+                // RFC 3986 only permits IPv6/IPvFuture literals inside brackets
+                // (never hostnames or IPv4), so require ':' and no nested '['.
+                if let Some((host, after_bracket)) = rest.split_once(']')
+                    && host.contains(':')
+                    && !host.contains('[')
+                {
+                    if after_bracket.is_empty() {
+                        return Self::new(host, None);
+                    }
+                    if let Some(port_str) = after_bracket.strip_prefix(':')
+                        && let Ok(port) = parse_optional_port(port_str)
+                    {
+                        return Self::new(host, port);
+                    }
+                }
+                return Self::new(host_and_port, None);
             }
-            // Handle unbracketed addresses (IPv4 or hostnames, e.g.,
-            // "localhost:8080").
-            if let Some((host, port_str)) = host_and_port.rsplit_once(':')
-                && !host.contains(':')
-                && let Ok(port) = port_str.parse::<u16>()
+
+            // Unbracketed host[:port] (IPv4 or hostname, e.g., "localhost:8080").
+            // Multiple colons indicate a bare IPv6 literal (or invalid input)
+            // without an unambiguous port delimiter.
+            if let Some((host, port_str)) = host_and_port.split_once(':')
+                && !host.contains(['[', ']'])
+                && !port_str.contains(':')
+                && let Ok(port) = parse_optional_port(port_str)
             {
-                return Self::new(host, Some(port));
+                return Self::new(host, port);
             }
-            Self::new(host_and_port.to_string(), None)
+
+            Self::new(host_and_port, None)
         }
 
         pub fn host(&self) -> &str {
@@ -248,17 +275,30 @@ pub(crate) mod common {
             self.port = port;
         }
 
+        /// Format an authority string from the host and port. If the host is
+        /// invalid, then the result is arbitrary.
         pub fn host_port_string(&self) -> String {
-            let host_str = &self.host;
-            match self.port() {
-                None => host_str.to_string(),
-                // Add [] for IPv6 addresses.
-                Some(port) if host_str.contains(':') => {
-                    format!("[{}]:{}", host_str, port)
-                }
-                Some(port) => format!("{}:{}", host_str, port),
+            match (self.host.contains(':'), self.port) {
+                (true, None) => format!("[{}]", self.host),
+                (true, Some(port)) => format!("[{}]:{port}", self.host),
+                (false, None) => self.host.clone(),
+                (false, Some(port)) => format!("{}:{port}", self.host),
             }
         }
+    }
+
+    /// Parses an RFC 3986 port (`*DIGIT`). Returns `Ok(None)` for an empty
+    /// port, `Ok(Some(port))` for a valid numeric port, and `Err(())`
+    /// otherwise.
+    fn parse_optional_port(port_str: &str) -> Result<Option<u16>, ()> {
+        if port_str.is_empty() {
+            return Ok(None);
+        }
+        // Reject non-digits (e.g. leading '+') that `u16::from_str` accepts.
+        if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        port_str.parse::<u16>().map(Some).map_err(|_| ())
     }
 }
 
@@ -309,11 +349,29 @@ mod tests {
         let authority = Authority::new("localhost", Some(443));
         assert_eq!(&authority.host_port_string(), "localhost:443");
 
+        let authority = Authority::new("127.0.0.1", None);
+        assert_eq!(&authority.host_port_string(), "127.0.0.1");
+
+        let authority = Authority::new("127.0.0.1", Some(80));
+        assert_eq!(&authority.host_port_string(), "127.0.0.1:80");
+
         let authority = Authority::new("::1", Some(50051));
         assert_eq!(&authority.host_port_string(), "[::1]:50051");
 
         let authority = Authority::new("::1", None);
-        assert_eq!(&authority.host_port_string(), "::1");
+        assert_eq!(&authority.host_port_string(), "[::1]");
+
+        let authority = Authority::new("fe80::1%lo0", None);
+        assert_eq!(&authority.host_port_string(), "[fe80::1%lo0]");
+
+        let authority = Authority::new("fe80::1%lo0", Some(80));
+        assert_eq!(&authority.host_port_string(), "[fe80::1%lo0]:80");
+
+        // Round-trip bracketed IPv6 without port.
+        let authority = Authority::from_host_port_str("[::1]");
+        assert_eq!(authority.host(), "::1");
+        assert_eq!(authority.port(), None);
+        assert_eq!(&authority.host_port_string(), "[::1]");
     }
 
     #[test]
@@ -332,6 +390,14 @@ mod tests {
                 input: "localhost:80",
                 expected: Authority::new("localhost", Some(80)),
             },
+            TestCase {
+                input: "localhost:+80",
+                expected: Authority::new("localhost:+80", None),
+            },
+            TestCase {
+                input: "localhost:65536",
+                expected: Authority::new("localhost:65536", None),
+            },
             // host name with zone identifier.
             TestCase {
                 input: "localhost%lo0:80",
@@ -347,7 +413,7 @@ mod tests {
             },
             TestCase {
                 input: "[localhost%lo0]:80",
-                expected: Authority::new("localhost%lo0", Some(80)),
+                expected: Authority::new("[localhost%lo0]:80", None),
             },
             // IP literal
             TestCase {
@@ -359,8 +425,20 @@ mod tests {
                 expected: Authority::new("127.0.0.1", Some(80)),
             },
             TestCase {
+                input: "[127.0.0.1]:80",
+                expected: Authority::new("[127.0.0.1]:80", None),
+            },
+            TestCase {
+                input: "[127.0.0.1]",
+                expected: Authority::new("[127.0.0.1]", None),
+            },
+            TestCase {
                 input: "[::1]:http",
                 expected: Authority::new("[::1]:http", None),
+            },
+            TestCase {
+                input: "[::1]:+80",
+                expected: Authority::new("[::1]:+80", None),
             },
             TestCase {
                 input: "[::1]:80",
@@ -385,15 +463,15 @@ mod tests {
             },
             TestCase {
                 input: "grpc.io:",
-                expected: Authority::new("grpc.io:", None),
+                expected: Authority::new("grpc.io", None),
             },
             TestCase {
                 input: "127.0.0.1:",
-                expected: Authority::new("127.0.0.1:", None),
+                expected: Authority::new("127.0.0.1", None),
             },
             TestCase {
                 input: "[::1]:",
-                expected: Authority::new("[::1]:", None),
+                expected: Authority::new("::1", None),
             },
             TestCase {
                 input: "grpc.io:https%foo",
@@ -409,11 +487,11 @@ mod tests {
             },
             TestCase {
                 input: "[::1]",
-                expected: Authority::new("[::1]", None),
+                expected: Authority::new("::1", None),
             },
             TestCase {
                 input: "[fe80::1%lo0]",
-                expected: Authority::new("[fe80::1%lo0]", None),
+                expected: Authority::new("fe80::1%lo0", None),
             },
             TestCase {
                 input: "[localhost%lo0]",
@@ -437,7 +515,7 @@ mod tests {
             },
             TestCase {
                 input: "[foo:bar]",
-                expected: Authority::new("[foo:bar]", None),
+                expected: Authority::new("foo:bar", None),
             },
             TestCase {
                 input: "[foo:bar]baz",
@@ -446,6 +524,18 @@ mod tests {
             TestCase {
                 input: "[foo]bar:baz",
                 expected: Authority::new("[foo]bar:baz", None),
+            },
+            TestCase {
+                input: "[foo]bar:80",
+                expected: Authority::new("[foo]bar:80", None),
+            },
+            TestCase {
+                input: "[foo[bar]:80",
+                expected: Authority::new("[foo[bar]:80", None),
+            },
+            TestCase {
+                input: "[[::1]]",
+                expected: Authority::new("[[::1]]", None),
             },
             TestCase {
                 input: "[foo]:[bar]:baz",
@@ -460,8 +550,24 @@ mod tests {
                 expected: Authority::new("foo[bar]:baz", None),
             },
             TestCase {
+                input: "foo[bar]:80",
+                expected: Authority::new("foo[bar]:80", None),
+            },
+            TestCase {
                 input: "foo]bar:baz",
                 expected: Authority::new("foo]bar:baz", None),
+            },
+            TestCase {
+                input: "foo]bar:80",
+                expected: Authority::new("foo]bar:80", None),
+            },
+            TestCase {
+                input: "[]",
+                expected: Authority::new("[]", None),
+            },
+            TestCase {
+                input: "[]:80",
+                expected: Authority::new("[]:80", None),
             },
         ];
 

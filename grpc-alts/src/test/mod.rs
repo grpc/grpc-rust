@@ -186,7 +186,7 @@ async fn handshake_fails_on_peer_eof() {
 async fn handshake_forwards_alert_on_error() {
     let fake = start_fake_handshaker().await;
     let rt = runtime();
-    let channel = handshaker_channel(&format!("dns:///{}", fake.addr), &rt);
+    let channel = handshaker_channel(&fake, &rt);
 
     let (mut client_io, mut server_io) = duplex(1024);
     client_io

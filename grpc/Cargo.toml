@@ -68,6 +68,7 @@ tonic-prost = { workspace = true }
 [[bench]]
 name = "metadata"
 harness = false
+required-features = ["__unstable"]
 
 [[bench]]
 name = "call_options"

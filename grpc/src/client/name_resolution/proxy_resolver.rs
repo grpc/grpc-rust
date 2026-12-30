@@ -654,20 +654,22 @@ mod tests {
             .https("http://proxy.example.com:8080")
             .build();
 
-        let addresses = run_resolver_and_get_addresses(
-            "dns:///::1",
-            vec!["127.0.0.1".parse().unwrap()],
-            Some(&matcher),
-        )
-        .await;
+        for target in ["dns:///::1", "dns:///[::1]", "dns:///%5B::1%5D"] {
+            let addresses = run_resolver_and_get_addresses(
+                target,
+                vec!["127.0.0.1".parse().unwrap()],
+                Some(&matcher),
+            )
+            .await;
 
-        assert_eq!(addresses.len(), 1);
-        let proxy = proxy_from_addr(&addresses[0]).expect("HttpProxyAddress not found");
-        assert_eq!(proxy.proxy_address().to_string(), "127.0.0.1:8080");
+            assert_eq!(addresses.len(), 1, "target={target}");
+            let proxy = proxy_from_addr(&addresses[0]).expect("HttpProxyAddress not found");
+            assert_eq!(proxy.proxy_address().to_string(), "127.0.0.1:8080");
 
-        let expected_proxy_opts = ProxyOptions::new("[::1]:443".to_string(), None);
+            let expected_proxy_opts = ProxyOptions::new("[::1]:443".to_string(), None);
 
-        assert_eq!(proxy.options(), &expected_proxy_opts);
+            assert_eq!(proxy.options(), &expected_proxy_opts, "target={target}");
+        }
     }
 
     struct CustomAuthorityBuilder {

@@ -37,7 +37,7 @@ use http::{
     uri::{PathAndQuery, Uri},
 };
 use http_body::Body as HttpBody;
-use std::{fmt, future, pin::pin};
+use std::{fmt, future, num::NonZeroUsize, pin::pin};
 use tokio_stream::{Stream, StreamExt};
 
 /// A gRPC client dispatcher.
@@ -68,6 +68,8 @@ struct GrpcConfig {
     max_decoding_message_size: Option<usize>,
     /// Limits the maximum size of an encoded message.
     max_encoding_message_size: Option<usize>,
+    /// Aligns the start of uncompressed response messages passed to the decoder.
+    decode_message_alignment: Option<NonZeroUsize>,
 }
 
 impl<T> Grpc<T> {
@@ -89,6 +91,7 @@ impl<T> Grpc<T> {
                 accept_compression_encodings: EnabledCompressionEncodings::default(),
                 max_decoding_message_size: None,
                 max_encoding_message_size: None,
+                decode_message_alignment: None,
             },
         }
     }
@@ -182,6 +185,12 @@ impl<T> Grpc<T> {
     /// ```
     pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
         self.config.max_decoding_message_size = Some(limit);
+        self
+    }
+
+    /// Align the start of each uncompressed response message passed to the decoder.
+    pub fn decode_message_alignment(mut self, alignment: NonZeroUsize) -> Self {
+        self.config.decode_message_alignment = Some(alignment);
         self
     }
 
@@ -379,12 +388,13 @@ impl<T> Grpc<T> {
 
         let response = response.map(|body| {
             if expect_additional_trailers {
-                Streaming::new_response(
+                Streaming::new_response_with_alignment(
                     decoder,
                     body,
                     status_code,
                     encoding,
                     self.config.max_decoding_message_size,
+                    self.config.decode_message_alignment,
                 )
             } else {
                 Streaming::new_empty(decoder, body)
@@ -463,6 +473,7 @@ impl<T: Clone> Clone for Grpc<T> {
                 accept_compression_encodings: self.config.accept_compression_encodings,
                 max_encoding_message_size: self.config.max_encoding_message_size,
                 max_decoding_message_size: self.config.max_decoding_message_size,
+                decode_message_alignment: self.config.decode_message_alignment,
             },
         }
     }
@@ -488,6 +499,10 @@ impl<T: fmt::Debug> fmt::Debug for Grpc<T> {
             .field(
                 "max_encoding_message_size",
                 &self.config.max_encoding_message_size,
+            )
+            .field(
+                "decode_message_alignment",
+                &self.config.decode_message_alignment,
             )
             .finish()
     }

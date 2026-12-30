@@ -28,6 +28,8 @@ mod endpoint;
 pub(crate) mod service;
 #[cfg(feature = "_tls-any")]
 mod tls;
+#[cfg(all(test, any(feature = "tls-ring", feature = "tls-aws-lc")))]
+mod tls_reconnect_tests;
 mod uds_connector;
 
 pub use self::service::Change;

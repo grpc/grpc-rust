@@ -33,8 +33,11 @@ use hyper::{client::conn::http2::Builder, rt::Executor};
 use hyper_util::rt::TokioTimer;
 use std::{
     fmt,
+    future::{Future, poll_fn},
+    pin::pin,
     task::{Context, Poll},
 };
+use tokio::sync::oneshot;
 use tower::load::Load;
 use tower::{
     ServiceBuilder, ServiceExt,
@@ -48,8 +51,15 @@ pub(crate) struct Connection {
     inner: BoxService<Request<Body>, Response<Body>, crate::BoxError>,
 }
 
+#[derive(Clone, Copy)]
+enum ConnectMode {
+    Eager,
+    Lazy,
+    Balanced,
+}
+
 impl Connection {
-    fn new<C>(connector: C, endpoint: Endpoint, is_lazy: bool) -> Self
+    fn new<C>(connector: C, endpoint: Endpoint, mode: ConnectMode) -> Self
     where
         C: Service<Uri> + Send + 'static,
         C::Error: Into<crate::BoxError> + Send,
@@ -112,9 +122,13 @@ impl Connection {
             .into_inner();
 
         let make_service =
-            MakeSendRequestService::new(connector, endpoint.executor.clone(), settings);
+            MakeSendRequestService::new(connector, endpoint.executor.clone(), settings, mode);
 
-        let conn = Reconnect::new(make_service, endpoint.uri().clone(), is_lazy);
+        let conn = Reconnect::new(
+            make_service,
+            endpoint.uri().clone(),
+            !matches!(mode, ConnectMode::Eager),
+        );
 
         Self {
             inner: BoxService::new(stack.layer(conn)),
@@ -131,7 +145,9 @@ impl Connection {
         C::Future: Unpin + Send,
         C::Response: rt::Read + rt::Write + Unpin + Send + 'static,
     {
-        Self::new(connector, endpoint, false).ready_oneshot().await
+        Self::new(connector, endpoint, ConnectMode::Eager)
+            .ready_oneshot()
+            .await
     }
 
     pub(crate) fn lazy<C>(connector: C, endpoint: Endpoint) -> Self
@@ -141,7 +157,11 @@ impl Connection {
         C::Future: Send,
         C::Response: rt::Read + rt::Write + Unpin + Send + 'static,
     {
-        Self::new(connector, endpoint, true)
+        Self::new(connector, endpoint, ConnectMode::Lazy)
+    }
+
+    pub(super) fn balanced(endpoint: Endpoint) -> Self {
+        Self::new(endpoint.http_connector(), endpoint, ConnectMode::Balanced)
     }
 }
 
@@ -203,14 +223,21 @@ struct MakeSendRequestService<C> {
     connector: C,
     executor: SharedExec,
     settings: Builder<SharedExec>,
+    mode: ConnectMode,
 }
 
 impl<C> MakeSendRequestService<C> {
-    fn new(connector: C, executor: SharedExec, settings: Builder<SharedExec>) -> Self {
+    fn new(
+        connector: C,
+        executor: SharedExec,
+        settings: Builder<SharedExec>,
+        mode: ConnectMode,
+    ) -> Self {
         Self {
             connector,
             executor,
             settings,
+            mode,
         }
     }
 }
@@ -235,7 +262,7 @@ where
         let builder = self.settings.clone();
         let executor = self.executor.clone();
 
-        Box::pin(async move {
+        let connect = async move {
             let io = fut.await.map_err(Into::into)?;
             let (send_request, conn) = builder.handshake(io).await?;
 
@@ -249,6 +276,51 @@ where
             );
 
             Ok(SendRequest::from(send_request))
-        })
+        };
+
+        match self.mode {
+            ConnectMode::Eager | ConnectMode::Lazy => Box::pin(connect),
+            ConnectMode::Balanced => spawn_connect(&self.executor, connect),
+        }
     }
 }
+
+// Once another endpoint serves the request, Balance may not poll this one
+// again until the next RPC. Keep driving only the handshake, not readiness.
+fn spawn_connect(
+    executor: &SharedExec,
+    connect: impl Future<Output = Result<SendRequest, crate::BoxError>> + Send + 'static,
+) -> BoxFuture<'static, Result<SendRequest, crate::BoxError>> {
+    // Each attempt owns its receiver. Removing or replacing the endpoint drops
+    // that receiver, waking the task and isolating any racing completion.
+    let (mut tx, rx) = oneshot::channel();
+    executor.execute(async move {
+        let mut connect = pin!(connect);
+        let result = poll_fn(|cx| {
+            if tx.poll_closed(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            connect.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        if let Some(result) = result {
+            let _ = tx.send(result);
+        }
+    });
+
+    Box::pin(async move {
+        rx.await
+            .map_err(|_| crate::ConnectError(Box::new(ConnectTaskClosed)))?
+    })
+}
+
+#[derive(Debug)]
+struct ConnectTaskClosed;
+
+impl fmt::Display for ConnectTaskClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("connect task closed before completing")
+    }
+}
+
+impl std::error::Error for ConnectTaskClosed {}

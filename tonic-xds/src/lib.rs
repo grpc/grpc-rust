@@ -270,6 +270,8 @@
 //! ([A48]) for `LEAST_REQUEST` (sampling `choice_count` endpoints, 2 by
 //! default), and ring hash ([A42]) for `RING_HASH`. Ring hash uses RDS header
 //! policies without rewrites and falls back to a random hash if none produce one.
+//! A [custom endpoint picker](XdsChannelBuilder::with_endpoint_picker_factory)
+//! can select a ready endpoint or delegate an attempt to that CDS policy.
 //! If CDS supplies a `load_balancing_policy` list ([A52]), the first supported
 //! policy takes precedence over the legacy `lb_policy`; invalid supported
 //! policies are rejected, not skipped.
@@ -341,7 +343,10 @@ pub use client::channel::{
 };
 pub use client::endpoint::{
     ClusterConfig, Connector, ControlPlaneConfig, ControlPlaneConnector, EndpointAddress,
-    EndpointChannel, MakeConnector, XdsEndpoint,
+    EndpointChannel, MakeConnector, WeightedEndpoint, XdsEndpoint,
+};
+pub use client::loadbalance::pickers::custom::{
+    EndpointPicker, EndpointPickerFactory, PickContext, PickDecision, ReadyEndpoints,
 };
 pub use client::pool::{XdsClientPool, XdsClientPoolBuilder};
 pub use client::pre_lb::{PreLbAction, PreLbInterceptor, RoutedCluster};

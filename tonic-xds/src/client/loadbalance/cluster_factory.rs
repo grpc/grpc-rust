@@ -37,11 +37,14 @@ use std::sync::Arc;
 use http::Request;
 use tower::{BoxError, Service, load::Load};
 
+use crate::EndpointPickerFactory;
 use crate::client::cluster::{ClusterChannel, ClusterChannelFactory, ConnectSignal};
 use crate::client::endpoint::MakeConnector;
 use crate::client::loadbalance::adapter::ClusterChannelAdapter;
 use crate::client::loadbalance::loadbalancer::LoadBalancer;
 use crate::client::loadbalance::outcome::{OutcomeClassifier, OutcomeSource};
+use crate::client::loadbalance::pickers::ChannelPicker;
+use crate::client::loadbalance::pickers::custom::CustomPicker;
 use crate::client::loadbalance::pickers::lb_policy::LbPolicyPicker;
 use crate::xds::cache::ClusterWatches;
 #[cfg(feature = "_tls-any")]
@@ -55,29 +58,24 @@ pub(crate) struct XdsLbClusterChannelFactory<MC> {
     /// Transport-specific mapping of call results to outlier-detection
     /// verdicts; gRPC and plain-HTTP channels supply different ones.
     outcome_classifier: Arc<dyn OutcomeClassifier>,
+    endpoint_picker_factory: Option<Arc<dyn EndpointPickerFactory>>,
     #[cfg(feature = "_tls-any")]
     cert_registry: Arc<CertProviderRegistry>,
 }
 
 impl<MC> XdsLbClusterChannelFactory<MC> {
-    #[cfg(feature = "_tls-any")]
     pub(crate) fn new(
         make_connector: MC,
         outcome_classifier: Arc<dyn OutcomeClassifier>,
-        cert_registry: Arc<CertProviderRegistry>,
+        endpoint_picker_factory: Option<Arc<dyn EndpointPickerFactory>>,
+        #[cfg(feature = "_tls-any")] cert_registry: Arc<CertProviderRegistry>,
     ) -> Self {
         Self {
             make_connector: Arc::new(make_connector),
             outcome_classifier,
+            endpoint_picker_factory,
+            #[cfg(feature = "_tls-any")]
             cert_registry,
-        }
-    }
-
-    #[cfg(not(feature = "_tls-any"))]
-    pub(crate) fn new(make_connector: MC, outcome_classifier: Arc<dyn OutcomeClassifier>) -> Self {
-        Self {
-            make_connector: Arc::new(make_connector),
-            outcome_classifier,
         }
     }
 }
@@ -104,20 +102,23 @@ where
             self.cert_registry.clone(),
         ));
         let outlier_detection = connector.outlier_detection();
-        let lb_policy = connector.lb_policy();
+        let fallback = LbPolicyPicker::new(connector.lb_policy());
+        let picker: Arc<dyn ChannelPicker<_, _> + Send + Sync> = match self
+            .endpoint_picker_factory
+            .as_ref()
+            .and_then(|f| f.create(cluster_name))
+        {
+            Some(picker) => Arc::new(CustomPicker { picker, fallback }),
+            None => Arc::new(fallback),
+        };
         let discovery = discover_addresses(watches.endpoints);
 
-        // CDS updates are applied in place rather than by rebuilding this
-        // channel, which would drop the live connections and the ejection
-        // counters shared with each `ReadyChannel`, and reconnect every
-        // endpoint since a fresh discovery stream replays them as
-        // `Change::Insert`s. The connector's CDS watch feeds the
-        // outlier-detection config to the sweep and the load-balancing policy
-        // to the picker.
+        // The connector feeds CDS updates to the sweep and the fallback picker
+        // in place, preserving live connections and their ejection counters.
         let lb = LoadBalancer::new(
             discovery,
             connector,
-            Arc::new(LbPolicyPicker::new(lb_policy)),
+            picker,
             outlier_detection,
             self.outcome_classifier.clone(),
         );
@@ -215,6 +216,7 @@ mod tests {
         XdsLbClusterChannelFactory::new(
             GrpcMakeConnector::new(),
             Arc::new(GrpcOutcomeClassifier),
+            None,
             #[cfg(feature = "_tls-any")]
             Arc::new(
                 CertProviderRegistry::from_bootstrap(&Default::default(), Default::default())

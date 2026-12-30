@@ -31,22 +31,19 @@
 //! events that Tower's P2C balancer (or any other `Discover`-based balancer)
 //! can consume.
 //!
-//! Two flavours share one diff loop, differing only in what an added endpoint
-//! is turned into: [`EndpointManager::discover_endpoints`] connects it through
-//! a [`Connector`], while [`discover_addresses`] emits a bare [`IdleChannel`]
-//! for balancers that own the connection lifecycle themselves.
+//! [`EndpointManager::discover_endpoints`] connects new endpoints for Tower.
+//! [`discover_addresses`] also reports weight-only changes for the xDS balancer,
+//! which owns its connections.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
 use tower::BoxError;
 use tower::discover::Change;
 
 use crate::client::endpoint::{Connector, EndpointAddress, XdsEndpoint};
 use crate::client::lb::BoxDiscover;
-use crate::client::loadbalance::channel_state::IdleChannel;
-use crate::common::async_util::{BoxFuture, TaskStream};
+use crate::common::async_util::TaskStream;
 use crate::xds::cache::CacheWatch;
 use crate::xds::resource::EndpointsResource;
 
@@ -83,92 +80,87 @@ impl<S: Send + 'static> EndpointManager<S> {
     /// the connection (and any TLS session) they were created with.
     pub(crate) fn discover_endpoints(
         &self,
-        watch: CacheWatch<Arc<EndpointsResource>>,
+        mut watch: CacheWatch<Arc<EndpointsResource>>,
     ) -> BoxDiscover<EndpointAddress, S> {
         let connector = self.connector.clone();
-        spawn_diff_loop(watch, move |endpoint| connector.connect(endpoint))
+        Box::pin(TaskStream::spawn(
+            ENDPOINT_CHANNEL_CAPACITY,
+            move |tx| async move {
+                let mut diff = EndpointDiff::default();
+                while let Some(snapshot) = watch.next().await {
+                    for update in diff.update(&snapshot) {
+                        let change = match update {
+                            EndpointUpdate::Upsert(endpoint, _) => Change::Insert(
+                                endpoint.address().clone(),
+                                connector.connect(&endpoint).await,
+                            ),
+                            EndpointUpdate::Remove(addr) => Change::Remove(addr),
+                            EndpointUpdate::Weight(..) => continue,
+                        };
+                        if tx.send(Ok(change)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            },
+        ))
     }
 }
 
-/// Returns a stream of endpoint changes carrying unconnected endpoints.
-///
-/// Each added endpoint is emitted as an [`IdleChannel`] — the initial state of
-/// the load balancer's channel state machine — without connecting. For
-/// balancers that drive connect / eject / reconnect themselves and so need the
-/// endpoint rather than a live channel.
+/// A change to transport identity or to picker metadata in one EDS snapshot.
+#[derive(Debug)]
+pub(crate) enum EndpointUpdate {
+    Upsert(Arc<XdsEndpoint>, u32),
+    Weight(EndpointAddress, u32),
+    Remove(EndpointAddress),
+}
+
+/// Returns unconnected endpoints and weight changes for the xDS balancer.
 pub(crate) fn discover_addresses(
-    watch: CacheWatch<Arc<EndpointsResource>>,
-) -> BoxDiscover<EndpointAddress, IdleChannel> {
-    spawn_diff_loop(watch, |endpoint| {
-        let channel = IdleChannel::from(Arc::clone(endpoint));
-        Box::pin(async move { channel })
+    mut watch: CacheWatch<Arc<EndpointsResource>>,
+) -> TaskStream<Result<Vec<EndpointUpdate>, BoxError>> {
+    // Queue whole deltas so a picker never observes half of a reweight.
+    TaskStream::spawn(1, move |tx| async move {
+        let mut diff = EndpointDiff::default();
+        while let Some(snapshot) = watch.next().await {
+            let updates = diff.update(&snapshot);
+            if !updates.is_empty() && tx.send(Ok(updates)).await.is_err() {
+                return;
+            }
+        }
     })
 }
 
-/// Spawns the shared diff loop and returns the change stream it feeds.
-///
-/// The spawned task exits when the `CacheWatch` closes
-/// (when the router drops the cluster's watch sender), which ends the stream,
-/// and is aborted when the stream is dropped.
-fn spawn_diff_loop<S, F>(
-    watch: CacheWatch<Arc<EndpointsResource>>,
-    make_service: F,
-) -> BoxDiscover<EndpointAddress, S>
-where
-    S: Send + 'static,
-    F: Fn(&Arc<XdsEndpoint>) -> BoxFuture<S> + Send + 'static,
-{
-    Box::pin(TaskStream::spawn(ENDPOINT_CHANNEL_CAPACITY, |tx| {
-        diff_loop(watch, make_service, tx)
-    }))
+#[derive(Default)]
+struct EndpointDiff {
+    active: HashMap<EndpointAddress, (Arc<XdsEndpoint>, u32)>,
 }
 
-/// Background task: watches endpoint snapshots and emits incremental changes.
-///
-/// Each time a new [`EndpointsResource`] arrives on the watch, we diff
-/// `unique_healthy_endpoints()` against the previous snapshot, keyed by primary
-/// address, and emit `Insert` for new endpoints followed by `Remove` for gone
-/// ones. An endpoint whose primary address is unchanged but whose additional
-/// addresses or hostname changed is re-emitted as an `Insert` under the same
-/// key, which the balancers treat as replacing the service there, so the
-/// connector sees the updated endpoint.
-async fn diff_loop<S, F>(
-    mut watch: CacheWatch<Arc<EndpointsResource>>,
-    make_service: F,
-    tx: mpsc::Sender<Result<Change<EndpointAddress, S>, BoxError>>,
-) where
-    S: Send + 'static,
-    F: Fn(&Arc<XdsEndpoint>) -> BoxFuture<S>,
-{
-    let mut active: HashMap<EndpointAddress, Arc<XdsEndpoint>> = HashMap::new();
-
-    while let Some(endpoints) = watch.next().await {
-        let latest: HashMap<EndpointAddress, Arc<XdsEndpoint>> = endpoints
+impl EndpointDiff {
+    fn update(&mut self, endpoints: &EndpointsResource) -> Vec<EndpointUpdate> {
+        let latest: HashMap<_, _> = endpoints
             .unique_healthy_endpoints()
-            .map(|ep| (ep.address().clone(), Arc::clone(ep)))
+            .map(|e| {
+                (
+                    e.endpoint.address().clone(),
+                    (e.endpoint.clone(), e.load_balancing_weight),
+                )
+            })
             .collect();
-
-        for (addr, endpoint) in &latest {
-            if active.get(addr) == Some(endpoint) {
-                continue;
-            }
-            let svc = make_service(endpoint).await;
-            if tx
-                .send(Ok(Change::Insert(addr.clone(), svc)))
-                .await
-                .is_err()
-            {
-                return;
+        let mut previous = std::mem::replace(&mut self.active, latest);
+        let mut updates = Vec::new();
+        for (addr, (endpoint, weight)) in &self.active {
+            match previous.remove(addr) {
+                Some((old, old_weight)) if old == *endpoint => {
+                    if old_weight != *weight {
+                        updates.push(EndpointUpdate::Weight(addr.clone(), *weight));
+                    }
+                }
+                _ => updates.push(EndpointUpdate::Upsert(endpoint.clone(), *weight)),
             }
         }
-
-        for removed in active.keys().filter(|addr| !latest.contains_key(*addr)) {
-            if tx.send(Ok(Change::Remove(removed.clone()))).await.is_err() {
-                return;
-            }
-        }
-
-        active = latest;
+        updates.extend(previous.into_keys().map(EndpointUpdate::Remove));
+        updates
     }
 }
 
@@ -323,6 +315,25 @@ mod tests {
             Change::Remove(addr) => assert_eq!(addr.to_string(), "10.0.0.2:8080"),
             Change::Insert(..) => panic!("expected Remove"),
         }
+    }
+
+    #[tokio::test]
+    async fn weight_only_update_emits_no_tower_change() {
+        let endpoints = || make_endpoints("c1", &[("10.0.0.1", 8080)]);
+        let (tx, watch) = CacheWatch::channel(Some(endpoints()));
+        let mut stream = EndpointManager::new(test_connector()).discover_endpoints(watch);
+        assert!(matches!(stream.next().await, Some(Ok(Change::Insert(..)))));
+
+        let mut reweighted = endpoints();
+        Arc::get_mut(&mut reweighted).unwrap().localities[0].endpoints[0].load_balancing_weight = 2;
+        tx.send(reweighted);
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .expect("watch closed")
+                .is_none()
+        );
     }
 
     #[tokio::test]

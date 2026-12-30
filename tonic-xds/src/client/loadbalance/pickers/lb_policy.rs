@@ -28,11 +28,11 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
 use http::Request;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use tokio::sync::watch;
 use tower::load::Load;
 
-use crate::client::endpoint::EndpointAddress;
+use crate::client::endpoint::{EndpointAddress, WeightedEndpoint};
 use crate::client::loadbalance::pickers::ChannelPicker;
 use crate::client::loadbalance::pickers::least_request::LeastRequestPicker;
 use crate::client::loadbalance::pickers::p2c::P2cPicker;
@@ -46,7 +46,7 @@ use crate::xds::resource::cluster::LbPolicy;
 pub(crate) struct LbPolicyPicker {
     policy: watch::Receiver<LbPolicy>,
     // Serialize seeding a new ring with EDS rebuilds, never with steady-state picks.
-    members: Mutex<IndexSet<EndpointAddress>>,
+    members: Mutex<IndexMap<EndpointAddress, WeightedEndpoint>>,
     ring: ArcSwapOption<RingHashPicker>,
 }
 
@@ -94,8 +94,12 @@ where
         }
     }
 
-    fn on_members_changed(&self, members: &IndexSet<EndpointAddress>) {
+    fn on_members_changed(&self, members: &IndexMap<EndpointAddress, WeightedEndpoint>) {
         let mut latest = self.members.lock().unwrap();
+        // The built-in ring is uniform and keyed by primary address only.
+        if latest.keys().eq(members.keys()) {
+            return;
+        }
         latest.clone_from(members);
         if let Some(ring) = self.ring.load().as_ref() {
             ring.rebuild(members);
@@ -179,10 +183,67 @@ mod tests {
         assert_eq!(busy_pick_count(&picker, &ready), 0);
     }
 
-    fn members_changed(picker: &LbPolicyPicker, members: &IndexSet<EndpointAddress>) {
+    fn weighted(addr: EndpointAddress) -> (EndpointAddress, WeightedEndpoint) {
+        let member =
+            WeightedEndpoint::new(crate::client::endpoint::XdsEndpoint::new(addr.clone()), 1);
+        (addr, member)
+    }
+
+    fn members_changed(
+        picker: &LbPolicyPicker,
+        members: &IndexMap<EndpointAddress, WeightedEndpoint>,
+    ) {
         <LbPolicyPicker as ChannelPicker<MockChannel, Request<()>>>::on_members_changed(
             picker, members,
         );
+    }
+
+    #[test]
+    fn custom_decisions_only_delegate_on_fallback() {
+        use crate::client::loadbalance::pickers::custom::CustomPicker;
+        use crate::{EndpointPicker, PickContext, PickDecision, ReadyEndpoints};
+
+        struct ByRequest;
+        impl EndpointPicker for ByRequest {
+            fn pick(&self, ctx: &PickContext<'_>, _: &ReadyEndpoints<'_>) -> PickDecision {
+                assert_eq!(ctx.uri().path(), "/svc/Method");
+                ctx.extensions()
+                    .get::<PickDecision>()
+                    .cloned()
+                    .unwrap_or(PickDecision::Fallback)
+            }
+        }
+
+        let (tx, rx) = watch::channel(LbPolicy::RoundRobin);
+        let picker = CustomPicker {
+            picker: Arc::new(ByRequest),
+            fallback: LbPolicyPicker::new(rx),
+        };
+        let ready = busy_and_idle();
+        let busy = ready.get_index(0).unwrap().0.clone();
+        let mut req = Request::builder().uri("/svc/Method").body(()).unwrap();
+        for (decision, expected_load) in [
+            (PickDecision::Endpoint(busy.clone()), Some(100)),
+            (
+                PickDecision::Endpoint(EndpointAddress::new("not-ready", 80)),
+                None,
+            ),
+            (PickDecision::Unavailable, None),
+            (PickDecision::Fallback, Some(0)),
+        ] {
+            req.extensions_mut().insert(decision);
+            assert_eq!(picker.pick(&req, &ready).map(Load::load), expected_load);
+        }
+
+        // A CDS switch must use the membership forwarded to the fallback picker.
+        <CustomPicker<_> as ChannelPicker<MockChannel, Request<()>>>::on_members_changed(
+            &picker,
+            &IndexMap::from([weighted(busy)]),
+        );
+        tx.send_replace(LbPolicy::RingHash(
+            crate::xds::resource::cluster::RingHashSettings::validate(None).unwrap(),
+        ));
+        assert_eq!(picker.pick(&req, &ready).unwrap().load(), 100);
     }
 
     #[test]
@@ -197,16 +258,16 @@ mod tests {
         for initial in [LbPolicy::RoundRobin, least_request()] {
             let (tx, rx) = watch::channel(initial);
             let picker = LbPolicyPicker::new(rx);
-            members_changed(&picker, &IndexSet::from([busy.clone()]));
+            members_changed(&picker, &IndexMap::from([weighted(busy.clone())]));
             tx.send_replace(ring);
             assert_eq!(picker.pick(&req, &ready).unwrap().load(), 100);
-            members_changed(&picker, &IndexSet::from([idle.clone()]));
+            members_changed(&picker, &IndexMap::from([weighted(idle.clone())]));
             assert_eq!(picker.pick(&req, &ready).unwrap().load(), 0);
 
             tx.send_replace(initial);
             picker.pick(&req, &ready).unwrap();
             assert!(picker.ring.load().is_none());
-            members_changed(&picker, &IndexSet::from([busy.clone()]));
+            members_changed(&picker, &IndexMap::from([weighted(busy.clone())]));
             tx.send_replace(ring);
             assert_eq!(picker.pick(&req, &ready).unwrap().load(), 100);
         }
@@ -224,7 +285,7 @@ mod tests {
             RingHashSettings::validate(None).unwrap(),
         ));
         let picker = LbPolicyPicker::new(rx);
-        members_changed(&picker, &ready.keys().cloned().collect());
+        members_changed(&picker, &ready.keys().cloned().map(weighted).collect());
         let mut req = Request::new(());
         req.extensions_mut().insert(RouteDecision {
             cluster: "c".into(),

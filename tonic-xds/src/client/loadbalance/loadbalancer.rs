@@ -24,7 +24,7 @@
 
 //! Load balancer tower service.
 //!
-//! Receives endpoint updates via [`tower::discover::Discover`],
+//! Receives EDS endpoint and weight updates,
 //! manages the connection lifecycle via the channel state machine,
 //! and routes requests to ready endpoints via a [`ChannelPicker`].
 //!
@@ -55,12 +55,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use indexmap::{IndexMap, IndexSet};
+use futures_core::Stream;
+use indexmap::IndexMap;
 use tokio::sync::watch;
 use tower::Service;
-use tower::discover::{Change, Discover};
 
-use crate::client::endpoint::{Connector, EndpointAddress};
+use crate::client::endpoint::{Connector, EndpointAddress, WeightedEndpoint};
 use crate::client::loadbalance::channel_state::{
     EjectionConfig, IdleChannel, ReadyChannel, UnejectedChannel,
 };
@@ -71,6 +71,7 @@ use crate::client::loadbalance::outcome::{
 };
 use crate::client::loadbalance::outlier_detection::{OutlierDetector, OutlierStatsRegistry};
 use crate::client::loadbalance::pickers::ChannelPicker;
+use crate::xds::endpoint_manager::EndpointUpdate;
 use crate::xds::resource::outlier_detection::OutlierDetectionConfig;
 
 /// Maps a completed call to an outlier-detection sample: `Some(true)` records
@@ -123,7 +124,7 @@ impl<Resp> Future for LbFuture<Resp> {
 /// distributes requests across ready endpoints.
 ///
 /// Type parameters:
-/// - `D`: Discovery stream yielding `Change<EndpointAddress, IdleChannel>`
+/// - `D`: Discovery stream yielding one batch of [`EndpointUpdate`]s per EDS snapshot.
 /// - `C`: Connector that produces services from endpoint addresses.
 ///   `C::Service` is the underlying service type held in ready channels.
 /// - `Req`: The request type.
@@ -139,7 +140,7 @@ pub(crate) struct LoadBalancer<D, C: Connector, Req> {
     /// connection or ejection state. Updated only by discovery events. Stateful
     /// pickers (ring-hash) build over this set via `on_members_changed`, so the
     /// ring stays stable across connection flaps and ejections.
-    members: IndexSet<EndpointAddress>,
+    members: IndexMap<EndpointAddress, WeightedEndpoint>,
     /// Currently-ejected channels. Each entry is an
     /// `EjectedChannel` whose `Sleep` fires when the ejection
     /// window expires.
@@ -155,8 +156,7 @@ pub(crate) struct LoadBalancer<D, C: Connector, Req> {
 
 impl<D, C, Req> LoadBalancer<D, C, Req>
 where
-    D: Discover<Key = EndpointAddress, Service = IdleChannel> + Unpin,
-    D::Error: Into<tower::BoxError>,
+    D: Stream<Item = Result<Vec<EndpointUpdate>, tower::BoxError>> + Unpin,
     C: Connector + Send + Sync + 'static,
     C::Service: Clone + Send + 'static,
 {
@@ -177,7 +177,7 @@ where
             connector,
             connecting: KeyedFutures::new(),
             ready: IndexMap::new(),
-            members: IndexSet::new(),
+            members: IndexMap::new(),
             ejected: KeyedFutures::new(),
             outlier,
             picker,
@@ -191,41 +191,23 @@ where
         self.outlier.registry().clone()
     }
 
-    /// Drain pending discovery events. Resolves to an error
-    /// ([`LbError::DiscoverClosed`] or [`LbError::DiscoverError`])
-    /// or stays pending — there is no success outcome.
+    /// Drain pending discovery events, reporting when discovery closes.
     fn poll_discover(&mut self, cx: &mut Context<'_>) -> Poll<LbError> {
         // Track membership changes so the picker's ring is rebuilt at most once
         // per drain (a burst of N inserts → one rebuild, not N).
         let mut members_changed = false;
         let outcome = loop {
-            match Pin::new(&mut self.discovery).poll_discover(cx) {
+            match Pin::new(&mut self.discovery).poll_next(cx) {
                 Poll::Pending => break Poll::Pending,
                 Poll::Ready(None) => {
                     tracing::error!("discover object is closed");
                     break Poll::Ready(LbError::DiscoverClosed);
                 }
-                Poll::Ready(Some(Err(e))) => break Poll::Ready(LbError::DiscoverError(e.into())),
-                Poll::Ready(Some(Ok(Change::Insert(addr, idle)))) => {
-                    tracing::trace!("discovery: insert {addr}");
-                    let _ = self.connecting.cancel(&addr);
-                    self.ready.swap_remove(&addr);
-                    let _ = self.ejected.cancel(&addr);
-                    members_changed |= self.members.insert(addr.clone());
-                    // Note: the outlier-detection registry entry is
-                    // intentionally preserved across re-insert so a
-                    // transient discovery flap keeps its counters and
-                    // ejection state (matching grpc-go and Envoy).
-                    let connecting = idle.connect(self.connector.clone(), self.registry());
-                    let _ = self.connecting.add(addr, connecting);
-                }
-                Poll::Ready(Some(Ok(Change::Remove(addr)))) => {
-                    tracing::trace!("discovery: remove {addr}");
-                    let _ = self.connecting.cancel(&addr);
-                    self.ready.swap_remove(&addr);
-                    let _ = self.ejected.cancel(&addr);
-                    members_changed |= self.members.swap_remove(&addr);
-                    self.outlier.registry().remove_channel(&addr);
+                Poll::Ready(Some(Err(e))) => break Poll::Ready(LbError::DiscoverError(e)),
+                Poll::Ready(Some(Ok(updates))) => {
+                    for update in updates {
+                        members_changed |= self.apply_endpoint_update(update);
+                    }
                 }
             }
         };
@@ -233,6 +215,46 @@ where
             self.picker.on_members_changed(&self.members);
         }
         outcome
+    }
+
+    fn apply_endpoint_update(&mut self, update: EndpointUpdate) -> bool {
+        match update {
+            EndpointUpdate::Upsert(endpoint, weight) => {
+                let addr = endpoint.address().clone();
+                tracing::trace!("discovery: insert {addr}");
+                let _ = self.connecting.cancel(&addr);
+                self.ready.swap_remove(&addr);
+                let _ = self.ejected.cancel(&addr);
+                let member = WeightedEndpoint::new(Arc::clone(&endpoint), weight);
+                let changed = self
+                    .members
+                    .insert(addr.clone(), member)
+                    .is_none_or(|prev| {
+                        prev.endpoint() != endpoint.as_ref() || prev.weight() != weight
+                    });
+                // Note: the outlier-detection registry entry is
+                // intentionally preserved across re-insert so a
+                // transient discovery flap keeps its counters and
+                // ejection state (matching grpc-go and Envoy).
+                let connecting =
+                    IdleChannel::from(endpoint).connect(self.connector.clone(), self.registry());
+                let _ = self.connecting.add(addr, connecting);
+                changed
+            }
+            EndpointUpdate::Weight(addr, weight) => self
+                .members
+                .get_mut(&addr)
+                .expect("weight update follows insertion")
+                .set_weight(weight),
+            EndpointUpdate::Remove(addr) => {
+                tracing::trace!("discovery: remove {addr}");
+                let _ = self.connecting.cancel(&addr);
+                self.ready.swap_remove(&addr);
+                let _ = self.ejected.cancel(&addr);
+                self.outlier.registry().remove_channel(&addr);
+                self.members.swap_remove(&addr).is_some()
+            }
+        }
     }
 
     /// Drain completed connection futures. Each yields a fully-formed
@@ -358,8 +380,7 @@ where
 
 impl<D, C, Req> Service<Req> for LoadBalancer<D, C, Req>
 where
-    D: Discover<Key = EndpointAddress, Service = IdleChannel> + Unpin,
-    D::Error: Into<tower::BoxError>,
+    D: Stream<Item = Result<Vec<EndpointUpdate>, tower::BoxError>> + Unpin,
     C: Connector + Send + Sync + 'static,
     C::Service: Service<Req> + Clone + Send + 'static,
     <C::Service as Service<Req>>::Response: Send + 'static + OutcomeSource,
@@ -594,10 +615,7 @@ mod tests {
 
     // -- Discovery helper --
 
-    type DiscoverItem = Result<Change<EndpointAddress, IdleChannel>, tower::BoxError>;
-
-    /// Tower's `Discover` is sealed, but has a blanket impl for any
-    /// `Stream<Item = Result<Change<K, S>, E>>`. We use `ReceiverStream` directly.
+    type DiscoverItem = Result<Vec<EndpointUpdate>, tower::BoxError>;
     type MockDiscover = tokio_stream::wrappers::ReceiverStream<DiscoverItem>;
 
     fn addr(port: u16) -> EndpointAddress {
@@ -650,10 +668,13 @@ mod tests {
 
     // -- poll_discover tests --
 
+    type MembershipHistory =
+        Arc<std::sync::Mutex<Vec<IndexMap<EndpointAddress, WeightedEndpoint>>>>;
+
     // Picker that records every membership it is notified about, so tests can
     // assert how many times (and with what set) the ring is rebuilt.
     struct RecordingPicker {
-        seen: Arc<std::sync::Mutex<Vec<IndexSet<EndpointAddress>>>>,
+        seen: MembershipHistory,
     }
     impl ChannelPicker<ReadyChannel<MockService>, &'static str> for RecordingPicker {
         fn pick<'a>(
@@ -663,15 +684,13 @@ mod tests {
         ) -> Option<&'a ReadyChannel<MockService>> {
             ready.values().next()
         }
-        fn on_members_changed(&self, members: &IndexSet<EndpointAddress>) {
+        fn on_members_changed(&self, members: &IndexMap<EndpointAddress, WeightedEndpoint>) {
             self.seen.lock().unwrap().push(members.clone());
         }
     }
 
     /// Build an LB whose picker records each `on_members_changed` call.
-    fn make_recording_lb(
-        discover: MockDiscover,
-    ) -> (Lb, Arc<std::sync::Mutex<Vec<IndexSet<EndpointAddress>>>>) {
+    fn make_recording_lb(discover: MockDiscover) -> (Lb, MembershipHistory) {
         let connector = Arc::new(MockConnector::new());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let picker: Arc<dyn ChannelPicker<ReadyChannel<MockService>, &'static str> + Send + Sync> =
@@ -688,11 +707,11 @@ mod tests {
     }
 
     fn insert(port: u16) -> DiscoverItem {
-        Ok(Change::Insert(addr(port), IdleChannel::new(addr(port))))
+        Ok(vec![EndpointUpdate::Upsert(Arc::new(addr(port).into()), 1)])
     }
 
     fn remove(port: u16) -> DiscoverItem {
-        Ok(Change::Remove(addr(port)))
+        Ok(vec![EndpointUpdate::Remove(addr(port))])
     }
 
     #[test]
@@ -733,7 +752,7 @@ mod tests {
             assert_eq!(s.len(), 1, "a 2-insert burst should rebuild the ring once");
             let last = s.last().unwrap();
             assert_eq!(last.len(), 2);
-            assert!(last.contains(&addr(8080)) && last.contains(&addr(8081)));
+            assert!(last.contains_key(&addr(8080)) && last.contains_key(&addr(8081)));
         }
 
         // A separate drain (the remove) is exactly one more rebuild.
@@ -744,7 +763,7 @@ mod tests {
             assert_eq!(s.len(), 2, "the remove drain is one more rebuild");
             let last = s.last().unwrap();
             assert_eq!(last.len(), 1);
-            assert!(last.contains(&addr(8081)));
+            assert!(last.contains_key(&addr(8081)));
         }
     }
 
@@ -774,8 +793,40 @@ mod tests {
         );
         let last = s.last().unwrap();
         assert_eq!(last.len(), 2);
-        assert!(last.contains(&addr(8081)) && last.contains(&addr(8082)));
-        assert!(!last.contains(&addr(8080)));
+        assert!(last.contains_key(&addr(8081)) && last.contains_key(&addr(8082)));
+        assert!(!last.contains_key(&addr(8080)));
+    }
+
+    #[tokio::test]
+    async fn discovery_hostname_and_weight_updates_notify_picker() {
+        use crate::client::endpoint::XdsEndpoint;
+
+        let (tx, discover) = new_discover();
+        let (mut lb, seen) = make_recording_lb(discover);
+
+        tx.send(insert(8080)).await.unwrap();
+        let _ = poll_ready_now(&mut lb);
+
+        let named = XdsEndpoint::new(addr(8080)).with_hostname("node-a.example.com".to_string());
+        tx.send(Ok(vec![EndpointUpdate::Upsert(Arc::new(named), 1)]))
+            .await
+            .unwrap();
+        let _ = poll_ready_now(&mut lb);
+
+        tx.send(Ok(vec![EndpointUpdate::Weight(addr(8080), 5)]))
+            .await
+            .unwrap();
+        let _ = poll_ready_now(&mut lb);
+
+        let s = seen.lock().unwrap();
+        assert_eq!(s.len(), 3);
+        let at = |i: usize| {
+            let ep = &s[i][&addr(8080)];
+            (ep.endpoint().hostname(), ep.weight())
+        };
+        assert_eq!(at(0), (None, 1));
+        assert_eq!(at(1), (Some("node-a.example.com"), 1));
+        assert_eq!(at(2), (Some("node-a.example.com"), 5));
     }
 
     #[tokio::test]
@@ -783,9 +834,7 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
 
         // Discovers insert, starts connecting, returns Pending (no ready yet).
         assert!(poll_ready_now(&mut lb).is_none());
@@ -798,9 +847,7 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
 
         assert!(poll_ready_now(&mut lb).is_none());
         assert_eq!(connector.pending_count(), 1);
@@ -815,10 +862,8 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, _connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
-        tx.send(Ok(Change::Remove(addr(8080)))).await.unwrap();
+        tx.send(insert(8080)).await.unwrap();
+        tx.send(remove(8080)).await.unwrap();
 
         // Both processed in one poll — insert then remove cancels the connecting.
         assert!(poll_ready_now(&mut lb).is_none());
@@ -831,13 +876,11 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(lb.ready.len(), 1);
 
-        tx.send(Ok(Change::Remove(addr(8080)))).await.unwrap();
+        tx.send(remove(8080)).await.unwrap();
         // After remove, ready is empty → Pending.
         assert!(poll_ready_now(&mut lb).is_none());
         assert_eq!(lb.ready.len(), 0);
@@ -848,16 +891,12 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(lb.ready.len(), 1);
 
         // Re-insert same address — old ready evicted, new one connecting.
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         assert!(poll_ready_now(&mut lb).is_none());
         assert_eq!(lb.ready.len(), 0);
         assert_eq!(connector.pending_count(), 1);
@@ -872,9 +911,7 @@ mod tests {
         let (mut lb, connector) = make_lb(discover);
 
         for port in 8080..8083 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
 
         assert!(poll_ready_now(&mut lb).is_none());
@@ -890,14 +927,12 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(lb.ready.len(), 1);
 
         // Remove an address that was never added — should not crash or affect existing.
-        tx.send(Ok(Change::Remove(addr(9999)))).await.unwrap();
+        tx.send(remove(9999)).await.unwrap();
         // Still has one ready endpoint → Ready.
         poll_ready_now(&mut lb).unwrap().unwrap();
         assert_eq!(lb.ready.len(), 1);
@@ -914,9 +949,7 @@ mod tests {
         let (mut lb, connector) = make_lb(discover);
 
         // Send an Insert and close the discovery stream.
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drop(tx);
 
         // poll_discover drains the Insert, then sees Ready(None) (closed) → returns Ready(Ok(())).
@@ -981,9 +1014,7 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
 
         let result = lb.call("hello").await;
@@ -997,9 +1028,7 @@ mod tests {
 
         let ports: Vec<u16> = (8080..8085).collect();
         for &port in &ports {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(lb.ready.len(), 5);
@@ -1036,9 +1065,7 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
 
         // Inject poll_ready failure.
@@ -1059,9 +1086,7 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector) = make_lb(discover);
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
 
         // Inject call failure.
@@ -1156,9 +1181,7 @@ mod tests {
         );
 
         for port in 8080..=8084 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(lb.ready.len(), 5);
@@ -1210,9 +1233,7 @@ mod tests {
         );
 
         for port in 8080..=8084 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
 
@@ -1242,9 +1263,7 @@ mod tests {
         );
 
         for port in 8080..=8084 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         // Every endpoint fails at the transport level.
@@ -1276,9 +1295,7 @@ mod tests {
             make_lb_with_outlier(discover, OutlierDetectionConfig::default());
 
         for port in 8080..=8081 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         call_each(&mut lb, 20).await;
@@ -1294,9 +1311,7 @@ mod tests {
         let (mut lb, connector, _registry) = make_lb_with_outlier(discover, fp_config(50, 5, 3));
 
         for port in 8080..=8084 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(lb.ready.len(), 5);
@@ -1313,13 +1328,11 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector, registry) = make_lb_with_outlier(discover, fp_config(50, 5, 3));
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
         assert_eq!(registry.len(), 1);
 
-        tx.send(Ok(Change::Remove(addr(8080)))).await.unwrap();
+        tx.send(remove(8080)).await.unwrap();
         let _ = poll_ready_now(&mut lb);
         assert_eq!(registry.len(), 0);
         assert_eq!(lb.ready.len(), 0);
@@ -1333,9 +1346,7 @@ mod tests {
         let (tx, discover) = new_discover();
         let (mut lb, connector, registry) = make_lb_with_outlier(discover, fp_config(50, 5, 3));
 
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
         let state = registry.add_channel(addr(8080)); // idempotent — returns the existing state
         // Drive some successes through the data path so the channel
@@ -1351,9 +1362,7 @@ mod tests {
         let registry_before = Arc::as_ptr(&state);
 
         // Re-insert the same address. State must survive.
-        tx.send(Ok(Change::Insert(addr(8080), IdleChannel::new(addr(8080)))))
-            .await
-            .unwrap();
+        tx.send(insert(8080)).await.unwrap();
         drive_to_ready(&mut lb, &connector).await;
 
         let state_after = registry.add_channel(addr(8080));
@@ -1382,9 +1391,7 @@ mod tests {
 
         // Bring up 5 endpoints; make 8084 fail enough to be ejected.
         for port in 8080..=8084 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         connector
@@ -1413,9 +1420,7 @@ mod tests {
         // Drive the steps explicitly because `lb.ready` is non-empty
         // throughout (8080..=8083), so `drive_to_ready` may return
         // before the new 8084 connect resolves.
-        tx.send(Ok(Change::Insert(addr(8084), IdleChannel::new(addr(8084)))))
-            .await
-            .unwrap();
+        tx.send(insert(8084)).await.unwrap();
         // 1. Drain the Insert into `self.connecting`.
         let _ = poll_ready_now(&mut lb);
         // 2. Synchronously resolve the new connect future.
@@ -1449,9 +1454,7 @@ mod tests {
         let (mut lb, connector, registry) = make_lb_with_outlier(discover, config);
 
         for port in 8080..=8084 {
-            tx.send(Ok(Change::Insert(addr(port), IdleChannel::new(addr(port)))))
-                .await
-                .unwrap();
+            tx.send(insert(port)).await.unwrap();
         }
         drive_to_ready(&mut lb, &connector).await;
         connector

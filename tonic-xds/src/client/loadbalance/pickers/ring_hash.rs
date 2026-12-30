@@ -43,9 +43,9 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 
-use crate::client::endpoint::EndpointAddress;
+use crate::client::endpoint::{EndpointAddress, WeightedEndpoint};
 use crate::client::loadbalance::pickers::ChannelPicker;
 use crate::client::route::RouteDecision;
 
@@ -90,7 +90,7 @@ impl Ring {
     /// entries. Each entry is keyed
     /// `xxh64("{addr}_{i}", 0)`, `i` being the member's previous appearance
     /// count, and entries are then sorted by hash.
-    fn new(config: &RingHashConfig, members: &IndexSet<EndpointAddress>) -> Self {
+    fn new(config: &RingHashConfig, members: &IndexMap<EndpointAddress, WeightedEndpoint>) -> Self {
         let n = members.len() as u64;
         if n == 0 {
             return Ring(Vec::new());
@@ -116,7 +116,7 @@ impl Ring {
         // String each iteration; `clear` keeps the capacity.
         let mut key = String::new();
         let mut emitted: u64 = 0;
-        for (k, addr) in members.iter().enumerate() {
+        for (k, addr) in members.keys().enumerate() {
             let target = (ring_size as u128 * (k as u128 + 1)).div_ceil(n as u128) as u64;
             for i in 0..(target - emitted) {
                 key.clear();
@@ -170,7 +170,7 @@ impl RingHashPicker {
     }
 
     /// Rebuild the ring over the given members and publish it atomically.
-    pub(crate) fn rebuild(&self, members: &IndexSet<EndpointAddress>) {
+    pub(crate) fn rebuild(&self, members: &IndexMap<EndpointAddress, WeightedEndpoint>) {
         self.ring.store(Arc::new(Ring::new(&self.config, members)));
     }
 }
@@ -195,7 +195,7 @@ impl<S, B> ChannelPicker<S, http::Request<B>> for RingHashPicker {
         self.ring.load().pick(hash, ready)
     }
 
-    fn on_members_changed(&self, members: &IndexSet<EndpointAddress>) {
+    fn on_members_changed(&self, members: &IndexMap<EndpointAddress, WeightedEndpoint>) {
         self.rebuild(members);
     }
 }
@@ -209,8 +209,16 @@ mod tests {
         EndpointAddress::new("127.0.0.1", port)
     }
 
-    fn members(ports: &[u16]) -> IndexSet<EndpointAddress> {
-        ports.iter().map(|p| addr(*p)).collect()
+    fn members(ports: &[u16]) -> IndexMap<EndpointAddress, WeightedEndpoint> {
+        ports
+            .iter()
+            .map(|p| {
+                let a = addr(*p);
+                let ep =
+                    WeightedEndpoint::new(crate::client::endpoint::XdsEndpoint::new(a.clone()), 1);
+                (a, ep)
+            })
+            .collect()
     }
 
     /// Build a `ready` map keying each address to a marker value (its port).
@@ -242,7 +250,7 @@ mod tests {
 
     #[test]
     fn empty_members_produce_empty_ring() {
-        let ring = Ring::new(&RingHashConfig::default(), &IndexSet::new());
+        let ring = Ring::new(&RingHashConfig::default(), &IndexMap::new());
         assert!(ring.0.is_empty());
     }
 

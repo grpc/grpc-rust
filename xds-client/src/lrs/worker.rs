@@ -25,11 +25,9 @@
 //! The LRS worker: one background task per LRS server, which reports the loads
 //! recorded in its [`LoadReporter`] over a `StreamLoadStats` stream.
 //!
-//! The task owns the connection, its retries, the stream I/O, and the reporting
-//! state. The [`WorkerHandle`] shared by all [`LoadStore`]s for the server, and
-//! the recorders and call trackers created from them, holds a shutdown signal.
-//! When the last of them is dropped, the worker sends a final report with any
-//! loads recorded since the previous one, and stops.
+//! The worker runs while there are any [`LoadStore`](crate::lrs::LoadStore)s
+//! for the server. When the last one is dropped, it reports the remaining
+//! loads, or gives up on them after a timeout, and stops.
 
 use std::future::Future;
 use std::future::pending;
@@ -40,8 +38,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::Mutex;
-use tokio::sync::oneshot;
 
 use crate::client::config::ServerConfig;
 use crate::client::retry::Backoff;
@@ -49,8 +45,8 @@ use crate::client::retry::RetryPolicy;
 use crate::error::Result;
 use crate::lrs::LrsCodec;
 use crate::lrs::load_store::ClusterSelection;
+use crate::lrs::load_store::EntryGuard;
 use crate::lrs::load_store::LoadReporter;
-use crate::lrs::load_store::LoadStore;
 use crate::lrs::message::LoadStatsRequest;
 use crate::lrs::message::LoadStatsResponse;
 use crate::message::Node;
@@ -70,17 +66,42 @@ const MIN_LOAD_REPORTING_INTERVAL: Duration = Duration::from_secs(1);
 /// Client feature that lets the server set `send_all_clusters`.
 const SEND_ALL_CLUSTERS_FEATURE: &str = "envoy.lrs.supports_send_all_clusters";
 
-/// How long to wait for the server to end the stream after the final report,
-/// before cancelling the stream anyway.
+/// How long to wait for the last report to be sent, and for the server to end
+/// the stream after that, before cancelling the stream anyway.
 const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Keeps a worker running. Shared, through `LoadStoreInner`, by all the
-/// `LoadStore`s for its server and the recorders created from them.
-///
-/// When it's dropped, along with the `LoadStoreInner`, the shutdown channel
-/// closes and the worker exits after sending a final report.
-pub(super) struct WorkerHandle {
-    _shutdown: oneshot::Sender<()>,
+/// How long to keep trying to get a config from the server after the last
+/// `LoadStore` is dropped, before discarding the remaining loads. They can't be
+/// reported without a config, which says which clusters to report.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Waits until there are no `LoadStore`s, and either no loads left to report or
+/// [`FLUSH_TIMEOUT`] has passed, then removes the server's entry. The worker
+/// must stop when this completes.
+async fn wait_for_expiry<R: Runtime>(entry_guard: &EntryGuard, runtime: R) {
+    let reporter = entry_guard.reporter();
+    // `LoadStore`s can be created again until the entry is removed, so start
+    // over whenever that happens.
+    loop {
+        // Start listening before checking, so as not to miss a change.
+        let stores_changed = reporter.stores_changed();
+        if reporter.has_stores() {
+            stores_changed.await;
+            continue;
+        }
+        if entry_guard.try_remove(false) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = stores_changed => {}
+            () = runtime.sleep(FLUSH_TIMEOUT) => {
+                if entry_guard.try_remove(true) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// What a worker needs to run, from the [`LrsClient`](super::LrsClient).
@@ -91,29 +112,16 @@ pub(super) struct WorkerConfig<TB, C, R> {
     pub(super) codec: Arc<C>,
     pub(super) runtime: R,
     pub(super) retry_policy: RetryPolicy,
-    /// Shared per-server lock serializing this worker behind any prior draining
-    /// worker for the same server.
-    pub(super) turn: Arc<Mutex<()>>,
+    pub(super) entry_guard: EntryGuard,
 }
 
-/// Spawns the worker for `config.server`, and returns the first `LoadStore`
-/// for it.
-pub(super) fn spawn_worker<TB, C, R>(config: WorkerConfig<TB, C, R>) -> LoadStore
+/// Spawns the worker for `config.server`.
+pub(super) fn spawn_worker<TB, C, R>(config: WorkerConfig<TB, C, R>)
 where
     TB: TransportBuilder,
     C: LrsCodec,
     R: Runtime,
 {
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    // Load report intervals are measured with the runtime's clock, like the
-    // report timers.
-    let runtime = config.runtime.clone();
-    let (reporter, load_store) = LoadReporter::new(
-        Arc::new(move || runtime.now()),
-        WorkerHandle {
-            _shutdown: shutdown_tx,
-        },
-    );
     let worker = LrsWorker {
         server: config.server,
         node: config.node,
@@ -121,11 +129,9 @@ where
         codec: config.codec,
         runtime: config.runtime.clone(),
         backoff: Backoff::new(config.retry_policy),
-        reporter,
-        shutdown: shutdown_rx,
+        reporter: config.entry_guard.reporter().clone(),
     };
-    config.runtime.spawn(worker.run(config.turn));
-    load_store
+    config.runtime.spawn(worker.run(config.entry_guard));
 }
 
 /// A pending report timer.
@@ -133,8 +139,10 @@ type ReportTimer = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Why a `StreamLoadStats` stream ended.
 enum StreamEnd {
-    /// The last `LoadStore` was dropped; stop the worker.
-    Shutdown,
+    /// [`wait_for_expiry`] completed; stop the worker.
+    Expired,
+    /// The last `LoadStore` was dropped, and the remaining loads were reported.
+    Flushed,
     /// The stream failed, ended, or received an invalid response; reconnect.
     Failed { saw_response: bool },
 }
@@ -143,10 +151,8 @@ enum StreamEnd {
 enum SendState<S> {
     /// No send is in flight; holds the stream sender ready for the next write.
     Idle(S),
-    /// The initial `LoadStatsRequest` is in flight.
-    Initial,
-    /// A periodic load report is in flight.
-    Report,
+    /// The initial `LoadStatsRequest`, or a periodic load report, is in flight.
+    InFlight,
 }
 
 impl<S> SendState<S> {
@@ -163,9 +169,7 @@ struct LrsWorker<TB, C, R> {
     codec: Arc<C>,
     runtime: R,
     backoff: Backoff,
-    reporter: LoadReporter,
-    /// Resolves when the last `LoadStoreInner` (and its `WorkerHandle`) drops.
-    shutdown: oneshot::Receiver<()>,
+    reporter: Arc<LoadReporter>,
 }
 
 /// What to report, how often, and when the next report is due, from a
@@ -206,33 +210,36 @@ where
     C: LrsCodec,
     R: Runtime,
 {
-    /// Waits for any prior draining worker for the same server to exit, then
-    /// connects and runs streams (reconnecting with backoff) until the last
-    /// `LoadStore` for its server is dropped.
-    async fn run(mut self, turn: Arc<Mutex<()>>) {
-        // Acquire the per-server turn before opening any transport so a rapid
-        // drop/reopen cannot overlap with an older worker draining its final
-        // report. `lock` is cancel-safe, so if this worker is dropped while
-        // waiting it exits immediately without releasing the active worker's
-        // lock. `biased` checks `shutdown` first so a worker dropped before its
-        // first poll never acquires the lock or opens a transport.
-        let _turn = tokio::select! {
-            biased;
-            _ = &mut self.shutdown => return,
-            guard = turn.lock() => guard,
-        };
+    /// Connects and runs streams (reconnecting with backoff) until there are no
+    /// `LoadStore`s, and the remaining loads were reported or
+    /// [`FLUSH_TIMEOUT`] has passed.
+    async fn run(mut self, entry_guard: EntryGuard) {
+        let mut expired = pin!(wait_for_expiry(&entry_guard, self.runtime.clone()));
         loop {
             let opened = tokio::select! {
+                // Check `expired` first, so that a worker with nothing to do
+                // doesn't open a transport.
+                biased;
+                () = &mut expired => return,
                 res = async {
                     let transport = self.transport_builder.build(&self.server).await.ok()?;
                     let (tx, rx) = transport.new_stream(LRS_METHOD).await.ok()?;
                     Some((transport, tx, rx))
                 } => res,
-                _ = &mut self.shutdown => return,
             };
             let saw_response = match opened {
-                Some((_transport, tx, rx)) => match self.run_stream(tx, rx).await {
-                    StreamEnd::Shutdown => return,
+                Some((_transport, tx, rx)) => match self.run_stream(tx, rx, expired.as_mut()).await
+                {
+                    StreamEnd::Expired => return,
+                    StreamEnd::Flushed => {
+                        // Check again for `LoadStore`s and loads, with a new
+                        // timeout: `expired` stops the worker above, unless a
+                        // `LoadStore` was created in the meantime. In that
+                        // case, it needs a new stream.
+                        expired.set(wait_for_expiry(&entry_guard, self.runtime.clone()));
+                        self.backoff.reset();
+                        continue;
+                    }
                     StreamEnd::Failed { saw_response } => saw_response,
                 },
                 None => false,
@@ -242,24 +249,25 @@ where
             }
             tokio::select! {
                 () = self.runtime.sleep(self.backoff.next_backoff()) => {}
-                _ = &mut self.shutdown => return,
+                () = &mut expired => return,
             }
         }
     }
 
-    /// Runs a single `StreamLoadStats` stream until it fails or `self.shutdown`
-    /// fires.
+    /// Runs a single `StreamLoadStats` stream until it fails, or there are no
+    /// `LoadStore`s.
     ///
-    /// On shutdown, if a config was received and there is a report in flight or
-    /// new load to report, finishes sending them, half-closes the stream, and
-    /// waits up to [`FINAL_REPORT_TIMEOUT`] for the server to end it before
-    /// cancelling. Otherwise, drops the stream right away. That may discard a
-    /// periodic report that was just handed to the transport, which is
-    /// acceptable as reporting is best-effort.
+    /// Without `LoadStore`s, first waits for a config, until `expired`
+    /// completes. Then, finishes any in-flight report, sends any remaining
+    /// loads, half-closes the stream, and waits up to [`FINAL_REPORT_TIMEOUT`]
+    /// for the server to end it before cancelling. If there are no loads to
+    /// send, and no reports were sent on the stream before, drops it right away
+    /// instead.
     async fn run_stream(
         &mut self,
         stream_tx: <TB::Transport as Transport>::Sender,
         stream_rx: <TB::Transport as Transport>::Receiver,
+        mut expired: Pin<&mut impl Future<Output = ()>>,
     ) -> StreamEnd {
         let initial =
             LoadStatsRequest::new(&self.node).with_client_features(&[SEND_ALL_CLUSTERS_FEATURE]);
@@ -275,13 +283,14 @@ where
         // `report_timer` is lazy and the timer arm is only polled while
         // `send_state` is `SendState::Idle`, the next report runs one interval
         // after the previous send completes instead of queuing unboundedly.
-        let mut send_state = SendState::Initial;
+        let mut send_state = SendState::InFlight;
         let mut next_send = pin!(send_one(stream_tx, initial_bytes));
         let mut next_recv = pin!(recv_one(stream_rx));
         let mut config: Option<ReportConfig> = None;
         let mut last_report_was_empty = false;
+        let mut sent_report = false;
 
-        loop {
+        let config = loop {
             tokio::select! {
                 res = &mut next_send, if !send_state.is_idle() => {
                     let Ok(tx) = res else {
@@ -313,19 +322,24 @@ where
                         };
                         if let Some(bytes) = report
                             && let SendState::Idle(tx) =
-                                mem::replace(&mut send_state, SendState::Report)
+                                mem::replace(&mut send_state, SendState::InFlight)
                         {
                             next_send.set(send_one(tx, bytes));
+                            sent_report = true;
                         }
                     }
                 }
-                _ = &mut self.shutdown => break,
+                // Without a config, wait for one until `expired`. With one,
+                // start draining.
+                () = &mut expired, if config.is_none() => return StreamEnd::Expired,
+                () = self.reporter.stores_dropped(), if config.is_some() => {
+                    if let Some(config) = config.take() {
+                        break config;
+                    }
+                }
             }
-        }
-
-        let Some(config) = config else {
-            return StreamEnd::Shutdown;
         };
+
         let reports = self.reporter.take_reports(&config.clusters);
         let mut final_bytes = if reports.is_empty() {
             None
@@ -333,15 +347,19 @@ where
             let request = LoadStatsRequest::new(&self.node).with_cluster_stats(&reports);
             self.codec.encode_load_stats_request(&request).ok()
         };
-        match send_state {
-            SendState::Idle(tx) => {
-                let Some(bytes) = final_bytes.take() else {
-                    return StreamEnd::Shutdown;
-                };
+        if final_bytes.is_none() && !sent_report {
+            return StreamEnd::Flushed;
+        }
+        let mut sending = true;
+        if let SendState::Idle(tx) = send_state {
+            if let Some(bytes) = final_bytes.take() {
                 next_send.set(send_one(tx, bytes));
+            } else {
+                // The last periodic report may still be queued in the
+                // transport, so half-close the stream rather than cancel it.
+                drop(tx);
+                sending = false;
             }
-            SendState::Initial if final_bytes.is_none() => return StreamEnd::Shutdown,
-            SendState::Initial | SendState::Report => {}
         }
 
         // Finish any in-flight send, write the final report if one is pending,
@@ -349,7 +367,6 @@ where
         // server ends it (or the timeout expires): dropping `stream_rx` earlier
         // may cancel the call and discard the report.
         let drain = async {
-            let mut sending = true;
             loop {
                 tokio::select! {
                     res = &mut next_send, if sending => {
@@ -378,13 +395,13 @@ where
             () = drain => {}
             () = self.runtime.sleep(FINAL_REPORT_TIMEOUT) => {}
         }
-        StreamEnd::Shutdown
+        StreamEnd::Flushed
     }
 
     /// Snapshots and encodes a load report, unless both this one and the
     /// previous one are empty, and schedules the next one.
     fn take_report(
-        &mut self,
+        &self,
         config: &mut ReportConfig,
         last_report_was_empty: &mut bool,
     ) -> Result<Option<Bytes>> {
@@ -430,17 +447,6 @@ async fn recv_one<R: TransportReceiver>(mut rx: R) -> (R, Result<Option<Bytes>>)
     (rx, item)
 }
 
-#[cfg(test)]
-impl WorkerHandle {
-    /// Returns a handle that keeps no worker running, for testing load
-    /// stores without a worker.
-    pub(super) fn detached() -> Self {
-        Self {
-            _shutdown: oneshot::channel().0,
-        }
-    }
-}
-
 // The tests encode and decode LRS messages with the prost codec, and run on
 // the tokio runtime.
 #[cfg(all(test, feature = "codegen-prost", feature = "rt-tokio"))]
@@ -459,6 +465,7 @@ mod tests {
     use crate::error::Error;
     use crate::lrs::BackendMetricPropagation;
     use crate::lrs::CallOutcome;
+    use crate::lrs::LoadStore;
     use crate::lrs::LrsClient;
     use crate::message::Locality;
     use crate::runtime::tokio::TokioRuntime;
@@ -833,36 +840,135 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn skips_empty_final_report_when_load_stores_dropped() {
-        for had_prior_report in [false, true] {
-            let mut harness = Harness::new();
-            let store = harness.load_store(SERVER);
-            let mut server = harness.next_stream_with_initial_request().await;
-            harness.respond(&server, all_clusters(Duration::from_secs(1)));
-            if had_prior_report {
-                record_call(&store, "a");
-                let request = harness.next_request(&mut server).await;
-                assert_eq!(issued_calls(&request), 1);
-            } else {
-                // Let the worker apply the response without triggering the first report.
-                sleep(Duration::from_millis(500)).await;
-            }
+    async fn closes_stream_right_away_if_nothing_was_reported() {
+        let mut harness = Harness::new();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        // Let the worker apply the response without triggering the first report.
+        sleep(Duration::from_millis(500)).await;
 
-            // No empty final report is sent, and the stream closes without waiting
-            // for `FINAL_REPORT_TIMEOUT`.
-            let start = Instant::now();
-            drop(store);
-            assert!(
-                server.requests.recv().await.is_none(),
-                "had_prior_report={had_prior_report}"
-            );
-            server.responses.closed().await;
-            assert_eq!(
-                start.elapsed(),
-                Duration::ZERO,
-                "had_prior_report={had_prior_report}"
-            );
-        }
+        // No empty final report is sent, and the stream is closed without
+        // waiting for the server to end it.
+        let start = Instant::now();
+        drop(store);
+        assert!(server.requests.recv().await.is_none());
+        server.responses.closed().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drains_periodic_report_when_load_stores_dropped() {
+        let mut harness = Harness::new();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        record_call(&store, "a");
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(issued_calls(&request), 1);
+
+        // There are no new loads, so no final report is sent. The stream is
+        // half-closed but not cancelled, which could discard the periodic
+        // report if it was still queued in the transport.
+        drop(store);
+        assert!(server.requests.recv().await.is_none());
+        sleep(Duration::from_secs(1)).await;
+        assert!(!server.responses.is_closed(), "stream was cancelled");
+
+        // It ends when the server ends it.
+        let start = Instant::now();
+        server.responses.send(Ok(None)).unwrap();
+        server.responses.closed().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_loads_of_store_dropped_before_connecting() {
+        let mut harness = Harness::new();
+        // The worker first runs after the store is dropped.
+        record_call(&harness.load_store(SERVER), "a");
+
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(10)));
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&request), ["a"]);
+        assert!(server.requests.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_loads_of_store_dropped_before_first_response() {
+        let mut harness = Harness::new();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        record_call(&store, "a");
+        drop(store);
+        sleep(Duration::from_secs(1)).await;
+
+        // The final report is sent as soon as the server responds.
+        let start = Instant::now();
+        harness.respond(&server, all_clusters(Duration::from_secs(10)));
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(cluster_names(&request), ["a"]);
+        assert!(server.requests.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_loads_of_store_dropped_during_backoff() {
+        let mut harness = Harness::new();
+        let store = harness.load_store(SERVER);
+        let server = harness.next_stream_with_initial_request().await;
+        server
+            .responses
+            .send(Err(Error::Connection("broken".into())))
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        record_call(&store, "a");
+        drop(store);
+
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(10)));
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&request), ["a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discards_loads_if_server_does_not_respond() {
+        let mut harness = Harness::new();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        record_call(&store, "a");
+        let start = Instant::now();
+        drop(store);
+        assert!(server.requests.recv().await.is_none());
+        assert_eq!(start.elapsed(), FLUSH_TIMEOUT);
+
+        // The worker stopped, so a new store starts another, without the
+        // discarded loads.
+        let store = harness.load_store(SERVER);
+        record_call(&store, "b");
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&request), ["b"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_store_restarts_flush_timeout() {
+        let mut harness = Harness::new();
+        let mut server = {
+            let store = harness.load_store(SERVER);
+            record_call(&store, "a");
+            harness.next_stream_with_initial_request().await
+        };
+        sleep(FLUSH_TIMEOUT - Duration::from_secs(1)).await;
+        record_call(&harness.load_store(SERVER), "b");
+        sleep(FLUSH_TIMEOUT - Duration::from_secs(1)).await;
+
+        // The same stream is still open, and reports the loads of both.
+        harness.respond(&server, all_clusters(Duration::from_secs(10)));
+        let request = harness.next_request(&mut server).await;
+        assert_eq!(cluster_names(&request), ["a", "b"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1015,7 +1121,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn waits_for_draining_worker_before_reopening_stream() {
+    async fn reports_loads_recorded_while_draining_on_new_stream() {
         let mut harness = Harness::new();
         let store1 = harness.load_store(SERVER);
         let mut server1 = harness.next_stream_with_initial_request().await;
@@ -1023,44 +1129,102 @@ mod tests {
         sleep(Duration::from_secs(1)).await;
         record_call(&store1, "a");
 
-        // Drop `store1` and keep `server1` open so worker 1 stays in drain.
+        // Drop `store1` and keep `server1` open so the worker stays in drain.
         drop(store1);
         let final_report = harness.next_request(&mut server1).await;
         assert_eq!(issued_calls(&final_report), 1);
         assert!(server1.requests.recv().await.is_none());
 
-        // Worker 2 waits behind worker 1 instead of opening a second stream.
-        let store2 = harness.load_store(SERVER);
-        assert!(
-            timeout(Duration::from_secs(1), harness.servers.recv())
-                .await
-                .is_err(),
-            "worker 2 opened a stream while worker 1 was draining"
-        );
+        // Stores created while draining don't open a second stream.
+        for cluster in ["b", "c"] {
+            record_call(&harness.load_store(SERVER), cluster);
+            assert!(
+                timeout(Duration::from_secs(1), harness.servers.recv())
+                    .await
+                    .is_err(),
+                "a stream was opened while another was draining"
+            );
+        }
 
-        // Dropping `store2` while waiting must not let worker 3 bypass worker 1.
-        drop(store2);
-        let store3 = harness.load_store(SERVER);
-        record_call(&store3, "b");
-        assert!(
-            timeout(Duration::from_secs(1), harness.servers.recv())
-                .await
-                .is_err(),
-            "worker 3 opened a stream while worker 1 was draining"
-        );
-
-        // Once worker 1 finishes draining, worker 3 opens its stream right away
-        // (and dropped worker 2 never opened one).
+        // Once the first stream ends, a single new one is opened right away. It
+        // reports the loads of both stores, though they were dropped already.
         let start = Instant::now();
         server1.responses.send(Ok(None)).unwrap();
-        let mut server3 = harness.next_stream_with_initial_request().await;
+        let mut server2 = harness.next_stream_with_initial_request().await;
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert!(server1.responses.is_closed());
+        harness.respond(&server2, all_clusters(Duration::from_secs(10)));
+        let request = harness.next_request(&mut server2).await;
+        assert_eq!(cluster_names(&request), ["b", "c"]);
+        assert_eq!(issued_calls(&request), 2);
 
-        harness.respond(&server3, all_clusters(Duration::from_secs(1)));
-        let request = harness.next_request(&mut server3).await;
-        assert_eq!(cluster_names(&request), ["b"]);
-        assert_eq!(issued_calls(&request), 1);
+        // The worker then stops.
+        assert!(server2.requests.recv().await.is_none());
+        server2.responses.send(Ok(None)).unwrap();
+        let other = timeout(Duration::from_secs(10), harness.servers.recv()).await;
+        assert!(other.is_err(), "another stream was opened");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keeps_reporting_for_store_created_while_draining() {
+        let mut harness = Harness::new();
+        let store = harness.load_store(SERVER);
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        record_call(&store, "a");
+        harness.next_request(&mut server).await;
+        drop(store);
+        assert!(server.requests.recv().await.is_none());
+
+        let store = harness.load_store(SERVER);
+        server.responses.send(Ok(None)).unwrap();
+        let mut server = harness.next_stream_with_initial_request().await;
+        harness.respond(&server, all_clusters(Duration::from_secs(1)));
+        for _ in 0..2 {
+            record_call(&store, "b");
+            let request = harness.next_request(&mut server).await;
+            assert_eq!(cluster_names(&request), ["b"]);
+            assert_eq!(issued_calls(&request), 1);
+        }
+    }
+
+    /// Creates and drops short-lived stores from many threads, so that some are
+    /// created just as the worker stops. Checks that every load is reported
+    /// exactly once, and that streams don't overlap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reports_all_loads_of_concurrent_short_lived_stores() {
+        const TASKS: u64 = 8;
+        const ITERATIONS: u64 = 500;
+        let mut harness = Harness::new();
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|_| {
+                let client = harness.client.clone();
+                tokio::spawn(async move {
+                    for _ in 0..ITERATIONS {
+                        record_call(&client.load_store(&ServerConfig::new(SERVER)), "a");
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+
+        let mut issued = 0;
+        while issued < TASKS * ITERATIONS {
+            let mut server = timeout(Duration::from_secs(10), harness.next_stream())
+                .await
+                .expect("some loads were lost");
+            harness.next_request(&mut server).await;
+            harness.respond(&server, all_clusters(Duration::from_secs(1)));
+            while let Some(bytes) = server.requests.recv().await {
+                issued += issued_calls(&load_stats::LoadStatsRequest::decode(bytes).unwrap());
+            }
+            assert!(harness.servers.is_empty(), "streams overlap");
+            server.responses.send(Ok(None)).unwrap();
+        }
+        assert_eq!(issued, TASKS * ITERATIONS);
+        for task in tasks {
+            task.await.unwrap();
+        }
     }
 
     struct GatedTransportBuilder {

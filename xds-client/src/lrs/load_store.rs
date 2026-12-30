@@ -28,23 +28,7 @@
 //! [`ClusterLocalityStats`] for each locality they send calls to, and a
 //! [`ClusterLevelStats`] for each cluster they drop calls for.
 //!
-//! # Design
-//!
-//! The counters of each cluster, and of each of its localities, are shared,
-//! through an [`Arc`], between their recorders (and the recorders' clones and
-//! call trackers) and a registry of all the counters for one LRS server.
-//! Getting a recorder briefly locks the registry; recording on it doesn't,
-//! except for categorized drops and backend metrics, which lock a map in the
-//! counters, shared with the other recorders for the same cluster or
-//! locality. Dropping a recorder only decrements the reference count: it
-//! doesn't lock anything or send a message.
-//!
-//! The LRS worker builds each load report while holding the registry lock.
-//! Entries whose recorders have all been dropped are pruned then, lazily: if
-//! the registry holds the only reference to some counters, no recorder for
-//! them exists, and none can be created while the lock is held. That is
-//! checked *before* taking the final snapshot of the counters, so no counts
-//! are lost.
+//! The LRS worker takes the recorded loads from the server's [`LoadReporter`].
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -56,11 +40,16 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
-use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Acquire;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::Release;
 use std::time::Duration;
 use std::time::Instant;
+
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 
 use crate::lrs::backend_metrics::BackendMetricPropagation;
 use crate::lrs::backend_metrics::BackendMetrics;
@@ -69,7 +58,6 @@ use crate::lrs::message::DroppedRequests;
 use crate::lrs::message::EndpointLoadMetricStats;
 use crate::lrs::message::UnnamedEndpointLoadMetricStats;
 use crate::lrs::message::UpstreamLocalityStats;
-use crate::lrs::worker::WorkerHandle;
 use crate::message::Locality;
 
 /// Locks `mutex`, ignoring poisoning: the data protected by the mutexes in
@@ -86,53 +74,44 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// progress when the last `LoadStore` is dropped can still be reported.
 ///
 /// Reporting is best-effort. When the last of these is dropped, any unreported
-/// loads are lost if the server hasn't responded on the current stream yet.
-/// This can affect short-lived `LoadStore`s, especially those created while a
-/// previous worker for the same server is still sending its final report.
+/// loads are sent in the background, but they are lost if the server can't be
+/// reached, or doesn't respond, within a few seconds, or if the stream breaks
+/// while they are being sent.
 ///
 /// Recorders still work if reporting stops abnormally (for example, if the
 /// worker task panics), but their loads are never reported.
-#[derive(Debug, Clone)]
 pub struct LoadStore {
-    inner: Arc<LoadStoreInner>,
+    /// The reporter counts the `LoadStore`s that point to it, including those
+    /// held by recorders. When there are none, the LRS worker stops after
+    /// reporting the remaining loads. The worker and the client point to the
+    /// reporter directly, without a `LoadStore`, so they aren't counted.
+    reporter: Arc<LoadReporter>,
 }
 
-/// State shared by all the clones of a [`LoadStore`].
-pub(super) struct LoadStoreInner {
-    /// Shared with the worker's `LoadReporter`, hence its own `Arc`: the
-    /// reporter can't hold the `LoadStoreInner` instead. Dropping the last
-    /// `LoadStoreInner` stops the worker (via `_worker`), which still needs the
-    /// registry after that, to send a final report.
-    registry: Arc<Mutex<Registry>>,
-    /// Keeps the LRS worker for the server running: dropping the last reference
-    /// to this `LoadStoreInner` closes the shutdown channel and stops the
-    /// worker.
-    _worker: WorkerHandle,
+impl Clone for LoadStore {
+    fn clone(&self) -> Self {
+        self.reporter.new_store()
+    }
 }
 
-/// Prints only the address of the registry, which identifies the LRS server's
+impl Drop for LoadStore {
+    fn drop(&mut self) {
+        self.reporter.remove_store();
+    }
+}
+
+/// Prints only the address of the reporter, which identifies the LRS server's
 /// store: printing its contents would lock it, and list the counters of every
 /// cluster and locality.
-impl fmt::Debug for LoadStoreInner {
+impl fmt::Debug for LoadStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoadStoreInner")
-            .field("registry", &Arc::as_ptr(&self.registry))
+        f.debug_struct("LoadStore")
+            .field("reporter", &Arc::as_ptr(&self.reporter))
             .finish()
     }
 }
 
 impl LoadStore {
-    /// Returns a reference to this store that doesn't keep it, or the
-    /// worker, alive.
-    pub(super) fn downgrade(&self) -> Weak<LoadStoreInner> {
-        Arc::downgrade(&self.inner)
-    }
-
-    /// Returns the store referenced by `weak`, if it's still alive.
-    pub(super) fn upgrade(weak: &Weak<LoadStoreInner>) -> Option<Self> {
-        weak.upgrade().map(|inner| Self { inner })
-    }
-
     /// Returns a recorder for cluster-level stats, such as dropped calls.
     ///
     /// Briefly locks a registry shared with the LRS worker.
@@ -141,14 +120,14 @@ impl LoadStore {
         cluster_name: &str,
         eds_service_name: &str,
     ) -> ClusterLevelStats {
-        let counters = lock(&self.inner.registry)
+        let counters = lock(&self.reporter.registry)
             .entry(cluster_name, eds_service_name)
             .cluster_level
             .get_or_insert_default()
             .clone();
         ClusterLevelStats {
             counters,
-            _store: self.inner.clone(),
+            _store: self.clone(),
         }
     }
 
@@ -168,7 +147,7 @@ impl LoadStore {
         propagation: Arc<BackendMetricPropagation>,
     ) -> ClusterLocalityStats {
         let counters = {
-            let mut registry = lock(&self.inner.registry);
+            let mut registry = lock(&self.reporter.registry);
             let localities = &mut registry.entry(cluster_name, eds_service_name).localities;
             // Look up before inserting, to clone the locality only when
             // creating new counters.
@@ -181,7 +160,7 @@ impl LoadStore {
             recorder: Arc::new(LocalityRecorder {
                 counters,
                 propagation,
-                _store: self.inner.clone(),
+                _store: self.clone(),
             }),
         }
     }
@@ -192,9 +171,9 @@ impl LoadStore {
 #[derive(Debug, Clone)]
 pub struct ClusterLevelStats {
     counters: Arc<ClusterLevelCounters>,
-    /// Keeps reporting running, so that drops recorded after the last
-    /// `LoadStore` was dropped are still reported.
-    _store: Arc<LoadStoreInner>,
+    /// Keeps reporting running, so that drops recorded after the caller drops
+    /// its last `LoadStore` are still reported.
+    _store: LoadStore,
 }
 
 impl ClusterLevelStats {
@@ -246,9 +225,9 @@ impl ClusterLocalityStats {
 struct LocalityRecorder {
     counters: Arc<LocalityCounters>,
     propagation: Arc<BackendMetricPropagation>,
-    /// Keeps reporting running, so that calls finishing after the last
-    /// `LoadStore` was dropped are still reported.
-    _store: Arc<LoadStoreInner>,
+    /// Keeps reporting running, so that calls finishing after the caller drops
+    /// its last `LoadStore` are still reported.
+    _store: LoadStore,
 }
 
 /// Tracks one call started on a [`ClusterLocalityStats`].
@@ -340,7 +319,7 @@ impl CallTracker {
 impl Drop for CallTracker {
     fn drop(&mut self) {
         // Records without backend metrics, so that it only uses atomics:
-        // dropping a tracker never takes a lock.
+        // dropping a tracker never locks the counters.
         if let Some(recorder) = self.recorder.take() {
             recorder.counters.record_finish(CallOutcome::Failed);
         }
@@ -545,7 +524,8 @@ impl MetricSum {
 pub(super) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// All counters for one LRS server. Locked by [`LoadStore`] when getting a
-/// recorder, and by [`LoadReporter`] while building a report.
+/// recorder, and by [`LoadReporter`] while building a report or checking for
+/// loads.
 struct Registry {
     clusters: HashMap<ClusterKey, ClusterEntry>,
     /// Called while the registry is locked, so it must not block or lock.
@@ -660,13 +640,18 @@ impl ClusterEntry {
     }
 }
 
-/// Builds load reports for one LRS server.
+/// Builds load reports for one LRS server, and tracks whether more loads can
+/// be recorded.
 ///
-/// Owned by that server's LRS worker task, for as long as the worker runs,
-/// across streams. Shares the registry of counters with the server's
-/// `LoadStore`s.
+/// Shared by the server's LRS worker, its entry in the [`ServerMap`], and all
+/// its [`LoadStore`]s.
 pub(super) struct LoadReporter {
-    registry: Arc<Mutex<Registry>>,
+    registry: Mutex<Registry>,
+    /// Number of [`LoadStore`]s, including those held by recorders. No loads
+    /// can be recorded while it's zero.
+    stores: AtomicUsize,
+    /// Notified when `stores` changes to or from zero.
+    stores_changed: Notify,
 }
 
 /// Which clusters a report covers, from the LRS server's response.
@@ -678,24 +663,74 @@ pub(super) enum ClusterSelection {
 }
 
 impl LoadReporter {
-    /// Creates a reporter measuring time with `clock`, and the `LoadStore` for
-    /// its registry, which keeps `worker` running.
-    ///
-    /// This is the only `LoadStore` created for the registry; the others are
-    /// its clones. So there is a single `LoadStoreInner`, holding the only
-    /// `WorkerHandle`, whose lifetime is the worker's.
-    pub(super) fn new(clock: Clock, worker: WorkerHandle) -> (Self, LoadStore) {
-        let registry = Arc::new(Mutex::new(Registry {
-            clusters: HashMap::new(),
-            clock,
-        }));
-        let load_store = LoadStore {
-            inner: Arc::new(LoadStoreInner {
-                registry: registry.clone(),
-                _worker: worker,
+    /// Creates a reporter without `LoadStore`s, measuring time with `clock`.
+    pub(super) fn new(clock: Clock) -> Self {
+        Self {
+            registry: Mutex::new(Registry {
+                clusters: HashMap::new(),
+                clock,
             }),
-        };
-        (Self { registry }, load_store)
+            stores: AtomicUsize::new(0),
+            stores_changed: Notify::new(),
+        }
+    }
+
+    /// Returns a new `LoadStore`, and counts it.
+    ///
+    /// Private, as the [`ServerMap`] must be locked if there are no other
+    /// `LoadStore`s: see [`ServerMap::load_store`].
+    fn new_store(self: &Arc<Self>) -> LoadStore {
+        if self.stores.fetch_add(1, Relaxed) == 0 {
+            self.stores_changed.notify_waiters();
+        }
+        LoadStore {
+            reporter: self.clone(),
+        }
+    }
+
+    /// Stops counting a `LoadStore` that is being dropped.
+    fn remove_store(&self) {
+        // `Release` pairs with the `Acquire` in `has_stores`, so that a worker
+        // that sees no stores also sees all the loads recorded through them.
+        if self.stores.fetch_sub(1, Release) == 1 {
+            self.stores_changed.notify_waiters();
+        }
+    }
+
+    /// Returns whether any `LoadStore`, recorder, or call tracker exists.
+    pub(super) fn has_stores(&self) -> bool {
+        self.stores.load(Acquire) != 0
+    }
+
+    /// Waits until no `LoadStore`, recorder, or call tracker exists.
+    pub(super) async fn stores_dropped(&self) {
+        loop {
+            // Start listening before checking, so as not to miss the drop.
+            let changed = self.stores_changed();
+            if !self.has_stores() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Completes when the first `LoadStore` is created, or the last one is
+    /// dropped, after this is called, even if it isn't polled until later. May
+    /// also complete for a change just before the call, so check
+    /// [`has_stores`](Self::has_stores) again after it.
+    pub(super) fn stores_changed(&self) -> Notified<'_> {
+        self.stores_changed.notified()
+    }
+
+    /// Returns whether there may be loads to report. Only meaningful if there
+    /// are no `LoadStore`s: [`take_reports`](Self::take_reports) then removes
+    /// every entry, so any that exist were added since, though their recorders
+    /// may not have recorded anything.
+    ///
+    /// Relies on recorders dropping their counters before their `LoadStore`, so
+    /// that `take_reports` doesn't see references to them after that.
+    pub(super) fn has_loads(&self) -> bool {
+        !lock(&self.registry).clusters.is_empty()
     }
 
     /// Takes the stats of every entry, and prunes them. Returns the stats of
@@ -704,8 +739,90 @@ impl LoadReporter {
     /// The stats of unselected clusters are discarded, so that if the LRS
     /// server asks for them later, their first report doesn't include loads
     /// from previous intervals.
-    pub(super) fn take_reports(&mut self, selection: &ClusterSelection) -> Vec<ClusterStats> {
+    ///
+    /// Only the worker should call this: the returned stats are lost if they
+    /// aren't sent.
+    pub(super) fn take_reports(&self, selection: &ClusterSelection) -> Vec<ClusterStats> {
         lock(&self.registry).take_reports(selection)
+    }
+}
+
+/// The LRS servers with a running worker, by URI.
+///
+/// A server's first `LoadStore` is only created, and its entry is only removed
+/// by a stopping worker, with the map locked. So a worker can't stop while a
+/// `LoadStore` that relies on it is being created. Cloning a `LoadStore`
+/// doesn't need the lock, as the original keeps the worker running.
+#[derive(Default)]
+pub(super) struct ServerMap(Mutex<HashMap<String, Arc<LoadReporter>>>);
+
+impl ServerMap {
+    /// Returns a new `LoadStore` for the server at `uri`.
+    ///
+    /// If the server had no entry, adds one that measures time with `clock`,
+    /// and also returns its guard, with which the caller must start a worker.
+    pub(super) fn load_store(
+        self: &Arc<Self>,
+        uri: &str,
+        clock: &Clock,
+    ) -> (LoadStore, Option<EntryGuard>) {
+        let mut servers = lock(&self.0);
+        if let Some(reporter) = servers.get(uri) {
+            return (reporter.new_store(), None);
+        }
+        let reporter = Arc::new(LoadReporter::new(clock.clone()));
+        let load_store = reporter.new_store();
+        servers.insert(uri.to_owned(), reporter.clone());
+        let entry_guard = EntryGuard {
+            servers: self.clone(),
+            uri: uri.to_owned(),
+            reporter,
+        };
+        (load_store, Some(entry_guard))
+    }
+}
+
+/// Held by a worker to remove its server's entry from the [`ServerMap`] when it
+/// stops. Dropping it also removes the entry, so that a new worker can be
+/// started even if this one panicked.
+pub(super) struct EntryGuard {
+    servers: Arc<ServerMap>,
+    uri: String,
+    reporter: Arc<LoadReporter>,
+}
+
+impl EntryGuard {
+    /// Returns the server's reporter.
+    pub(super) fn reporter(&self) -> &Arc<LoadReporter> {
+        &self.reporter
+    }
+
+    /// Removes the entry if there are no `LoadStore`s, and no loads left to
+    /// report unless `discard_loads` is set. Returns whether it was removed, in
+    /// which case the worker must stop.
+    #[must_use = "the worker must stop if the entry was removed"]
+    pub(super) fn try_remove(&self, discard_loads: bool) -> bool {
+        let mut servers = lock(&self.servers.0);
+        // If there are no `LoadStore`s, one can only be created with `servers`
+        // locked, and loads are only recorded through one, so neither can
+        // appear after these checks.
+        if self.reporter.has_stores() || (!discard_loads && self.reporter.has_loads()) {
+            return false;
+        }
+        servers.remove(&self.uri);
+        true
+    }
+}
+
+impl Drop for EntryGuard {
+    fn drop(&mut self) {
+        let mut servers = lock(&self.servers.0);
+        // After `try_remove`, the entry may already be that of a new worker.
+        if let Some(reporter) = servers.get(&self.uri)
+            && Arc::ptr_eq(reporter, &self.reporter)
+        {
+            servers.remove(&self.uri);
+        }
     }
 }
 
@@ -734,9 +851,10 @@ mod tests {
         }
     }
 
-    fn new_reporter() -> (LoadReporter, LoadStore, FakeClock) {
+    fn new_reporter() -> (Arc<LoadReporter>, LoadStore, FakeClock) {
         let clock = FakeClock::new();
-        let (reporter, store) = LoadReporter::new(clock.clock(), WorkerHandle::detached());
+        let reporter = Arc::new(LoadReporter::new(clock.clock()));
+        let store = reporter.new_store();
         (reporter, store, clock)
     }
 
@@ -801,7 +919,7 @@ mod tests {
 
     #[test]
     fn records_call_counts() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         let clone = stats.clone();
         stats.start_call().finish(CallOutcome::Succeeded);
@@ -831,7 +949,7 @@ mod tests {
 
     #[test]
     fn dropped_tracker_records_failure() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         drop(stats.start_call());
 
@@ -846,7 +964,7 @@ mod tests {
 
     #[test]
     fn records_no_metrics_without_propagation() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         // The named metrics aren't even iterated.
         let named_metrics = std::iter::from_fn(|| -> Option<(&str, f64)> {
@@ -870,7 +988,7 @@ mod tests {
 
     #[test]
     fn records_propagated_utilizations() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats(
             "cluster",
             "eds",
@@ -907,7 +1025,7 @@ mod tests {
 
     #[test]
     fn records_propagated_named_metrics() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let some = store.locality_stats(
             "cluster",
             "eds",
@@ -956,7 +1074,7 @@ mod tests {
 
     #[test]
     fn accepts_named_metrics_from_any_iterable() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats(
             "cluster",
             "eds",
@@ -997,7 +1115,7 @@ mod tests {
 
     #[test]
     fn filters_metrics_with_each_recorder_config() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let cpu = store.locality_stats(
             "cluster",
             "eds",
@@ -1035,7 +1153,7 @@ mod tests {
 
     #[test]
     fn keeps_named_metric_keys_while_recorded() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats(
             "cluster",
             "eds",
@@ -1074,7 +1192,7 @@ mod tests {
 
     #[test]
     fn records_drops() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.cluster_level_stats("cluster", "eds");
         stats.record_drop("lb");
         stats.record_drop("throttle");
@@ -1114,7 +1232,7 @@ mod tests {
 
     #[test]
     fn same_key_shares_counters() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let s1 = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         let s2 = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         let other = store.locality_stats("cluster", "eds", &locality("r2"), no_propagation());
@@ -1137,7 +1255,7 @@ mod tests {
 
     #[test]
     fn prunes_entries_without_recorders() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         let drops = store.cluster_level_stats("cluster", "eds");
         stats.start_call().finish(CallOutcome::Succeeded);
@@ -1157,7 +1275,7 @@ mod tests {
 
     #[test]
     fn does_not_prune_entries_with_calls_in_progress() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         let tracker = stats.start_call();
         drop(stats);
@@ -1177,7 +1295,7 @@ mod tests {
 
     #[test]
     fn creates_fresh_counters_after_pruning() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let stats = store.locality_stats("cluster", "eds", &locality("r1"), no_propagation());
         stats.start_call().finish(CallOutcome::Succeeded);
         drop(stats);
@@ -1193,13 +1311,14 @@ mod tests {
         assert_eq!(got.total_successful_requests, 0);
     }
 
-    /// Recorders keep working if the reporter is gone, as when the worker task
-    /// ends abnormally: the stores keep the registry alive.
+    /// Recorders keep working if the worker is gone, as when its task ends
+    /// abnormally: the stores keep the reporter alive.
     #[test]
-    fn recorders_work_after_reporter_is_gone() {
+    fn recorders_work_after_worker_is_gone() {
         let (reporter, store, _) = new_reporter();
         let all = propagation(&["cpu_utilization", "named_metrics.*"]);
         let before = store.locality_stats("cluster", "eds", &locality("r1"), all.clone());
+        // The worker's reference.
         drop(reporter);
 
         before.start_call().finish_with_metrics(
@@ -1217,7 +1336,7 @@ mod tests {
 
     #[test]
     fn reports_only_selected_clusters() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let a1 = store.locality_stats("a", "eds1", &locality("r1"), no_propagation());
         let a2 = store.locality_stats("a", "eds2", &locality("r1"), no_propagation());
         let b = store.locality_stats("b", "eds1", &locality("r1"), no_propagation());
@@ -1247,7 +1366,7 @@ mod tests {
 
     #[test]
     fn omits_empty_stats() {
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let idle = store.locality_stats("idle", "eds", &locality("r1"), no_propagation());
         let _idle_drops = store.cluster_level_stats("idle", "eds");
         let busy = store.locality_stats("busy", "eds", &locality("busy"), no_propagation());
@@ -1266,7 +1385,7 @@ mod tests {
 
     #[test]
     fn measures_report_intervals() {
-        let (mut reporter, store, clock) = new_reporter();
+        let (reporter, store, clock) = new_reporter();
         clock.advance(Duration::from_secs(1));
         let a = store.locality_stats("a", "eds", &locality("r1"), no_propagation());
         let b = store.locality_stats("b", "eds", &locality("r1"), no_propagation());
@@ -1323,7 +1442,7 @@ mod tests {
     fn concurrent_recording_and_reporting() {
         const THREADS: u64 = 8;
         const ITERATIONS: u64 = 2000;
-        let (mut reporter, store, _) = new_reporter();
+        let (reporter, store, _) = new_reporter();
         let mut issued = 0;
         let mut succeeded = 0;
         let mut dropped = 0;

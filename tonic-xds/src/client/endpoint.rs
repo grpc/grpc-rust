@@ -27,7 +27,9 @@ use crate::common::async_util::BoxFuture;
 use crate::xds::cert_provider::{CertProviderRegistry, CertificateProvider};
 use crate::xds::resource::circuit_breaking::CircuitBreakingConfig;
 use crate::xds::resource::cluster::ClusterResource;
+use crate::xds::resource::metadata::XdsMetadata;
 use crate::xds::resource::security::ClusterSecurityConfig;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering};
 use std::task::{Context, Poll};
@@ -115,7 +117,7 @@ impl From<SocketAddr> for EndpointAddress {
     }
 }
 
-/// An endpoint from EDS, as handed to [`Connector::connect`].
+/// A single `LbEndpoint` from EDS.
 ///
 /// Carries what the control plane says about how to reach one backend: its
 /// primary [`address`](Self::address), further
@@ -125,25 +127,66 @@ impl From<SocketAddr> for EndpointAddress {
 /// decides which of these to dial; the built-in connectors dial the primary
 /// address.
 ///
-/// The load balancer identifies the endpoint by its primary address, so
-/// picking and outlier detection follow that address. If the control plane
-/// changes any other field of an endpoint, the endpoint is reconnected through
-/// the connector.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Equality and hashing compare only the transport: the primary address,
+/// ordered additional addresses and hostname. Changes to metadata, weight
+/// or health do not reconnect an endpoint that remains eligible. To inspect
+/// every entry, including those sharing a transport, use
+/// [`ClusterSnapshot::logical_endpoints`](crate::ClusterSnapshot::logical_endpoints).
+#[derive(Debug, Clone)]
 pub struct XdsEndpoint {
+    transport: EndpointTransport,
+    metadata: XdsMetadata,
+    weight: Option<u32>,
+    health_status: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EndpointTransport {
     address: EndpointAddress,
     additional_addresses: Vec<EndpointAddress>,
     hostname: Option<String>,
 }
 
+impl PartialEq for XdsEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.transport == other.transport
+    }
+}
+
+impl Eq for XdsEndpoint {}
+
+impl Hash for XdsEndpoint {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.transport.hash(state);
+    }
+}
+
 impl XdsEndpoint {
-    /// Creates an endpoint with a single address and no hostname.
+    /// Creates an endpoint with a single address, no hostname, metadata or
+    /// weight, and `UNKNOWN` health.
     pub fn new(address: EndpointAddress) -> Self {
         Self {
-            address,
-            additional_addresses: Vec::new(),
-            hostname: None,
+            transport: EndpointTransport {
+                address,
+                additional_addresses: Vec::new(),
+                hostname: None,
+            },
+            metadata: XdsMetadata::default(),
+            weight: None,
+            health_status: 0,
         }
+    }
+
+    pub(crate) fn with_lb_attributes(
+        mut self,
+        metadata: XdsMetadata,
+        weight: Option<u32>,
+        health_status: i32,
+    ) -> Self {
+        self.metadata = metadata;
+        self.weight = weight;
+        self.health_status = health_status;
+        self
     }
 
     /// Sets the additional addresses, replacing any set before.
@@ -152,7 +195,7 @@ impl XdsEndpoint {
         mut self,
         addresses: impl IntoIterator<Item = EndpointAddress>,
     ) -> Self {
-        self.additional_addresses = addresses.into_iter().collect();
+        self.transport.additional_addresses = addresses.into_iter().collect();
         self
     }
 
@@ -161,26 +204,26 @@ impl XdsEndpoint {
     #[must_use]
     pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
         let hostname = hostname.into();
-        self.hostname = (!hostname.is_empty()).then_some(hostname);
+        self.transport.hostname = (!hostname.is_empty()).then_some(hostname);
         self
     }
 
     /// The primary address (`Endpoint.address`). The load balancer keys the
     /// endpoint by it.
     pub fn address(&self) -> &EndpointAddress {
-        &self.address
+        &self.transport.address
     }
 
     /// The addresses from `Endpoint.additional_addresses` (gRFC A61), in
     /// control-plane order. Empty when the control plane sent none.
     pub fn additional_addresses(&self) -> &[EndpointAddress] {
-        &self.additional_addresses
+        &self.transport.additional_addresses
     }
 
     /// Every address of the endpoint: the primary first, then the additional
     /// ones in control-plane order.
     pub fn addresses(&self) -> impl Iterator<Item = &EndpointAddress> {
-        std::iter::once(&self.address).chain(&self.additional_addresses)
+        std::iter::once(self.address()).chain(self.additional_addresses())
     }
 
     /// `Endpoint.hostname`, or `None` when the control plane left it empty.
@@ -189,7 +232,24 @@ impl XdsEndpoint {
     /// ignore it; a custom [`Connector`] may resolve and dial it instead of the
     /// addresses.
     pub fn hostname(&self) -> Option<&str> {
-        self.hostname.as_deref()
+        self.transport.hostname.as_deref()
+    }
+
+    /// This entry's `LbEndpoint.metadata`, empty when omitted.
+    pub fn metadata(&self) -> &XdsMetadata {
+        &self.metadata
+    }
+
+    /// `LbEndpoint.load_balancing_weight` before applying the default of 1.
+    /// `None` means the control plane omitted the weight.
+    pub fn weight(&self) -> Option<u32> {
+        self.weight
+    }
+
+    /// The raw `envoy.config.core.v3.HealthStatus` number from
+    /// `LbEndpoint.health_status`, including unrecognized values.
+    pub fn health_status(&self) -> i32 {
+        self.health_status
     }
 }
 

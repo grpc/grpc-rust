@@ -50,6 +50,15 @@ mod cache;
         reason = "no caller until the RLS LB policy is implemented."
     )
 )]
+mod child_policy;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the RLS LB policy is implemented."
+    )
+)]
 mod config;
 
 #[cfg_attr(

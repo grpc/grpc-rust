@@ -272,17 +272,25 @@ impl ChildPolicyConfig {
             };
             // Validate in the form the child policy receives it for each
             // target, because the target field may be required.
-            serde_json::from_value::<ParsedLbConfig>(child_policy.for_target(validation_target))
+            child_policy
+                .parse_for_target(validation_target)
                 .map_err(|err| format!("[{index}].{}: {err}", child_policy.policy_name))?;
             return Ok(child_policy);
         }
         Err(": no supported policy found".to_string())
     }
 
+    /// Returns the builder and parsed config of the child policy that routes to
+    /// `target`, or an error if the child policy rejects its config with that
+    /// target.
+    pub(crate) fn parse_for_target(&self, target: &str) -> Result<ParsedLbConfig, String> {
+        serde_json::from_value(self.for_target(target)).map_err(|err| err.to_string())
+    }
+
     /// Returns the load balancing config list for the child policy that routes
     /// to `target`: the chosen policy's config with its target field set to
     /// `target`.
-    pub(crate) fn for_target(&self, target: &str) -> Value {
+    fn for_target(&self, target: &str) -> Value {
         let mut config = self.config.clone();
         config.insert(
             self.target_field_name.clone(),

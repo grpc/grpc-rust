@@ -429,6 +429,7 @@ impl CascadeState {
 
         let effective_rc = self.effective_route_config(&raw_rc, listener.max_stream_duration);
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: Arc::clone(&listener.metadata),
             route_config: effective_rc,
             virtual_host_index,
             clusters,
@@ -595,6 +596,7 @@ mod tests {
     fn make_listener_inline(clusters: &[&str]) -> Arc<ListenerResource> {
         Arc::new(ListenerResource {
             name: "listener".into(),
+            metadata: Default::default(),
             route_source: RouteSource::Inline(Arc::new(RouteConfigResource {
                 name: "inline-rc".into(),
                 virtual_hosts: vec![make_vhost("vh", &["*"], clusters)],
@@ -614,6 +616,7 @@ mod tests {
     ) -> Arc<ListenerResource> {
         Arc::new(ListenerResource {
             name: "listener".into(),
+            metadata: Default::default(),
             route_source: RouteSource::Rds(rds_name.into()),
             max_stream_duration,
         })
@@ -1491,7 +1494,7 @@ mod tests {
             .expect("canary closed");
 
         let mut watch = cache.watch();
-        let _initial = watch.next().await.unwrap().unwrap();
+        let initial = watch.next().await.unwrap().unwrap();
         assert!(std::future::poll_fn(|cx| state.poll_batch(cx, &mut dones)).await);
         assert_eq!(
             dones.len(),
@@ -1502,6 +1505,10 @@ mod tests {
         dones.clear();
 
         let snap = watch.next().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &snap.listener_metadata,
+            &initial.listener_metadata
+        ));
         assert_eq!(snap.clusters.len(), 3);
         assert!(snap.clusters.values().all(|res| {
             res.as_ref().unwrap().endpoints.as_ref().unwrap().localities[0]

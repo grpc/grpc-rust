@@ -106,9 +106,9 @@ impl XdsRouter {
     /// letting a non-gRPC transport interpret `retry_on` for that transport.
     ///
     /// Spawns a background task that reconciles cluster feeds on every snapshot
-    /// and rebuilds the local [`RoutingSnapshot`] whenever the route config,
-    /// cluster outcomes, or cluster CDS resources change. The task is aborted
-    /// when this router is dropped.
+    /// and rebuilds the local [`RoutingSnapshot`] whenever listener metadata,
+    /// the route config, cluster outcomes, or cluster CDS resources change.
+    /// The task is aborted when this router is dropped.
     pub(crate) fn new<F>(
         cache: &XdsCache,
         retry_factory: Arc<dyn RetryClassifierFactory>,
@@ -136,8 +136,7 @@ impl XdsRouter {
                                 .is_some_and(|prev| prev.matches_config(&config));
                         if !reuse {
                             let snapshot = Arc::new(RoutingSnapshot::new(
-                                Arc::clone(&config.route_config),
-                                config.virtual_host_index,
+                                &config,
                                 retry_factory.as_ref(),
                                 clusters.entries(&config.clusters),
                             ));
@@ -1522,6 +1521,17 @@ mod tests {
         tokio::task::yield_now().await;
         let first_a = routed_client(&router);
 
+        // A new listener generation refreshes the snapshot even if it selects
+        // the same RDS resource and both listeners have empty metadata.
+        let initial = router.snapshot().unwrap();
+        cache.publish(Arc::new(XdsConfig {
+            listener_metadata: Arc::default(),
+            ..(*cache.current().unwrap()).clone()
+        }));
+        tokio::task::yield_now().await;
+        assert!(!Arc::ptr_eq(&initial, &router.snapshot().unwrap()));
+        assert!(routed_client(&router).same_client(&first_a));
+
         // A new route config that still references the cluster keeps its client.
         cache.publish_route_config_for_test(make_route_config("cluster-a"));
         tokio::task::yield_now().await;
@@ -1572,6 +1582,7 @@ mod tests {
         let c1 = make_cluster();
         let ep1 = make_endpoints();
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: make_route_config("cluster-a"),
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -1608,6 +1619,7 @@ mod tests {
         let c2 = make_cluster();
         let ep2 = make_endpoints();
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: make_route_config("cluster-a"),
             virtual_host_index: 0,
             clusters: HashMap::from([(
@@ -1654,6 +1666,7 @@ mod tests {
                        endpoints: &Arc<EndpointsResource>,
                        resolution_note: Option<&str>| {
             cache.publish(Arc::new(XdsConfig {
+                listener_metadata: cache.test_listener_metadata(),
                 route_config: Arc::clone(&rc),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
@@ -1809,6 +1822,7 @@ mod tests {
 
         let cache = Arc::new(XdsCache::new());
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: Arc::clone(&rc),
             virtual_host_index: 0,
             clusters: HashMap::from([
@@ -1876,6 +1890,7 @@ mod tests {
 
         // If the healthy cluster later fails, its watches close cleanly.
         cache.publish(Arc::new(XdsConfig {
+            listener_metadata: cache.test_listener_metadata(),
             route_config: Arc::clone(&rc),
             virtual_host_index: 0,
             clusters: HashMap::from([
@@ -1916,6 +1931,7 @@ mod tests {
                        cluster: &Arc<ClusterResource>,
                        endpoints: Option<Arc<EndpointsResource>>| {
             cache.publish(Arc::new(XdsConfig {
+                listener_metadata: cache.test_listener_metadata(),
                 route_config: Arc::clone(&rc),
                 virtual_host_index: 0,
                 clusters: HashMap::from([(
@@ -2036,6 +2052,7 @@ mod tests {
                 localities: vec![],
             });
             cache.publish(Arc::new(XdsConfig {
+                listener_metadata: cache.test_listener_metadata(),
                 route_config: Arc::clone(&rc),
                 virtual_host_index: 0,
                 clusters: HashMap::from([
@@ -2166,6 +2183,16 @@ mod tests {
         assert_eq!(decision.cluster, "late-cluster");
     }
 
+    fn snapshot_for_routes(route_config: Arc<RouteConfigResource>) -> RoutingSnapshot {
+        let config = XdsConfig {
+            listener_metadata: Default::default(),
+            route_config,
+            virtual_host_index: 0,
+            clusters: HashMap::new(),
+        };
+        RoutingSnapshot::new(&config, &GrpcRetryClassifierFactory, HashMap::new())
+    }
+
     #[test]
     fn request_hash_comes_from_the_matched_route() {
         let mut route = simple_route("/sticky", "c");
@@ -2178,7 +2205,7 @@ mod tests {
             domains: vec!["*".into()],
             routes: vec![route, simple_route("/", "c")],
         }]));
-        let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+        let snapshot = snapshot_for_routes(rc);
         let mut headers = http::HeaderMap::new();
         headers.insert("x-key", "abc".parse().unwrap());
         for (path, want) in [
@@ -2209,7 +2236,7 @@ mod tests {
                 domains: vec!["*".into()],
                 routes: vec![route],
             }]));
-            let snapshot = RoutingSnapshot::new(rc, 0, &GrpcRetryClassifierFactory, HashMap::new());
+            let snapshot = snapshot_for_routes(rc);
             let decision = resolve_route(&snapshot, "svc", "/", &http::HeaderMap::new()).unwrap();
             assert_eq!(decision.max_stream_duration, want, "{route_msd:?}");
         }
